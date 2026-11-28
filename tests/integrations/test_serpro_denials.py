@@ -2189,8 +2189,9 @@ def test_a_401_first_send_stays_sent_when_its_retry_is_refused_at_dispatch(
     # Then the 401 send stays in the history, and the refusal is its retry's.
     assert history(world, query) == (
         "A nova tentativa da página 1 foi recusada no envio, depois de reservada e "
-        "assumida, antes do 1º byte, pelo controle de custos: a reserva de custo da "
-        "página venceu antes do envio. A página 1 foi enviada, sem cobrança."
+        "assumida, antes do 1º byte, pelo controle de custos: a reserva de custo "
+        "dessa nova tentativa venceu antes de ela ser enviada. A página 1 foi "
+        "enviada, sem cobrança."
     )
 
 
