@@ -30,6 +30,7 @@ from apps.integrations.serpro.models import (
     ACTIVE_QUERY_STATES,
     PaymentQuery,
     PaymentQueryState,
+    RefusedStage,
 )
 from apps.integrations.serpro.payments import (
     CHECKS,
@@ -112,15 +113,43 @@ def firm_refusal(code: str) -> bool:
     return code in FIRM_REFUSALS or firm_reason(code) or code.startswith(CLEARED_PREFIX)
 
 
-def firm_refusal_text(query: PaymentQuery) -> str:
-    """Name a firm-side refusal by the code recorded with it, without page facts."""
+# How far the refused page had gone, by the stage recorded with the refusal.
+STAGE_TEXT: Final[dict[str, str]] = {
+    RefusedStage.RESERVA: "ao ser reservada",
+    RefusedStage.CLAIM: "ao ser assumida para envio, depois de reservada",
+    RefusedStage.ENVIO: "no envio, depois de reservada e assumida, antes do 1º byte",
+}
+
+
+def refused_page(query: PaymentQuery, pages: list[PageFact]) -> int:
+    """Return the refused page: the next one at reservation, else the last call."""
+    numbers = [page.number for page in pages]
+    if query.refused_stage == RefusedStage.RESERVA:
+        return max(numbers, default=0) + 1
+    return max(numbers, default=1)
+
+
+def refused_at(query: PaymentQuery, pages: list[PageFact]) -> str:
+    """State 'A página N foi recusada <stage>', naming a retried page's new attempt."""
+    number = refused_page(query, pages)
+    sent = any(page.number == number and page.sent for page in pages)
+    which = f"A nova tentativa da página {number}" if sent else f"A página {number}"
+    return f"{which} foi recusada {STAGE_TEXT[query.refused_stage]}"
+
+
+def firm_refusal_text(query: PaymentQuery, pages: list[PageFact]) -> str:
+    """Name a firm-side refusal by its recorded code, and its stage when recorded."""
     code = query.failure_code
+    staged = query.refused_stage in STAGE_TEXT
     if code == "termo_ausente":
+        opening = refused_at(query, pages) if staged else "A consulta parou"
         return (
-            "A consulta parou: não havia termo de autorização do escritório em "
-            f"vigor; {UNCHANGED}."
+            f"{opening}: não havia termo de autorização do escritório em vigor; "
+            f"{UNCHANGED}."
         )
     if code == ADMISSION_REFUSED:
+        if staged:
+            return f"{refused_at(query, pages)}, sem registro da causa; {UNCHANGED}."
         return f"A admissão recusou a consulta sem registrar a causa; {UNCHANGED}."
     cause = code.removeprefix(CLEARED_PREFIX)
     denial = frozen_code(cause) or (
@@ -132,6 +161,11 @@ def firm_refusal_text(query: PaymentQuery) -> str:
         kind = "pendência sem código 403 registrado"
     else:
         kind = f"registro {cause}"
+    if staged:
+        return (
+            f"{refused_at(query, pages)}, por um bloqueio do escritório ({kind}); "
+            f"{UNCHANGED}."
+        )
     return (
         f"A admissão recusou a consulta por um bloqueio do escritório ({kind}); "
         f"{UNCHANGED}."
@@ -141,17 +175,24 @@ def firm_refusal_text(query: PaymentQuery) -> str:
 UNCHANGED: Final = "a procuração do cliente não foi alterada"
 
 
-def _client_refusal_text(query: PaymentQuery) -> str:
-    """Name the client's refusal by the code recorded with it, without page facts."""
+def _client_refusal_text(query: PaymentQuery, pages: list[PageFact]) -> str:
+    """Name the client's refusal by its recorded code, and its stage when recorded."""
     code = query.failure_code
     if code != CLIENT_ABSENT:
         return (
             "A Receita respondeu por falta da procuração eletrônica do cliente "
             f"(código {code})."
         )
+    absent = "a procuração eletrônica do cliente (00004)"
+    if query.refused_stage not in STAGE_TEXT:
+        return f"A admissão recusou a consulta: {absent} não estava em vigor."
+    if query.refused_stage == RefusedStage.RESERVA:
+        return f"{refused_at(query, pages)}: {absent} não estava em vigor."
+    # The reservation admitted this same authority before it was refused.
+    number = refused_page(query, pages)
     return (
-        "A admissão recusou a consulta: a procuração eletrônica do cliente (00004) "
-        "não estava em vigor."
+        f"{refused_at(query, pages)}: {absent} estava em vigor quando a página "
+        f"{number} foi reservada e deixou de estar antes do envio."
     )
 
 
@@ -343,10 +384,10 @@ def query_detail(query: PaymentQuery, pages: list[PageFact]) -> str:
         return "Consulta em andamento. A página é atualizada ao recarregar."
     if quota_refusal(query, pages):
         return f"{_quota_text(query, pages)} {page_facts(pages)}"
-    return f"{_outcome(query)} {page_facts(pages)}"
+    return f"{_outcome(query, pages)} {page_facts(pages)}"
 
 
-def _outcome(query: PaymentQuery) -> str:  # noqa: PLR0911 - one per state
+def _outcome(query: PaymentQuery, pages: list[PageFact]) -> str:  # noqa: PLR0911 - one per state
     """Explain one consultation without inferring anything about non-payment."""
     code = query.failure_code
     match query.state:
@@ -364,9 +405,9 @@ def _outcome(query: PaymentQuery) -> str:  # noqa: PLR0911 - one per state
                 "Isso não indica falta de pagamento."
             )
         case PaymentQueryState.SEM_PROCURACAO:
-            return _client_refusal_text(query)
+            return _client_refusal_text(query, pages)
         case PaymentQueryState.FALHA if firm_refusal(code):
-            return firm_refusal_text(query)
+            return firm_refusal_text(query, pages)
         case PaymentQueryState.FALHA | PaymentQueryState.INCERTO if is_denial_code(
             code
         ):

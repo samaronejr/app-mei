@@ -82,7 +82,7 @@ from apps.integrations.call_contracts import (
     CallRequest,
     VersionMovedError,
 )
-from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
 from apps.integrations.call_protocol import claim, perform, reserve
 from apps.integrations.models import (
     AuthorityService,
@@ -102,6 +102,7 @@ from apps.integrations.serpro.models import (
     PaymentPage,
     PaymentQuery,
     PaymentQueryState,
+    RefusedStage,
 )
 from apps.integrations.serpro.pagtoweb import (
     MAX_PAGES,
@@ -604,13 +605,15 @@ def _refused(  # noqa: PLR0913 - the page's identity plus the refusing runner
     error: Exception,
     *,
     runner: UUID,
+    stage: RefusedStage,
 ) -> PaymentQuery:
-    """Admission refused this page before any byte was sent."""
+    """Admission refused this page at `stage`, before any byte was sent."""
     with _as_runner(query.tenant_id, runner):
         settling = _settling(query.pk, index, runner)
         if settling is None:
             return _stored(query.pk)
         query = settling
+        query.refused_stage = stage
         row = ProviderCall.objects.filter(
             client_id=query.client_id, request_key=key
         ).first()
@@ -760,13 +763,37 @@ def _settle_page(  # noqa: PLR0911, PLR0913 - one outcome per finalized call sta
         )
 
 
+def _stored_stage(call: ProviderCall) -> RefusedStage:
+    """Read where a refusal stored on the call happened, from its fence (AXRM-045).
+
+    A refused claim never advances the fence, so the call still carries the fence
+    of its last attempt (none: 0). A dispatch refusal follows a successful claim,
+    which advanced it past that attempt.
+    """
+    fences = ProviderCallAttempt.objects.filter(call_id=call.pk).values_list(
+        "fence", flat=True
+    )
+    last = max(fences, default=0)
+    return RefusedStage.CLAIM if call.fence == last else RefusedStage.ENVIO
+
+
+def _stored_refusal(
+    query: PaymentQuery, call: ProviderCall, receipt: ConsultationCall
+) -> PaymentQuery:
+    """Settle a refusal stored on the call (at dispatch, or by a moved retry's claim).
+
+    The saved cause decides; its stage is read back from the call (AXRM-045).
+    """
+    query.refused_stage = _stored_stage(call)
+    return _authority_refusal(query, call.provider_code, receipt)
+
+
 def _refused_call(
     query: PaymentQuery, call: ProviderCall, receipt: ConsultationCall
 ) -> PaymentQuery:
     """End by a billed 403's cause, or by the cause recorded with a refusal."""
     if call.state == CallState.AUTHORITY:
-        # Refused at dispatch and settled on redelivery: the saved cause decides.
-        return _authority_refusal(query, call.provider_code, receipt)
+        return _stored_refusal(query, call, receipt)
     return _finish(
         query,
         DENIAL_ENDINGS.get(own_denial(call), PaymentQueryState.FALHA),
@@ -809,7 +836,9 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
     try:
         row = reserve(query.tenant_id, query.link_id, request)
     except AdmissionDeniedError as error:
-        return _refused(query, index, digest, key, error, runner=runner)
+        return _refused(
+            query, index, digest, key, error, runner=runner, stage=RefusedStage.RESERVA
+        )
     if not _own(query, index, runner):
         # A live runner owns this consultation's settlement; it is left alone. If
         # it was finished meanwhile, this page is never sent: release it now.
@@ -818,6 +847,7 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
             if stored.state not in ACTIVE_QUERY_STATES:
                 _release_unused(stored)
             return stored
+    stage = RefusedStage.CLAIM
     try:
         # Admission is checked again at claim and at dispatch: a firm issue opened
         # after the reservation refuses here, settled with the cause it names.
@@ -835,6 +865,7 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
                 )
             )
             return _settle_page(query, index, digest, row.pk, adapter, runner=runner)
+        stage = RefusedStage.ENVIO
         adapter = PageAdapter(
             SerproAdapter(
                 _transport(cast("Environment", query.environment)), parties, data
@@ -842,7 +873,7 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
         )
         perform(ticket, adapter, keep=_keeper(query, index, adapter))
     except AdmissionDeniedError as refusal:
-        return _refused(query, index, digest, key, refusal, runner=runner)
+        return _refused(query, index, digest, key, refusal, runner=runner, stage=stage)
     return _settle_page(query, index, digest, row.pk, adapter, runner=runner)
 
 
@@ -951,7 +982,7 @@ def _ends_before_pages(query: PaymentQuery) -> PaymentQuery | None:
             return _refused_quota(
                 query, query.pages_fetched, receipt, saved.provider_code
             )
-        return _authority_refusal(query, saved.provider_code, receipt)
+        return _stored_refusal(query, saved, receipt)
     if not _initiator_allowed(query):
         return _finish(query, PaymentQueryState.FALHA, "solicitante_sem_permissao")
     return None
