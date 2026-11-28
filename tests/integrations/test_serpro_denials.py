@@ -933,7 +933,12 @@ def test_a_page_2_block_after_a_billed_page_1_states_both_pages(
         1,
     )
     detail = history(world, refused)
-    assert "A admissão recusou a consulta por um bloqueio do escritório" in detail
+    # The issue opened before page 2 was reserved: refused at its reservation.
+    assert getattr(refused, "refused_stage", None) == "reserva"
+    assert (
+        "A página 2 foi recusada ao ser reservada, por um bloqueio do escritório"
+        in (detail)
+    )
     assert "antes do envio" not in detail
 
 
@@ -2352,3 +2357,119 @@ def test_a_pause_at_the_receipt_first_claim_reaches_the_task(
         ["reserved"],
     )
     assert world.sent("/Emitir") == []
+
+
+def _after_real(name: str, then: Callable[[], None]) -> Callable[..., Any]:
+    """Run the protocol's own `name` step, then cause the refusal (AXRM-045)."""
+    real = getattr(import_module("apps.integrations.call_protocol"), name)
+
+    def step(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        done = real(*args, **kwargs)
+        then()
+        return done
+
+    return step
+
+
+@DB
+def test_a_client_revoked_after_reservation_reads_in_force_then_revoked(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 00004 in force when page 1 is reserved, then revoked before its claim.
+    monkeypatch.setattr(
+        payments, "reserve", _after_real("reserve", lambda: _revoke(world))
+    )
+    refused = world.consult()
+    # Then the claim refused it, and history states it was in force at the
+    # reservation and refused when the page was taken up for sending.
+    assert getattr(refused, "refused_stage", None) == "claim"
+    assert history(world, refused) == (
+        "A página 1 foi recusada ao ser assumida para envio, depois de reservada: a "
+        "procuração eletrônica do cliente (00004) estava em vigor quando a página 1 "
+        "foi reservada e deixou de estar antes do envio. Nenhuma página foi enviada."
+    )
+
+
+@DB
+def test_each_recorded_stage_has_its_own_page_sentence(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a firm issue open before the reservation: refused at reservation.
+    _block_without_a_403(world)
+    at_reservation = world.consult()
+    assert getattr(at_reservation, "refused_stage", None) == "reserva"
+    assert "A página 1 foi recusada ao ser reservada, por um bloqueio" in history(
+        world, at_reservation
+    )
+    with tenant_context(world.termo.tenant.pk):
+        FirmIntegrationIssue.objects.update(state="resolvida")
+    # When an issue opens after the claim: refused live, at dispatch.
+    monkeypatch.setattr(
+        payments, "claim", _after_real("claim", lambda: _block_without_a_403(world))
+    )
+    at_dispatch = world.consult(nonce="consulta-2")
+    assert getattr(at_dispatch, "refused_stage", None) == "envio"
+    assert (
+        "A página 1 foi recusada no envio, depois de reservada e assumida, antes do "
+        "1º byte, por um bloqueio"
+    ) in history(world, at_dispatch)
+
+
+@DB
+def test_a_dispatch_refusal_settled_on_redelivery_keeps_its_stage(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a refusal saved at dispatch, and the worker dead before settling it.
+    query = _stopped_at_settlement(world, monkeypatch, lambda: _revoke(world))
+    lease_runs_out(world, query.pk)
+    settled = payments.run_payment_query(query.tenant_id, query.pk)
+    # Then its redelivered settlement reads the dispatch stage from the stored
+    # call: claimed past its last attempt's fence, then refused.
+    assert getattr(settled, "refused_stage", None) == "envio"
+    assert "A página 1 foi recusada no envio, depois de reservada e assumida" in (
+        history(world, settled)
+    )
+
+
+@DB
+@pytest.mark.parametrize("site", ["claim", "retry-claim"])
+def test_a_moved_page_states_the_claim_that_refused_it(
+    world: World, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    # Given the connection version moves at page 1's claim, or at its retry's
+    # claim after a complete 401 (the retry's refusal is settled from the call).
+    protocol = import_module("apps.integrations.call_protocol")
+    module = payments if site == "claim" else protocol
+    real = module.claim
+
+    def renew_then_claim(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        _renew(world)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "claim", renew_then_claim)
+    if site == "retry-claim":
+        world.script(Reply(status=401))
+    refused = world.consult()
+    # Then both read the claim stage; the retry names the new attempt of a page
+    # already sent once without a charge.
+    assert getattr(refused, "refused_stage", None) == "claim"
+    page = "A página 1" if site == "claim" else "A nova tentativa da página 1"
+    sent = (
+        "Nenhuma página foi enviada."
+        if site == "claim"
+        else "A página 1 foi enviada, sem cobrança."
+    )
+    assert history(world, refused) == (
+        f"{page} foi recusada ao ser assumida para envio, depois de reservada, sem "
+        f"registro da causa; a procuração do cliente não foi alterada. {sent}"
+    )
+
+
+def test_a_refusal_recorded_without_a_stage_keeps_its_history_wording() -> None:
+    # Given a refusal recorded before stages were (no stage, no page calls).
+    older = PaymentQuery(state="sem_procuracao", failure_code="autorizacao_ausente")
+    # Then it reads as before: no stage is guessed.
+    assert query_detail(older, []) == (
+        "A admissão recusou a consulta: a procuração eletrônica do cliente (00004) "
+        "não estava em vigor. Nenhuma página foi enviada."
+    )
