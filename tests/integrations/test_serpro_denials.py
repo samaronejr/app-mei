@@ -1023,9 +1023,10 @@ def test_a_partial_quota_after_a_billed_page_ends_by_the_budget_refusal(
         1,
     )
     assert len(world.sent()) == 1
+    # Its recorded stage is named: page 2's reservation (AXRM-045).
     assert history(world, stopped) == (
-        "O controle de custos recusou a página 2 antes do envio: o limite mensal "
-        "de consultas acabou. A página 1 foi enviada e cobrada."
+        "A página 2 foi recusada ao ser reservada, pelo controle de custos: o "
+        "limite mensal de consultas acabou. A página 1 foi enviada e cobrada."
     )
 
 
@@ -1691,9 +1692,9 @@ def _record_routes(
     real_refused, real_settle = payments._refused, payments._settle_page
 
     def refused_route(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        query_arg, index, scope, page_key, error = args[:5]
+        query_arg, index, scope, error = args[:4]
         routes["refused"].append(
-            (query_arg.pk, index, scope, page_key, f"{type(error).__name__}: {error}")
+            (query_arg.pk, index, scope, f"{type(error).__name__}: {error}")
         )
         return real_refused(*args, **kwargs)
 
@@ -1709,14 +1710,14 @@ def _record_routes(
 
 
 def _page_routes(
-    site: str, query_id: UUID, key: str, digest: str, target: dict[str, Any]
+    site: str, query_id: UUID, digest: str, target: dict[str, Any]
 ) -> tuple[list[object], dict[str, list[Any]]]:
     """What perform returns and which settlement route the page takes, per site:
     at the retry, the one 401 result has returned before settlement starts."""
     call_id = target["call"]["id"]
     if site == "claim":
         moved = f"VersionMovedError: {CallState.AUTHORITY}"
-        refused = [(query_id, 0, digest, key, moved)]
+        refused = [(query_id, 0, digest, moved)]
         return [], {"refused": refused, "settle": [], "counts": []}
     [observation] = target["observations"]
     result = (
@@ -1849,7 +1850,7 @@ def test_a_page_moved_at_its_claim_settles_its_own_query_from_the_refusal(
     # perform returned the 401's own result at the retry; the duplicate run
     # performed and settled nothing (gate review :758).
     assert [(row[0], row[1]) for row in refusals] == [(call.pk, "VersionMovedError")]
-    expected_performs, expected = _page_routes(site, query.pk, key, digest, target)
+    expected_performs, expected = _page_routes(site, query.pk, digest, target)
     _page_trace(
         expected_performs=expected_performs,
         expected=expected,
@@ -2186,9 +2187,9 @@ def test_a_401_first_send_stays_sent_when_its_retry_is_refused_at_dispatch(
     assert len(world.sent()) == 1
     # Then the 401 send stays in the history, and the refusal is its retry's.
     assert history(world, query) == (
-        "O controle de custos recusou a nova tentativa da página 1 antes do envio: "
-        "a reserva de custo da página venceu antes do envio. "
-        "A página 1 foi enviada, sem cobrança."
+        "A nova tentativa da página 1 foi recusada no envio, depois de reservada e "
+        "assumida, antes do 1º byte, pelo controle de custos: a reserva de custo da "
+        "página venceu antes do envio. A página 1 foi enviada, sem cobrança."
     )
 
 
@@ -2215,9 +2216,9 @@ def test_an_unknown_budget_code_on_a_later_page_names_that_page(
     world.script(page(support.darfs(100)))
     query = world.consult()
     assert (query.state, query.failure_code) == ("falha", "orcamento_novo")
-    # Then the generic budget sentence still names page 2 and the code.
+    # Then the budget sentence still names page 2, its stage and the code.
     assert history(world, query) == (
-        "O controle de custos recusou a página 2 antes do envio "
+        "A página 2 foi recusada ao ser reservada, pelo controle de custos "
         "(registro orcamento_novo). A página 1 foi enviada e cobrada."
     )
 

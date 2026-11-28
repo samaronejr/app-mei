@@ -175,6 +175,8 @@ class PaymentQuery(ClientRecord):
     refused_stage = models.CharField(
         max_length=16, blank=True, default="", choices=RefusedStage.choices
     )
+    # Whether it refused a retry (a new attempt after a sent page), frozen with it.
+    refused_retry = models.BooleanField(default=False)
     version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(default=timezone.now)
     started_at = models.DateTimeField(null=True, blank=True)

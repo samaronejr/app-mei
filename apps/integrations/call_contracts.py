@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol, Self
 
 from apps.integrations.models import ISSUE_SERVICE_LENGTH
 from apps.integrations.serpro.denials import result_cause
@@ -30,6 +30,12 @@ class StaleClaimError(Exception):
     """The lease, dispatch fence or execution epoch is no longer current."""
 
 
+# Where an admission or booking check refused a call (AXRM-045).
+RESERVE_SITE: Final = "reserve"
+CLAIM_SITE: Final = "claim"
+DISPATCH_SITE: Final = "dispatch"
+
+
 class AdmissionDeniedError(Exception):
     """Live provider, tenant, authority, approval or budget controls refuse I/O.
 
@@ -38,6 +44,12 @@ class AdmissionDeniedError(Exception):
     """
 
     reason: str = ""
+    # Set by the admission or booking check that raised it (AXRM-045): where it
+    # ran, whether it refused a retry, and the call it left (None: it created
+    # none). Blank for an error no such check raised, which is not a refusal.
+    site: str = ""
+    retry: bool = False
+    call_id: UUID | None = None
 
     def __init__(self, *args: object, reason: str = "") -> None:
         """Carry the bounded refusal code next to the refused state.
@@ -47,6 +59,11 @@ class AdmissionDeniedError(Exception):
         """
         super().__init__(*args)
         self.reason = reason or self.reason or (str(args[0]) if args else "")
+
+    def at(self, site: str, *, retry: bool, call_id: UUID | None) -> Self:
+        """Record the check that refused, on this refusal, and return it."""
+        self.site, self.retry, self.call_id = site, retry, call_id
+        return self
 
 
 class VersionMovedError(AdmissionDeniedError):

@@ -19,6 +19,7 @@ from apps.core.tenancy import tenant_context
 from apps.integrations import provider_journal
 from apps.integrations.budget_settlement import billing_result, release_unsent
 from apps.integrations.call_contracts import (
+    DISPATCH_SITE,
     AdmissionDeniedError,
     CallResult,
     Claim,
@@ -214,7 +215,7 @@ def _prepare(ticket: Claim) -> Dispatch | AdmissionDeniedError | StaleClaimError
         admit(call, tenant, operation)
     except AdmissionDeniedError as error:
         record_refusal(call, error)
-        return error
+        return error.at(DISPATCH_SITE, retry=call.attempts > 0, call_id=call.pk)
     # Policy/authority locks may have blocked past the lease deadline.
     if call.lease_until <= timezone.now():
         uncertain(call)

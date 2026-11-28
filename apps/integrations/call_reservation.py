@@ -11,7 +11,10 @@ from apps.integrations.budget_alerts import refused
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.budget_settlement import release
 from apps.integrations.call_contracts import (
+    CLAIM_SITE,
     MAX_ATTEMPTS,
+    RESERVE_SITE,
+    AdmissionDeniedError,
     CallRequest,
     Claim,
     IntentConflictError,
@@ -66,7 +69,11 @@ def reserve(tenant_id: UUID, link_id: UUID, request: CallRequest) -> ProviderCal
             link_version=link.version,
             credential_generation=link.credential_generation,
         )
-        admit(call, tenant, operation)
+        try:
+            admit(call, tenant, operation)
+        except AdmissionDeniedError as error:
+            error.at(RESERVE_SITE, retry=False, call_id=None)  # no call was created
+            raise
         call.save()
         denial = None
         try:
@@ -82,7 +89,7 @@ def reserve(tenant_id: UUID, link_id: UUID, request: CallRequest) -> ProviderCal
             refused(call)
         call.save()
     if denial is not None:
-        raise denial
+        raise denial.at(RESERVE_SITE, retry=False, call_id=call.pk)
     return call
 
 
@@ -112,9 +119,10 @@ def claim(tenant_id: UUID, call_id: UUID) -> Claim | None:
         ):
             return None
         operation = operation_for(call.operation)
+        retry = call.state == CallState.RETRY
         try:
             admit(call, tenant, operation)
-            if call.state == CallState.RETRY and operation.journaled:
+            if retry and operation.journaled:
                 reservation = operation.policy.reserve(call)
                 call.reserved_microbrl = reservation.microbrl
                 call.tariff_revision = reservation.tariff_revision
@@ -131,7 +139,10 @@ def claim(tenant_id: UUID, call_id: UUID) -> Claim | None:
             # released here, then raised once this commits; every other refusal
             # rolls this claim back and reaches the caller unchanged (AXRM-045).
             record_refusal(call, error)
-            refusal = error
+            refusal = error.at(CLAIM_SITE, retry=retry, call_id=call.pk)
+        except AdmissionDeniedError as error:
+            error.at(CLAIM_SITE, retry=retry, call_id=call.pk)
+            raise
         else:
             call.fence += 1
             call.lease_owner = uuid4()
