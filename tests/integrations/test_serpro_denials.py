@@ -49,6 +49,7 @@ from apps.integrations.serpro.work import ADMISSION_REFUSED, CLIENT_ABSENT, TERM
 from apps.integrations.transport_types import ProviderResponse
 from apps.obligations.models import FederalConsultation, FederalPayment
 from apps.obligations.models.federal import FederalConsultationKind
+from apps.tenants.models import Membership, TenantRole
 from tests.fakes.provider import Reply
 from tests.integrations import pagtoweb_support as support
 from tests.integrations.pagtoweb_support import World, denied, page, world
@@ -2912,3 +2913,336 @@ def test_a_quota_refusal_committed_at_reservation_cites_its_own_call(
             )
         )
     assert (refs, _stage(refused)) == ([str(call.pk)], "reserva")
+
+
+# Round-3 repair witnesses (AXRM-045-stage-repair2-plan.md, the REJECT at :871).
+
+
+def _receipts(world: World) -> list[tuple[str, str]]:
+    with tenant_context(world.termo.tenant.pk):
+        return list(
+            FederalConsultation.objects.filter(client=world.termo.client)
+            .order_by("created_at")
+            .values_list("provider_ref", "scope_digest")
+        )
+
+
+def _bad_quote(world: World) -> None:
+    """A valid budget row whose tariff revision the pricing contract rejects."""
+    with tenant_context(world.termo.tenant.pk):
+        ProviderBudget.objects.update(tariff_revision="bad/revision")
+
+
+def _ending(query: PaymentQuery) -> tuple[object, ...]:
+    return (
+        query.state,
+        query.failure_code,
+        _stage(query),
+        getattr(query, "refused_retry", None),
+    )
+
+
+@DB
+def test_a_refusal_saved_between_the_two_preflights_decides_the_ending(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    django_capture_on_commit_callbacks: Any,  # noqa: ANN401 - pytest-django fixture
+) -> None:
+    # Given a staff consultation past its first preflight; before it enters page 1,
+    # another delivery's real reservation commits a quota refusal on page 1 and
+    # stops before settling, and then the requester loses access.
+    actor, tenant = world.termo.actor, world.termo.tenant.pk
+    with tenant_context(tenant), django_capture_on_commit_callbacks():
+        query = payments.queue_payment_consultation(
+            actor,
+            world.termo.client.pk,
+            support.WINDOW,
+            expected_latest=None,
+            nonce="p",
+        )
+    real_page = payments._page
+    entered: list[int] = []
+
+    def die(*_args: object, **_kwargs: object) -> None:
+        raise SystemExit
+
+    def page_after_another_delivery(*args: Any) -> Any:  # noqa: ANN401
+        if not entered:
+            entered.append(1)
+            _no_cap(world)
+            other = (*args[:3], uuid4())
+            with monkeypatch.context() as patch:
+                patch.setattr(payments, "_refused", die)
+                with pytest.raises(SystemExit):
+                    real_page(*other)
+            with tenant_context(tenant):
+                Membership.objects.filter(user=actor).update(
+                    role=TenantRole.STAFF_ACCOUNTANT
+                )
+        return real_page(*args)
+
+    monkeypatch.setattr(payments, "_page", page_after_another_delivery)
+    settled = payments.run_payment_query(tenant, query.pk)
+    # Then the saved refusal decides it, never the fresh permission check.
+    assert _ending(settled) == ("cota_esgotada", "cota_esgotada", "reserva", False)
+    [call] = world.calls()
+    assert (call.state, call.tariff_revision) == (CallState.QUOTA, "")
+    assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
+    assert world.sent() == []
+    assert history(world, settled) == (
+        "A página 1 foi recusada ao ser reservada, pelo controle de custos: o limite "
+        "mensal de consultas acabou. Nenhuma página foi enviada."
+    )
+
+
+@DB
+def test_a_malformed_quote_at_reservation_is_a_booking_refusal_at_its_site(
+    world: World,
+) -> None:
+    # Given a budget row whose tariff revision the pricing contract rejects.
+    _bad_quote(world)
+    escaped = _escaped(world.consult)
+    # Then the booking refusal ends the consultation at its reservation, citing
+    # no call (the insert rolled back) and the page's own digest.
+    assert escaped == []
+    query = _stored_query(world)
+    assert _ending(query) == ("falha", "integracao_bloqueada", "reserva", False)
+    assert world.calls() == []
+    assert _receipts(world) == [("", _page_scope(world, query)[1])]
+    assert world.sent() == []
+    assert history(world, query) == (
+        "A página 1 foi recusada ao ser reservada (registro integracao_bloqueada). "
+        "Nenhuma página foi enviada."
+    )
+
+
+@DB
+def test_a_malformed_quote_at_the_retry_claim_is_refused_at_that_claim(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given page 1's complete 401, and the tariff revision turned malformed right
+    # before the retry claim books the retry (a control: tagged already).
+    protocol = import_module("apps.integrations.call_protocol")
+    refusals: list[tuple[UUID, str, str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        protocol,
+        "claim",
+        _recording_claim(world, protocol, refusals, lambda _id: _bad_quote(world)),
+    )
+    world.script(Reply(status=401))
+    refused = world.consult()
+    # Then the retry's claim refused it, citing the page's call.
+    assert _ending(refused) == ("falha", "integracao_bloqueada", "claim", True)
+    [call] = world.calls()
+    assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
+    assert (call.state, call.fence, call.attempts) == (CallState.RETRY, 1, 1)
+    assert len(world.sent()) == 1
+    assert [slot[:2] for slot in _slots(_target(world, call.pk))] == [(1, "released")]
+    assert history(world, refused) == (
+        "A nova tentativa da página 1 foi recusada ao ser assumida para envio "
+        "(registro integracao_bloqueada). A página 1 foi enviada, sem cobrança."
+    )
+
+
+def _cause_after_claim(
+    patch: pytest.MonkeyPatch, module: ModuleType, cause: Callable[[], None]
+) -> None:
+    real = module.claim
+
+    def claim(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        ticket = real(*args, **kwargs)
+        cause()
+        return ticket
+
+    patch.setattr(module, "claim", claim)
+
+
+def _install(
+    kind: str, world: World, patch: pytest.MonkeyPatch, settings: SettingsWrapper
+) -> None:
+    """Cause one recorded refusal of `kind` on page 1."""
+    protocol = import_module("apps.integrations.call_protocol")
+    if kind == "reserve-quota":
+        _no_cap(world)
+    elif kind == "claim-moved":
+        real = protocol.claim
+
+        def renew_then_claim(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            _renew(world)
+            return real(*args, **kwargs)
+
+        patch.setattr(payments, "claim", renew_then_claim)
+    elif kind == "retry-dispatch-pause":
+        world.script(Reply(status=401))
+        _cause_after_claim(
+            patch, protocol, lambda: setattr(settings, "SERPRO_PAUSED", True)
+        )
+    else:
+        cause = {
+            "dispatch-authority": lambda: _revoke(world),
+            "dispatch-quota": lambda: _turn_the_window(world),
+            "dispatch-pause": lambda: setattr(settings, "SERPRO_PAUSED", True),
+        }[kind]
+        _cause_after_claim(patch, payments, cause)
+
+
+DISPATCH: Final = (
+    "A página 1 foi recusada no envio, depois de reservada e assumida, antes do 1º byte"
+)
+NONE_SENT: Final = "Nenhuma página foi enviada."
+# One recorded refusal, one ending: (state, code, stage, retry, history).
+RECORDED: Final[dict[str, tuple[object, ...]]] = {
+    "reserve-quota": (
+        "cota_esgotada",
+        "cota_esgotada",
+        "reserva",
+        False,
+        (
+            "A página 1 foi recusada ao ser reservada, pelo controle de custos: o "
+            f"limite mensal de consultas acabou. {NONE_SENT}"
+        ),
+    ),
+    "claim-moved": (
+        "falha",
+        ADMISSION_REFUSED,
+        "claim",
+        False,
+        (
+            "A página 1 foi recusada ao ser assumida para envio, depois de "
+            f"reservada, sem registro da causa; {KEPT}. {NONE_SENT}"
+        ),
+    ),
+    "dispatch-authority": (
+        "sem_procuracao",
+        CLIENT_ABSENT,
+        "envio",
+        False,
+        (
+            f"{DISPATCH}: a procuração eletrônica do cliente (00004) estava em "
+            "vigor quando a página 1 foi reservada e deixou de estar antes do "
+            f"envio. {NONE_SENT}"
+        ),
+    ),
+    "dispatch-quota": (
+        "cota_esgotada",
+        "reserva_vencida",
+        "envio",
+        False,
+        (
+            f"{DISPATCH}, pelo controle de custos: a reserva de custo da página "
+            f"venceu antes do envio. {NONE_SENT}"
+        ),
+    ),
+    "dispatch-pause": (
+        "falha",
+        "pausada",
+        "envio",
+        False,
+        f"{DISPATCH} (registro pausada). {NONE_SENT}",
+    ),
+    "retry-dispatch-pause": (
+        "falha",
+        "pausada",
+        "envio",
+        True,
+        (
+            "A nova tentativa da página 1 foi recusada no envio, depois de "
+            "reservada e assumida, antes do 1º byte (registro pausada). A página 1 "
+            "foi enviada, sem cobrança."
+        ),
+    ),
+}
+
+
+@DB
+@pytest.mark.parametrize("twin", ["live", "retaken"])
+@pytest.mark.parametrize("kind", list(RECORDED))
+def test_a_recorded_refusal_ends_the_same_live_or_retaken(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: SettingsWrapper,
+    kind: str,
+    twin: str,
+) -> None:
+    # Given one refusal the protocol records on page 1's call, settled by its own
+    # runner, or retaken after that runner died before settling it.
+    if twin == "live":
+        _install(kind, world, monkeypatch, settings)
+        query = world.consult()
+    else:
+        with monkeypatch.context() as patch:
+            _install(kind, world, patch, settings)
+            patch.setattr(payments, "_refused", lambda *_a, **_k: _exit())
+            with pytest.raises(SystemExit):
+                world.consult()
+        query = _redeliver(world, _stored_query(world).pk)
+    # Then both twins end alike, citing the page's call.
+    state, code, stage, retry, detail = RECORDED[kind]
+    assert _ending(query) == (state, code, stage, retry)
+    [call] = world.calls()
+    assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
+    assert history(world, query) == detail
+
+
+def _exit() -> None:
+    raise SystemExit
+
+
+@DB
+@pytest.mark.parametrize("site", ["retry-claim", "retry-dispatch"])
+def test_a_client_revoked_before_the_retry_names_the_refused_retry(
+    world: World, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    # Given page 1's complete 401 (sent), then the client's 00004 revoked right
+    # before the retry's claim, or right after it, before its dispatch.
+    protocol = import_module("apps.integrations.call_protocol")
+    if site == "retry-claim":
+        refusals: list[tuple[UUID, str, str, str, dict[str, Any]]] = []
+        monkeypatch.setattr(
+            protocol,
+            "claim",
+            _recording_claim(world, protocol, refusals, lambda _id: _revoke(world)),
+        )
+    else:
+        _cause_after_claim(monkeypatch, protocol, lambda: _revoke(world))
+    world.script(Reply(status=401))
+    refused = world.consult()
+    # Then the clause names the refused retry, never the page's first send.
+    opening = {
+        "retry-claim": "ao ser assumida para envio",
+        "retry-dispatch": "no envio, depois de reservada e assumida, antes do 1º byte",
+    }[site]
+    assert history(world, refused) == (
+        f"A nova tentativa da página 1 foi recusada {opening}: a procuração "
+        "eletrônica do cliente (00004) não estava em vigor para essa nova "
+        "tentativa. A página 1 foi enviada, sem cobrança."
+    )
+    assert (_stage(refused), getattr(refused, "refused_retry", None)) == (
+        "claim" if site == "retry-claim" else "envio",
+        True,
+    )
+    [call] = world.calls()
+    assert len(world.sent()) == 1
+    assert [slot[:2] for slot in _slots(_target(world, call.pk))] == (
+        [(1, "released")]
+        if site == "retry-claim"
+        else [(1, "released"), (2, "released")]
+    )
+
+
+def test_the_expired_reservation_sentence_names_the_refused_retry() -> None:
+    # Given a retry's reservation that expired between its claim and dispatch,
+    # after page 1's first send without a charge.
+    query = PaymentQuery(state="cota_esgotada", failure_code="reserva_vencida")
+    setattr(query, "refused_stage", "envio")  # noqa: B010 - absent on the red tree
+    setattr(query, "refused_retry", True)  # noqa: B010 - absent on the red tree
+    sent = import_module("apps.integrations.serpro.payments_panel").PageFact(
+        1, sent=True, billed="nao", refused=False
+    )
+    # Then the reason names the retry's reservation, never the page's first send.
+    assert query_detail(query, [sent]) == (
+        "A nova tentativa da página 1 foi recusada no envio, depois de reservada e "
+        "assumida, antes do 1º byte, pelo controle de custos: a reserva de custo "
+        "dessa nova tentativa venceu antes de ela ser enviada. A página 1 foi "
+        "enviada, sem cobrança."
+    )
