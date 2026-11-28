@@ -16,6 +16,7 @@ def refuse_reverse_with_stages(
     column drop that follows in the same transaction. It reads every firm's rows
     on the migration connection (app_migrator holds BYPASSRLS).
     """
+    # CROSS_TENANT_OK: the rollback guard reads every firm's consultations on purpose.
     with editor.connection.cursor() as cursor:
         cursor.execute("LOCK TABLE integrations_paymentquery IN SHARE MODE")
         cursor.execute(
