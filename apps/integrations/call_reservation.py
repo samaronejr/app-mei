@@ -87,6 +87,10 @@ def reserve(tenant_id: UUID, link_id: UUID, request: CallRequest) -> ProviderCal
             call.state = CallState.QUOTA
             call.provider_code = error.reason
             refused(call)
+        except AdmissionDeniedError as error:
+            # Any other booking veto rolls the insert back: it leaves no call.
+            error.at(RESERVE_SITE, retry=False, call_id=None)
+            raise
         call.save()
     if denial is not None:
         raise denial.at(RESERVE_SITE, retry=False, call_id=call.pk)

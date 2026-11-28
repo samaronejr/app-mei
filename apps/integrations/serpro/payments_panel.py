@@ -197,6 +197,12 @@ def _client_refusal_text(query: PaymentQuery) -> str:
         return f"A admissão recusou a consulta: {absent} não estava em vigor."
     if query.refused_stage == RefusedStage.RESERVA:
         return f"{refused_at(query)}: {absent} não estava em vigor."
+    if query.refused_retry:
+        # Only the refused retry is proven: the page's first send is stated apart.
+        return (
+            f"{refused_at(query)}: {absent} não estava em vigor para essa nova "
+            "tentativa."
+        )
     # The reservation admitted this same authority before it was refused.
     number = refused_page(query)
     return (
@@ -225,6 +231,12 @@ QUOTA_REASONS: Final = {
     "tarifa_invalida": "a tarifa cadastrada para esta consulta é inválida",
     "reserva_ausente": "a reserva de custo da página não foi encontrada",
     "reserva_vencida": "a reserva de custo da página venceu antes do envio",
+}
+# A retry's own reason where the page-wide one would narrate its first send.
+RETRY_REASONS: Final = {
+    "reserva_vencida": (
+        "a reserva de custo dessa nova tentativa venceu antes de ela ser enviada"
+    ),
 }
 # Recorded by older releases without the budget's reason.
 LEGACY_QUOTA: Final = "cota_esgotada_parcial"
@@ -365,11 +377,9 @@ def _quota_text(query: PaymentQuery, pages: list[PageFact]) -> str:
     """
     code = query.failure_code
     if stage_text(query):
-        cause = (
-            f": {QUOTA_REASONS[code]}."
-            if code in QUOTA_REASONS
-            else f" (registro {code})."
-        )
+        reason = RETRY_REASONS.get(code) if query.refused_retry else None
+        reason = reason or QUOTA_REASONS.get(code)
+        cause = f": {reason}." if reason else f" (registro {code})."
         return f"{refused_at(query)}, pelo controle de custos{cause}"
     cited = [page for page in pages if page.refused and page.code == code]
     refused = cited or [page for page in pages if page.refused]

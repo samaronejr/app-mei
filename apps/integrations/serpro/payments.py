@@ -654,11 +654,11 @@ def _refused(
             and str(error) == CallState.AUTHORITY
         ):
             return _authority_refusal(query, error.reason, _receipt(query, digest, ref))
+        # Dispatch records every refusal on its call: the ending keeps that code,
+        # as its settlement from the record does; an unrecorded one stays generic.
+        code = error.reason if error.site == DISPATCH_SITE else "integracao_bloqueada"
         return _finish(
-            query,
-            PaymentQueryState.FALHA,
-            "integracao_bloqueada",
-            receipt=_receipt(query, digest, ref),
+            query, PaymentQueryState.FALHA, code, receipt=_receipt(query, digest, ref)
         )
 
 
@@ -853,6 +853,9 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
         current = _settling(query.pk, index, runner)
         if current is None:
             return _stored(query.pk)
+        ended = _saved_ending(current, index)
+        if ended is not None:
+            return ended
         # A kept page costs nothing more: it is adopted below whoever asked.
         if _kept_page(current, index) is None and not _initiator_allowed(current):
             return _finish(
@@ -985,6 +988,24 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
         return _run(tenant_id, query_id, runner)
 
 
+def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
+    """End by a refusal already saved on page `index`'s call, else None.
+
+    Read before every fresh permission or termo check, at both preflights: a
+    refusal the protocol recorded for the open page is the one it settles with.
+    One committed after this read never amends the ending (AXRM-045).
+    """
+    saved = ProviderCall.objects.filter(
+        client_id=query.client_id,
+        request_key=_page_key(query, index),
+        state__in=RECORDED_REFUSALS,
+    ).first()
+    if saved is None:
+        return None
+    receipt = _receipt(query, saved.request_digest, str(saved.pk))
+    return _settle_saved(query, index, saved, receipt)
+
+
 def _ends_before_pages(query: PaymentQuery) -> PaymentQuery | None:
     """End a consultation that must not reach its next page, else None.
 
@@ -992,14 +1013,9 @@ def _ends_before_pages(query: PaymentQuery) -> PaymentQuery | None:
     pause) is authoritative: it is settled from that record first, before any
     re-check of the firm's or the client's state (AXRM-045).
     """
-    saved = ProviderCall.objects.filter(
-        client_id=query.client_id,
-        request_key=_page_key(query, query.pages_fetched),
-        state__in=RECORDED_REFUSALS,
-    ).first()
-    if saved is not None:
-        receipt = _receipt(query, saved.request_digest, str(saved.pk))
-        return _settle_saved(query, query.pages_fetched, saved, receipt)
+    ended = _saved_ending(query, query.pages_fetched)
+    if ended is not None:
+        return ended
     if not _initiator_allowed(query):
         return _finish(query, PaymentQueryState.FALHA, "solicitante_sem_permissao")
     return None
