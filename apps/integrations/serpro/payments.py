@@ -120,6 +120,7 @@ from apps.integrations.serpro.pagtoweb import (
     page_rows,
 )
 from apps.integrations.serpro.parties import termo_parties
+from apps.integrations.serpro.reauthentication import COMPLETE_401, FIRST_ATTEMPT
 from apps.integrations.serpro.work import (
     ADMISSION_REFUSED,
     CLEARED_PREFIX,
@@ -605,6 +606,24 @@ SITE_STAGES: Final = {
     CLAIM_SITE: RefusedStage.CLAIM,
     DISPATCH_SITE: RefusedStage.ENVIO,
 }
+# The states a refused admission leaves recorded on its call (`record_refusal`).
+RECORDED_REFUSALS: Final = (CallState.AUTHORITY, CallState.PAUSED, CallState.QUOTA)
+
+
+def _committed_own(error: AdmissionDeniedError) -> bool:
+    """Whether the refusing check committed this refusal on its own call.
+
+    Dispatch records its refusal before raising it, a reservation's budget refusal
+    commits its own row, and a moved claim records then raises. Every other veto
+    rolled back, even one naming an existing call (AXRM-045).
+    """
+    if error.call_id is None:
+        return False
+    return (
+        error.site == DISPATCH_SITE
+        or (error.site == RESERVE_SITE and isinstance(error, BudgetDeniedError))
+        or (error.site == CLAIM_SITE and isinstance(error, VersionMovedError))
+    )
 
 
 def _refused(
@@ -630,6 +649,13 @@ def _refused(
         if settling is None:
             return _stored(query.pk)
         query = settling
+        if not _committed_own(error):
+            # No refusal of its own is on the page's call. One another delivery
+            # saved there since is the recorded fact: it settles whole, by its own
+            # cause, digest and call, never grafted onto this veto (AXRM-045).
+            ended = _saved_ending(query, index)
+            if ended is not None:
+                return ended
         query.refused_stage = stage
         query.refused_retry = error.retry
         ref = str(error.call_id) if error.call_id is not None else ""
@@ -778,25 +804,55 @@ def _settle_page(  # noqa: PLR0911, PLR0913 - one outcome per finalized call sta
         )
 
 
-def _saved_refusal(call: ProviderCall) -> tuple[RefusedStage, bool]:
-    """Read where a refusal saved on the call happened, and whether a retry's.
+SAVED_AT_CLAIM: Final = (CallState.QUOTA, CallState.AUTHORITY)
+# What an intact protocol writer leaves on a refused page call (AXRM-045), by
+# whether the call was priced, whether a complete first 401 precedes the refusal,
+# and how many claims the refused attempt was granted: its stage, and the states
+# the protocol saves there.
+PROVEN_STAGES: Final = {
+    (False, False, 0): (RefusedStage.RESERVA, (CallState.QUOTA,)),
+    (True, False, 0): (RefusedStage.CLAIM, SAVED_AT_CLAIM),
+    (True, False, 1): (RefusedStage.ENVIO, RECORDED_REFUSALS),
+    (True, True, 0): (RefusedStage.CLAIM, SAVED_AT_CLAIM),
+    (True, True, 1): (RefusedStage.ENVIO, RECORDED_REFUSALS),
+}
+
+
+def _saved_refusal(call: ProviderCall) -> tuple[str, bool]:
+    """Read where a saved refusal happened and whether a retry's, when proven.
 
     Evidence for a refusal the protocol committed on the call only, never proof
-    of a live veto (AXRM-045). A reservation's quota refusal leaves no tariff; a
-    refused claim leaves the fence of its last attempt (none: 0), and a dispatch
-    refusal follows a claim that advanced it; an attempt on record makes it a
-    retry's refusal.
+    of a live veto (AXRM-045). Only the records an intact writer leaves place it:
+    the call's state, quote, fence and attempt count and, for a retry, the
+    complete first 401 with the fence it was sent under. Anything else proves
+    neither: the stage stays blank and the retry unset, the saved cause and
+    receipt untouched. The reservation's hold is not read; a refusal may be its
+    absence.
     """
-    if not call.tariff_revision:
-        return RefusedStage.RESERVA, False
-    fences = list(
-        ProviderCallAttempt.objects.filter(call_id=call.pk).values_list(
-            "fence", flat=True
+    seen = ProviderCallAttempt.objects.filter(call_id=call.pk, client_id=call.client_id)
+    first = (
+        seen.filter(
+            attempt_number=FIRST_ATTEMPT,
+            observation="result",
+            outcome=CallState.FAILED,
+            http_status=401,
+            provider_code=COMPLETE_401,
         )
+        .values_list("fence", flat=True)
+        .first()
     )
-    last = max(fences, default=0)
-    stage = RefusedStage.CLAIM if call.fence == last else RefusedStage.ENVIO
-    return stage, bool(fences)
+    retry = first is not None
+    claims = call.fence - (first or 0)
+    stage, states = PROVEN_STAGES.get(
+        (bool(call.tariff_revision), retry, claims), ("", ())
+    )
+    if (
+        call.state not in states
+        or call.attempts != int(retry)
+        or (not retry and seen.exists())
+    ):
+        return "", False
+    return stage, retry
 
 
 def _settle_saved(
@@ -858,9 +914,7 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
             return ended
         # A kept page costs nothing more: it is adopted below whoever asked.
         if _kept_page(current, index) is None and not _initiator_allowed(current):
-            return _finish(
-                current, PaymentQueryState.FALHA, "solicitante_sem_permissao"
-            )
+            return _denied_ending(current, index, "solicitante_sem_permissao")
     try:
         row = reserve(query.tenant_id, query.link_id, request)
     except AdmissionDeniedError as error:
@@ -991,9 +1045,10 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
 def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
     """End by a refusal already saved on page `index`'s call, else None.
 
-    Read before every fresh permission or termo check, at both preflights: a
-    refusal the protocol recorded for the open page is the one it settles with.
-    One committed after this read never amends the ending (AXRM-045).
+    Read before every fresh permission or termo check, at both preflights, and
+    again as the last read when such a check denies (`_denied_ending`): a refusal
+    the protocol recorded for the open page is the one it settles with. One
+    committed after the last read never amends the ending (AXRM-045).
     """
     saved = ProviderCall.objects.filter(
         client_id=query.client_id,
@@ -1004,6 +1059,16 @@ def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
         return None
     receipt = _receipt(query, saved.request_digest, str(saved.pk))
     return _settle_saved(query, index, saved, receipt)
+
+
+def _denied_ending(query: PaymentQuery, index: int, code: str) -> PaymentQuery:
+    """End by a fresh check's denial, unless page `index` has a saved refusal now.
+
+    The check ran under the consultation's lock, after the first read. A refusal
+    committed while it ran is read here, the last read before the ending is
+    chosen, and wins. One committed after this read never amends it (AXRM-045).
+    """
+    return _saved_ending(query, index) or _finish(query, PaymentQueryState.FALHA, code)
 
 
 def _ends_before_pages(query: PaymentQuery) -> PaymentQuery | None:
@@ -1017,7 +1082,7 @@ def _ends_before_pages(query: PaymentQuery) -> PaymentQuery | None:
     if ended is not None:
         return ended
     if not _initiator_allowed(query):
-        return _finish(query, PaymentQueryState.FALHA, "solicitante_sem_permissao")
+        return _denied_ending(query, query.pages_fetched, "solicitante_sem_permissao")
     return None
 
 
@@ -1035,7 +1100,7 @@ def _run(tenant_id: UUID, query_id: UUID, runner: UUID) -> PaymentQuery:
         parties = termo_parties(query.link.connection_id, query.client.cnpj)
         if parties is None:
             # The firm's termo, never the client's procuracao (AXRM-045).
-            return _finish(query, PaymentQueryState.FALHA, "termo_ausente")
+            return _denied_ending(query, query.pages_fetched, "termo_ausente")
         if query.state == PaymentQueryState.NA_FILA:
             query.state = PaymentQueryState.EM_ANDAMENTO
             query.started_at = timezone.now()
@@ -1070,10 +1135,6 @@ def queue_payment_receipt(actor: User, client_id: UUID, payment_id: UUID) -> Non
 
     args = (str(client.tenant_id), str(payment.pk), str(actor.pk))
     transaction.on_commit(lambda: emit_payment_receipt_task.delay(*args))
-
-
-# The states a refused admission leaves recorded on its call (`record_refusal`).
-RECORDED_REFUSALS: Final = (CallState.AUTHORITY, CallState.PAUSED, CallState.QUOTA)
 
 
 def emit_payment_receipt(

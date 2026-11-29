@@ -237,6 +237,7 @@ RETRY_REASONS: Final = {
     "reserva_vencida": (
         "a reserva de custo dessa nova tentativa venceu antes de ela ser enviada"
     ),
+    "reserva_ausente": "a reserva de custo dessa nova tentativa não foi encontrada",
 }
 # Recorded by older releases without the budget's reason.
 LEGACY_QUOTA: Final = "cota_esgotada_parcial"
