@@ -2535,6 +2535,16 @@ def _escaped(run: Callable[[], object]) -> list[str]:
     return []
 
 
+def _raised(run: Callable[[], object]) -> list[str]:
+    """Every error `run` lets reach its caller, by class and reason: an escape of
+    any kind then fails on the assertion, never before it."""
+    try:
+        run()
+    except Exception as error:  # noqa: BLE001 - the witness asserts on any escape
+        return [f"{type(error).__name__}: {getattr(error, 'reason', '') or error}"]
+    return []
+
+
 def _not_settled(world: World) -> None:
     """One send, the consultation still active, unstaged, and no receipt."""
     query = _stored_query(world)
@@ -3002,10 +3012,11 @@ def test_a_malformed_quote_at_reservation_is_a_booking_refusal_at_its_site(
 ) -> None:
     # Given a budget row whose tariff revision the pricing contract rejects.
     _bad_quote(world)
-    escaped = _escaped(world.consult)
+    raised = _raised(world.consult)
     # Then the booking refusal ends the consultation at its reservation, citing
-    # no call (the insert rolled back) and the page's own digest.
-    assert escaped == []
+    # no call (the insert rolled back) and the page's own digest: nothing of any
+    # kind escapes its settlement.
+    assert raised == []
     query = _stored_query(world)
     assert _ending(query) == ("falha", "integracao_bloqueada", "reserva", False)
     assert world.calls() == []
