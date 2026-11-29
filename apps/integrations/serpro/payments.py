@@ -653,6 +653,7 @@ def _refused(
             # No refusal of its own is on the page's call. One another delivery
             # saved there since is the recorded fact: it settles whole, by its own
             # cause, digest and call, never grafted onto this veto (AXRM-045).
+            _unless_kept(query, index)
             ended = _saved_ending(query, index)
             if ended is not None:
                 return ended
@@ -1039,7 +1040,12 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
     assert_no_transaction()
     runner = uuid4()
     with _alive(runner):
-        return _run(tenant_id, query_id, runner)
+        while True:
+            try:
+                return _run(tenant_id, query_id, runner)
+            except _AdoptKeptPage:
+                # The decision that would have failed it rolled back: adopt it.
+                continue
 
 
 def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
@@ -1061,13 +1067,29 @@ def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
     return _settle_saved(query, index, saved, receipt)
 
 
+class _AdoptKeptPage(Exception):  # noqa: N818 - a restart signal, not an error
+    """A page another runner paid for and kept became adoptable mid-decision.
+
+    Raised before any failure is written, so the decision's transaction rolls
+    back; `run_payment_query` re-enters through `_adopt` (AXRM-045).
+    """
+
+
+def _unless_kept(query: PaymentQuery, index: int) -> None:
+    """Restart through adoption when page `index` was paid for and kept since."""
+    if _kept_page(query, index) is not None:
+        raise _AdoptKeptPage
+
+
 def _denied_ending(query: PaymentQuery, index: int, code: str) -> PaymentQuery:
     """End by a fresh check's denial, unless page `index` has a saved refusal now.
 
     The check ran under the consultation's lock, after the first read. A refusal
     committed while it ran is read here, the last read before the ending is
-    chosen, and wins. One committed after this read never amends it (AXRM-045).
+    chosen, and wins. One committed after this read never amends it. A page paid
+    for and kept since is adopted instead, never dropped (AXRM-045).
     """
+    _unless_kept(query, index)
     return _saved_ending(query, index) or _finish(query, PaymentQueryState.FALHA, code)
 
 
