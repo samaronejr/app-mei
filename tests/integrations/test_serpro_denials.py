@@ -9,6 +9,7 @@ failure demotes nothing; an unknown code is `incerto`. No 403 is ever re-sent.
 
 import hashlib
 import json
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -52,9 +53,10 @@ from apps.obligations.models.federal import FederalConsultationKind
 from apps.tenants.models import Membership, TenantRole
 from tests.fakes.provider import Reply
 from tests.integrations import pagtoweb_support as support
+from tests.integrations import test_pagtoweb_ownership as ownership
 from tests.integrations.pagtoweb_support import World, denied, page, world
 from tests.integrations.serpro_support import serpro_module
-from tests.integrations.test_pagtoweb import receipts
+from tests.integrations.test_pagtoweb import receipts, runner, settled
 from tests.integrations.test_pagtoweb_ownership import lease_runs_out
 
 __all__ = ["world"]
@@ -3258,3 +3260,558 @@ def test_the_expired_reservation_sentence_names_the_refused_retry() -> None:
         "dessa nova tentativa venceu antes de ela ser enviada. A página 1 foi "
         "enviada, sem cobrança."
     )
+
+
+# Round-4 repair witnesses (AXRM-045-stage-repair3-plan.md, the REJECT at :893).
+# A refusal committed while a fresh check runs is forced in-lock by a second real
+# session, through the ownership file's Event gates: bounded waits, no sleeps.
+SAVED_QUOTA: Final = (
+    "A página 1 foi recusada ao ser reservada, pelo controle de custos: o limite "
+    "mensal de consultas acabou. Nenhuma página foi enviada."
+)
+
+
+def _on_main(
+    monkeypatch: pytest.MonkeyPatch, step: str, at: int, action: Callable[[], None]
+) -> None:
+    """Run `action`, then the real `payments.<step>`, at its `at`-th main call."""
+    real = getattr(payments, step)
+    calls: list[int] = []
+
+    def gated(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - any step
+        if threading.current_thread() is threading.main_thread():
+            calls.append(1)
+            if len(calls) == at:
+                action()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(payments, step, gated)
+
+
+class _Reserver:
+    """Another delivery parked at its real reservation of the same page 1."""
+
+    def __init__(
+        self,
+        world: World,
+        monkeypatch: pytest.MonkeyPatch,
+        capture: Any,  # noqa: ANN401
+    ) -> None:
+        self.query = ownership.staff_query(world, capture, "in-lock")
+        self.waiting, self.refused = ownership.Stop(), ownership.Stop()
+        ownership.stop_at(monkeypatch, "reserve", late=self.waiting)
+        ownership.stop_at(monkeypatch, "_refused", late=self.refused)
+        self.pool, self.late = runner("late", lambda: ownership.run(self.query))
+        assert self.waiting.entered.wait(timeout=10)
+        # Committed before this delivery locks anything: the other one must see it.
+        _no_cap(world)
+
+    def commit(self) -> None:
+        """Let it commit its quota refusal on page 1; it stops before settling."""
+        self.waiting.release.set()
+        assert self.refused.entered.wait(timeout=10)
+
+    def finish(self) -> str:
+        self.waiting.release.set()
+        self.refused.release.set()
+        try:
+            return self.late.result(timeout=25)
+        finally:
+            self.pool.shutdown(wait=True)
+
+
+def _demote(world: World) -> None:
+    ownership.access(world, TenantRole.STAFF_ACCOUNTANT)
+
+
+@DB
+@pytest.mark.parametrize("check", ["first-permission", "page-permission", "termo"])
+def test_a_refusal_committed_during_a_fresh_check_decides_the_ending(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    django_capture_on_commit_callbacks: Any,  # noqa: ANN401 - pytest-django fixture
+    check: str,
+) -> None:
+    # Given another delivery parked at page 1's real reservation; this delivery
+    # finds nothing saved, and while its fresh check runs the other commits a
+    # quota refusal on page 1, then the check denies.
+    other = _Reserver(world, monkeypatch, django_capture_on_commit_callbacks)
+    try:
+        if check == "first-permission":
+            _demote(world)
+            _on_main(monkeypatch, "_initiator_allowed", 1, other.commit)
+        elif check == "page-permission":
+            _on_main(monkeypatch, "_page", 1, lambda: _demote(world))
+            _on_main(monkeypatch, "_initiator_allowed", 2, other.commit)
+        else:
+
+            def termo_gone(*_args: object) -> None:
+                other.commit()
+
+            monkeypatch.setattr(payments, "termo_parties", termo_gone)
+        tenant = world.termo.tenant.pk
+        ended: list[PaymentQuery] = []
+        raised = _raised(
+            lambda: ended.append(payments.run_payment_query(tenant, other.query.pk))
+        )
+        before = _receipts(world)
+    finally:
+        late = other.finish()
+    # Then the refusal saved before the ending was chosen decides it, whole.
+    assert raised == []
+    assert _ending(ended[0]) == ("cota_esgotada", "cota_esgotada", "reserva", False)
+    [call] = world.calls()
+    assert (call.state, call.tariff_revision) == (CallState.QUOTA, "")
+    assert before == [(str(call.pk), call.request_digest)]
+    assert world.sent() == []
+    assert history(world, ended[0]) == SAVED_QUOTA
+    # And the other delivery, finding it settled, writes nothing more.
+    assert (late, _receipts(world)) == ("cota_esgotada", before)
+
+
+@DB
+def test_a_refusal_committed_after_the_last_read_never_amends_the_ending(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    django_capture_on_commit_callbacks: Any,  # noqa: ANN401 - pytest-django fixture
+) -> None:
+    # Given the same race, but the other delivery commits only once the ending
+    # was chosen from the last read (a control: the decision point).
+    other = _Reserver(world, monkeypatch, django_capture_on_commit_callbacks)
+    try:
+        _demote(world)
+        _on_main(monkeypatch, "_finish", 1, other.commit)
+        tenant = world.termo.tenant.pk
+        ended: list[PaymentQuery] = []
+        raised = _raised(
+            lambda: ended.append(payments.run_payment_query(tenant, other.query.pk))
+        )
+    finally:
+        late = other.finish()
+    # Then the permission ending stands; the later refusal is never grafted on.
+    assert raised == []
+    assert _ending(ended[0]) == ("falha", "solicitante_sem_permissao", "", False)
+    [call] = world.calls()
+    assert call.state == CallState.QUOTA
+    assert (late, _receipts(world)) == ("falha", [])
+
+
+@DB
+def test_a_vetoed_reservation_yields_to_a_refusal_saved_on_its_page(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given page 1's reservation vetoed by a firm block (no call); the block
+    # clears and another delivery commits a quota refusal on page 1 before this
+    # one settles its veto.
+    real = import_module("apps.integrations.call_protocol").reserve
+    vetoed: list[int] = []
+
+    def reserve_vetoed_then_saved(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        try:
+            return real(*args, **kwargs)
+        except AdmissionDeniedError:
+            if vetoed:
+                raise
+            vetoed.append(1)
+            with tenant_context(world.termo.tenant.pk):
+                FirmIntegrationIssue.objects.update(state="resolvida")
+            _no_cap(world)
+            with pytest.raises(BudgetDeniedError):
+                real(*args, **kwargs)
+            raise
+
+    _block_without_a_403(world)
+    monkeypatch.setattr(payments, "reserve", reserve_vetoed_then_saved)
+    ended: list[PaymentQuery] = []
+    raised = _raised(lambda: ended.append(world.consult()))
+    # Then the saved refusal settles whole: its cause, digest and call.
+    assert raised == []
+    assert _ending(ended[0]) == ("cota_esgotada", "cota_esgotada", "reserva", False)
+    [call] = world.calls()
+    assert (call.state, call.tariff_revision) == (CallState.QUOTA, "")
+    assert _receipts(world) == [(str(call.pk), call.request_digest)]
+    assert history(world, ended[0]) == SAVED_QUOTA
+
+
+@DB
+def test_a_rolled_back_claim_yields_to_a_refusal_saved_on_the_same_call(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given page 1's claim vetoed by the client's lost authority: rolled back, so
+    # the call stays claimable though the veto carries its id. Another delivery
+    # then claims that same call and its dispatch records the same cause.
+    protocol = import_module("apps.integrations.call_protocol")
+    dispatch = import_module("apps.integrations.call_dispatch")
+    real_claim = protocol.claim
+    vetoed: list[int] = []
+
+    def claim_vetoed_then_taken_over(tenant_id: UUID, call_id: UUID) -> Any:  # noqa: ANN401
+        if vetoed:
+            return real_claim(tenant_id, call_id)
+        vetoed.append(1)
+        _revoke(world)
+        try:
+            real_claim(tenant_id, call_id)
+        except AdmissionDeniedError:
+            support.declare_and_verify(world.termo)
+            ticket = real_claim(tenant_id, call_id)
+            assert ticket is not None
+            _revoke(world)
+            with pytest.raises(AdmissionDeniedError):
+                dispatch.begin_io(ticket)
+            raise
+        msg = "the claim was not vetoed"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(payments, "claim", claim_vetoed_then_taken_over)
+    ended: list[PaymentQuery] = []
+    raised = _raised(lambda: ended.append(world.consult()))
+    # Then the saved dispatch refusal decides it, at its own stage.
+    assert raised == []
+    [call] = world.calls()
+    assert _ending(ended[0]) == ("sem_procuracao", CLIENT_ABSENT, "envio", False)
+    assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
+    assert (call.state, call.fence) == (CallState.AUTHORITY, 1)
+    assert world.sent() == []
+
+
+@DB
+def test_my_own_committed_reservation_quota_keeps_its_live_tags(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given page 1's own reservation commits its quota refusal, and that call's
+    # records are then obscured before it settles (a control: never re-derived).
+    real = import_module("apps.integrations.call_protocol").reserve
+
+    def reserve_then_obscure(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        try:
+            return real(*args, **kwargs)
+        except BudgetDeniedError as error:
+            with tenant_context(world.termo.tenant.pk):
+                ProviderCall.objects.filter(pk=str(error.call_id)).update(attempts=1)
+            raise
+
+    _no_cap(world)
+    monkeypatch.setattr(payments, "reserve", reserve_then_obscure)
+    ended: list[PaymentQuery] = []
+    raised = _raised(lambda: ended.append(world.consult()))
+    # Then it keeps the boundary its own check recorded.
+    assert raised == []
+    [call] = world.calls()
+    assert _ending(ended[0]) == ("cota_esgotada", "cota_esgotada", "reserva", False)
+    assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
+
+
+def test_only_a_refusal_its_own_check_committed_skips_arbitration() -> None:
+    # Given each refusal shape a check can raise, with its site and call.
+    committed = getattr(payments, "_committed_own", None)
+    assert callable(committed)
+    contracts = import_module("apps.integrations.call_contracts")
+    pk = uuid4()
+    cases = [
+        (contracts.AdmissionDeniedError("bloqueada_autoridade"), "dispatch", pk, True),
+        (
+            contracts.AdmissionDeniedError("bloqueada_autoridade"),
+            "dispatch",
+            None,
+            False,
+        ),
+        (BudgetDeniedError("cota_esgotada"), "reserve", pk, True),
+        (contracts.AdmissionDeniedError("bloqueada_cota"), "reserve", pk, False),
+        (contracts.VersionMovedError("bloqueada_autoridade"), "claim", pk, True),
+        (contracts.AdmissionDeniedError("bloqueada_autoridade"), "claim", pk, False),
+        (BudgetDeniedError("cota_esgotada"), "claim", pk, False),
+    ]
+    # Then only a dispatch refusal, a reservation's budget refusal and a moved
+    # claim, each on its own call, committed their own refusal.
+    got = [
+        committed(error.at(site, retry=False, call_id=call_id))
+        for error, site, call_id, _want in cases
+    ]
+    assert got == [want for *_rest, want in cases]
+
+
+SENT_ONCE: Final = "A página 1 foi enviada, sem cobrança."
+PAUSE_UNSTAGED: Final = "A consulta não foi concluída (registro pausada)."
+CLIENT_UNSTAGED: Final = (
+    "A admissão recusou a consulta: a procuração eletrônica do cliente (00004) não "
+    "estava em vigor."
+)
+# One saved refusal, one damaged piece of evidence: (kind, call update, an
+# attempt row inserted over a complete first 401, the stage-less history).
+DAMAGED: Final[
+    dict[str, tuple[str, dict[str, object], dict[str, object] | None, str]]
+] = {
+    "pause-unpriced": (
+        "retry-dispatch-pause",
+        {"tariff_revision": ""},
+        None,
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "attempt-unobserved": (
+        "dispatch-authority",
+        {"attempts": 1},
+        None,
+        f"{CLIENT_UNSTAGED} {NONE_SENT}",
+    ),
+    "observation-ahead": (
+        "dispatch-authority",
+        {"attempts": 1},
+        {"fence": 2},
+        f"{CLIENT_UNSTAGED} {SENT_ONCE}",
+    ),
+    "not-401-late": (
+        "dispatch-pause",
+        {"fence": 2, "attempts": 1},
+        {"fence": 1, "observation": "late"},
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "not-401-status": (
+        "dispatch-pause",
+        {"fence": 2, "attempts": 1},
+        {"fence": 1, "http_status": 403},
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "not-401-code": (
+        "dispatch-pause",
+        {"fence": 2, "attempts": 1},
+        {"fence": 1, "provider_code": "serpro_403"},
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "not-401-outcome": (
+        "dispatch-pause",
+        {"fence": 2, "attempts": 1},
+        {"fence": 1, "outcome": CallState.SUCCESS},
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "not-401-attempt": (
+        "dispatch-pause",
+        {"fence": 2, "attempts": 1},
+        {"fence": 1, "attempt_number": 2},
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "stray-observation": (
+        "dispatch-pause",
+        {},
+        {"fence": 1, "http_status": 500, "provider_code": "serpro_500"},
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "pause-at-claim": (
+        "dispatch-pause",
+        {"fence": 0},
+        None,
+        f"{PAUSE_UNSTAGED} {NONE_SENT}",
+    ),
+    "pause-at-retry-claim": (
+        "retry-dispatch-pause",
+        {"fence": 1},
+        None,
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "unpriced-authority": (
+        "claim-moved",
+        {"tariff_revision": ""},
+        None,
+        f"A admissão recusou a consulta sem registrar a causa; {KEPT}. {NONE_SENT}",
+    ),
+}
+
+
+@DB
+@pytest.mark.parametrize("shape", list(DAMAGED))
+def test_a_saved_refusal_on_unproven_records_keeps_its_cause_unstaged(
+    world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper, shape: str
+) -> None:
+    # Given a refusal saved on page 1's call, its worker dead before settling,
+    # and one piece of its evidence then damaged (rows inserted, never edited).
+    kind, update, row, detail = DAMAGED[shape]
+    with monkeypatch.context() as patch:
+        _install(kind, world, patch, settings)
+        patch.setattr(payments, "_refused", lambda *_a, **_k: _exit())
+        with pytest.raises(SystemExit):
+            world.consult()
+    [call] = world.calls()
+    with tenant_context(world.termo.tenant.pk):
+        if update:
+            ProviderCall.objects.filter(pk=call.pk).update(**update)
+        if row is not None:
+            attempt = {
+                "attempt_number": 1,
+                "observation": "result",
+                "outcome": CallState.FAILED,
+                "http_status": 401,
+                "provider_code": "serpro_401",
+                "billed": "nao",
+                **row,
+            }
+            ProviderCallAttempt.objects.create(
+                tenant_id=call.tenant_id,
+                client_id=call.client_id,
+                call=call,
+                attempt_id=uuid4(),
+                **attempt,
+            )
+    stopped = _stored_query(world)
+    ended: list[PaymentQuery] = []
+    raised = _raised(lambda: ended.append(_redeliver(world, stopped.pk)))
+    # Then it keeps its saved cause and receipt, with no stage it cannot prove.
+    assert raised == []
+    state, code = RECORDED[kind][:2]
+    assert _ending(ended[0]) == (state, code, "", False)
+    assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
+    assert history(world, ended[0]) == detail
+
+
+def _lose_the_retry_hold(world: World) -> None:
+    """The retry's own held slot (attempt 2) goes missing before its dispatch."""
+    with tenant_context(world.termo.tenant.pk):
+        ProviderReservation.objects.filter(
+            call__operation="SP-PAG", attempt_number=2
+        ).update(attempt_number=F("attempt_number") + 50)
+
+
+RETRY_HOLD_MISSING: Final = (
+    "A nova tentativa da página 1 foi recusada no envio, depois de reservada e "
+    "assumida, antes do 1º byte, pelo controle de custos: a reserva de custo dessa "
+    "nova tentativa não foi encontrada. A página 1 foi enviada, sem cobrança."
+)
+
+
+@DB
+@pytest.mark.parametrize("twin", ["live", "retaken"])
+def test_a_retry_whose_own_hold_is_missing_names_that_retry(
+    world: World, monkeypatch: pytest.MonkeyPatch, twin: str
+) -> None:
+    # Given page 1's complete 401, and the retry's own hold (attempt 2) gone
+    # after its claim, so its dispatch refuses by the missing reservation.
+    protocol = import_module("apps.integrations.call_protocol")
+    world.script(Reply(status=401))
+    ended: list[PaymentQuery] = []
+    if twin == "live":
+        _cause_after_claim(monkeypatch, protocol, lambda: _lose_the_retry_hold(world))
+        raised = _raised(lambda: ended.append(world.consult()))
+    else:
+        with monkeypatch.context() as patch:
+            _cause_after_claim(patch, protocol, lambda: _lose_the_retry_hold(world))
+            patch.setattr(payments, "_refused", lambda *_a, **_k: _exit())
+            with pytest.raises(SystemExit):
+                world.consult()
+        stopped = _stored_query(world)
+        raised = _raised(lambda: ended.append(_redeliver(world, stopped.pk)))
+    # Then the refused retry's own hold is named, never the page's.
+    assert raised == []
+    assert _ending(ended[0]) == ("cota_esgotada", "reserva_ausente", "envio", True)
+    [call] = world.calls()
+    assert (call.state, call.provider_code, call.fence, call.attempts) == (
+        CallState.QUOTA,
+        "reserva_ausente",
+        2,
+        1,
+    )
+    assert len(world.sent()) == 1
+    slots = _slots(_target(world, call.pk))
+    assert sorted(slot[0] for slot in slots) == [1, 52]
+    assert [slot[1] for slot in slots if slot[0] == 1] == ["released"]
+    assert history(world, ended[0]) == RETRY_HOLD_MISSING
+
+
+MISSING_HOLD: Final = {
+    "retry": RETRY_HOLD_MISSING,
+    "first-attempt": (
+        "A página 1 foi recusada no envio, depois de reservada e assumida, antes do "
+        "1º byte, pelo controle de custos: a reserva de custo da página não foi "
+        f"encontrada. {NONE_SENT}"
+    ),
+    "unstaged": (
+        "O controle de custos recusou a consulta antes do envio: a reserva de custo "
+        f"da página não foi encontrada. {NONE_SENT}"
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(MISSING_HOLD))
+def test_the_missing_reservation_sentence_names_only_a_refused_retry(case: str) -> None:
+    # Given a missing-reservation refusal at dispatch: a retry's, a first
+    # attempt's, or one with no recorded stage.
+    query = PaymentQuery(state="cota_esgotada", failure_code="reserva_ausente")
+    if case != "unstaged":
+        setattr(query, "refused_stage", "envio")  # noqa: B010 - absent on the red tree
+        setattr(query, "refused_retry", case == "retry")  # noqa: B010 - same
+    panel_module = import_module("apps.integrations.serpro.payments_panel")
+    pages = [panel_module.PageFact(1, sent=True, billed="nao", refused=False)]
+    detail = query_detail(query, pages if case == "retry" else [])
+    # Then only the retry's sentence names that retry's reservation.
+    assert detail == MISSING_HOLD[case]
+
+
+def _another_pays_and_dies(
+    world: World, query: PaymentQuery, patch: pytest.MonkeyPatch
+) -> None:
+    """Another delivery pays for page 1, keeps it and dies before settling it."""
+    dead = ownership.Stop(dies=True)
+    ownership.stop_at(patch, "_settle_page", owner=dead)
+    pool, first = runner("owner", lambda: ownership.run(query))
+    try:
+        assert dead.entered.wait(timeout=10)
+        with pytest.raises(ownership.WorkerDiedError):
+            first.result(timeout=25)
+    finally:
+        pool.shutdown(wait=True)
+    lease_runs_out(world, query.pk)
+
+
+@DB
+@pytest.mark.parametrize("decision", ["denial", "live-veto"])
+def test_a_page_paid_and_kept_after_the_adoption_read_is_adopted_not_dropped(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    django_capture_on_commit_callbacks: Any,  # noqa: ANN401 - pytest-django fixture
+    decision: str,
+) -> None:
+    # Given a staff consultation whose delivery found nothing kept to adopt; then
+    # another delivery pays for page 1, keeps it and dies, before this delivery's
+    # failing decision: its requester's lost access, or its own vetoed reservation.
+    query = ownership.staff_query(world, django_capture_on_commit_callbacks, "kept-gap")
+    world.script(page([support.item("DAS-ADOPTED-09")]))
+    gaps: list[int] = []
+    if decision == "denial":
+        real_adopt = payments._adopt
+
+        def adopt_then_another_pays(*args: Any) -> Any:  # noqa: ANN401
+            found = real_adopt(*args)
+            if threading.current_thread() is threading.main_thread() and not gaps:
+                gaps.append(1)
+                with monkeypatch.context() as patch:
+                    _another_pays_and_dies(world, query, patch)
+                _demote(world)
+            return found
+
+        monkeypatch.setattr(payments, "_adopt", adopt_then_another_pays)
+    else:
+        real_reserve = import_module("apps.integrations.call_protocol").reserve
+
+        def reserve_vetoed_while_another_pays(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            if threading.current_thread() is not threading.main_thread() or gaps:
+                return real_reserve(*args, **kwargs)
+            gaps.append(1)
+            _block_without_a_403(world)
+            try:
+                return real_reserve(*args, **kwargs)
+            except AdmissionDeniedError:
+                with tenant_context(world.termo.tenant.pk):
+                    FirmIntegrationIssue.objects.update(state="resolvida")
+                with monkeypatch.context() as patch:
+                    _another_pays_and_dies(world, query, patch)
+                raise
+
+        monkeypatch.setattr(payments, "reserve", reserve_vetoed_while_another_pays)
+    tenant = world.termo.tenant.pk
+    ended: list[PaymentQuery] = []
+    raised = _raised(lambda: ended.append(payments.run_payment_query(tenant, query.pk)))
+    # Then the kept page is adopted, not dropped by the failing decision.
+    assert raised == []
+    assert gaps == [1]
+    assert ended[0].state == "encontrado"
+    view = settled(world, query.pk)
+    assert view["query"][:4] == ("encontrado", "", 1, 1)  # type: ignore[index]
+    assert (view["payments"], view["requests"]) == (1, 1)
