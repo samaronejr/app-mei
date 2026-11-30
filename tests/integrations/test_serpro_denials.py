@@ -2720,6 +2720,25 @@ def test_a_saved_quota_keeps_its_boundary_on_redelivery(
         )
 
 
+def _fresh_checks(patch: pytest.MonkeyPatch) -> list[str]:
+    """Each fresh permission or termo check a run asks from now on, in order."""
+    asked: list[str] = []
+    # The module's current lookup, a termo already patched away included.
+    allowed, parties = payments._initiator_allowed, vars(payments)["termo_parties"]
+
+    def permission(query: PaymentQuery) -> bool:
+        asked.append("permission")
+        return allowed(query)
+
+    def termo(*args: Any) -> Any:  # noqa: ANN401 - the termo lookup's own result
+        asked.append("termo")
+        return parties(*args)
+
+    patch.setattr(payments, "_initiator_allowed", permission)
+    patch.setattr(payments, "termo_parties", termo)
+    return asked
+
+
 @DB
 def test_a_saved_pause_at_dispatch_keeps_its_stage_on_redelivery(
     world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
@@ -2731,6 +2750,7 @@ def test_a_saved_pause_at_dispatch_keeps_its_stage_on_redelivery(
     # When it is redelivered unpaused, after the firm's termo has gone.
     settings.SERPRO_PAUSED = False
     monkeypatch.setattr(payments, "termo_parties", lambda *_args: None)
+    asked = _fresh_checks(monkeypatch)
     settled = _redeliver(world, stopped.pk)
     # Then the saved pause decides it, before any fresh termo check, and the
     # generic ending states the dispatch stage it was saved at.
@@ -2739,6 +2759,9 @@ def test_a_saved_pause_at_dispatch_keeps_its_stage_on_redelivery(
         "A página 1 foi recusada no envio, depois de reservada e assumida, antes do "
         "1º byte (registro pausada). Nenhuma página foi enviada."
     )
+    # And it decided at the first read: neither the requester's permission nor
+    # the termo was asked again.
+    assert asked == []
 
 
 @DB
@@ -2911,10 +2934,21 @@ def test_the_retry_fact_is_frozen_with_the_refusal_never_read_from_the_pages() -
 
 @DB
 def test_a_quota_refusal_committed_at_reservation_cites_its_own_call(
-    world: World,
+    world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Given no cap: page 1's reservation records its quota refusal on a call.
     _no_cap(world)
+    real = import_module("apps.integrations.call_protocol").reserve
+    raised: list[BudgetDeniedError] = []
+
+    def reserve(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        try:
+            return real(*args, **kwargs)
+        except BudgetDeniedError as error:
+            raised.append(error)
+            raise
+
+    monkeypatch.setattr(payments, "reserve", reserve)
     refused = world.consult()
     [call] = world.calls()
     assert call.state == CallState.QUOTA
@@ -2926,6 +2960,10 @@ def test_a_quota_refusal_committed_at_reservation_cites_its_own_call(
             )
         )
     assert (refs, _stage(refused)) == ([str(call.pk)], "reserva")
+    # And the refusal the reservation raised names that call as its own.
+    assert [(error.site, error.retry, error.call_id) for error in raised] == [
+        ("reserve", False, call.pk)
+    ]
 
 
 # Round-3 repair witnesses (AXRM-045-stage-repair2-plan.md, the REJECT at :871).
@@ -2975,6 +3013,7 @@ def test_a_refusal_saved_between_the_two_preflights_decides_the_ending(
         )
     real_page = payments._page
     entered: list[int] = []
+    asked = _fresh_checks(monkeypatch)
 
     def die(*_args: object, **_kwargs: object) -> None:
         raise SystemExit
@@ -2992,6 +3031,7 @@ def test_a_refusal_saved_between_the_two_preflights_decides_the_ending(
                 Membership.objects.filter(user=actor).update(
                     role=TenantRole.STAFF_ACCOUNTANT
                 )
+        asked.append("page 1")
         return real_page(*args)
 
     monkeypatch.setattr(payments, "_page", page_after_another_delivery)
@@ -3006,6 +3046,9 @@ def test_a_refusal_saved_between_the_two_preflights_decides_the_ending(
         "A página 1 foi recusada ao ser reservada, pelo controle de custos: o limite "
         "mensal de consultas acabou. Nenhuma página foi enviada."
     )
+    # And page 1 asked no permission again: the only checks are the first
+    # preflight's and the other delivery's own.
+    assert asked == ["permission", "termo", "permission", "page 1"]
 
 
 @DB
@@ -3096,6 +3139,7 @@ def _install(
             "dispatch-authority": lambda: _revoke(world),
             "dispatch-quota": lambda: _turn_the_window(world),
             "dispatch-pause": lambda: setattr(settings, "SERPRO_PAUSED", True),
+            "dispatch-moved": lambda: _renew(world),
         }[kind]
         _cause_after_claim(patch, payments, cause)
 
@@ -3153,6 +3197,15 @@ RECORDED: Final[dict[str, tuple[object, ...]]] = {
         "envio",
         False,
         f"{DISPATCH} (registro pausada). {NONE_SENT}",
+    ),
+    # The connection version moves after the claim: dispatch refuses the moved
+    # call, at its own site.
+    "dispatch-moved": (
+        "falha",
+        ADMISSION_REFUSED,
+        "envio",
+        False,
+        f"{DISPATCH}, sem registro da causa; {KEPT}. {NONE_SENT}",
     ),
     "retry-dispatch-pause": (
         "falha",
