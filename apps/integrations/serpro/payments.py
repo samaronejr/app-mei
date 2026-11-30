@@ -75,6 +75,7 @@ from apps.integrations.authority import (
     authority_subject,
     raise_problem,
 )
+from apps.integrations.budget_models import ProviderReservation
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.budget_settlement import release
 from apps.integrations.call_contracts import (
@@ -817,18 +818,31 @@ PROVEN_STAGES: Final = {
     (True, True, 0): (RefusedStage.CLAIM, SAVED_AT_CLAIM),
     (True, True, 1): (RefusedStage.ENVIO, RECORDED_REFUSALS),
 }
+# Reasons only the recheck of a held reservation gives; a booking has none.
+HELD_REASONS: Final = ("reserva_ausente", "reserva_vencida")
+# The first send as its one result records it: its fence, owner and result.
+FIRST_SEND: Final = (
+    "fence",
+    "attempt_id",
+    "http_status",
+    "billed",
+    "settled_microbrl",
+    "response_digest",
+)
+# The result columns of a call no send was finalized on.
+NO_RESULT: Final = (None, None, "desconhecido", None, "")
 
 
 def _saved_refusal(call: ProviderCall) -> tuple[str, bool]:
     """Read where a saved refusal happened and whether a retry's, when proven.
 
     Evidence for a refusal the protocol committed on the call only, never proof
-    of a live veto (AXRM-045). Only the records an intact writer leaves place it:
-    the call's state, quote, fence and attempt count and, for a retry, the
-    complete first 401 with the fence it was sent under. Anything else proves
-    neither: the stage stays blank and the retry unset, the saved cause and
-    receipt untouched. The reservation's hold is not read; a refusal may be its
-    absence.
+    of a live veto (AXRM-045). A stage and retry are read only from one coherent
+    writer history: the call's state, quote, fence and attempt count; for a
+    retry, the complete unbilled first 401 with the fence it was sent under, and
+    no observation of any other send; and the rest of the record as that writer
+    leaves it (`_as_written`). Anything else proves neither: the stage stays
+    blank and the retry unset, the saved cause and receipt untouched.
     """
     seen = ProviderCallAttempt.objects.filter(call_id=call.pk, client_id=call.client_id)
     first = (
@@ -838,22 +852,64 @@ def _saved_refusal(call: ProviderCall) -> tuple[str, bool]:
             outcome=CallState.FAILED,
             http_status=401,
             provider_code=COMPLETE_401,
+            billed="nao",
         )
-        .values_list("fence", flat=True)
+        .values_list(*FIRST_SEND)
         .first()
     )
     retry = first is not None
-    claims = call.fence - (first or 0)
+    claims = call.fence - (first[0] if first else 0)
+    # Rows of the first send itself (a provisional twin) are that one send.
+    others = seen.exclude(attempt_id=first[1]) if first else seen
     stage, states = PROVEN_STAGES.get(
         (bool(call.tariff_revision), retry, claims), ("", ())
     )
     if (
         call.state not in states
         or call.attempts != int(retry)
-        or (not retry and seen.exists())
+        or others.exists()
+        or not _as_written(call, claims, first[1:] if first else None)
     ):
         return "", False
     return stage, retry
+
+
+def _as_written(
+    call: ProviderCall, claims: int, sent: tuple[object, ...] | None
+) -> bool:
+    """Whether the rest of a refused call's row is what its writer leaves there.
+
+    `sent` is the first send's owner and result, None before any send. Only the
+    first booking leaves the call as inserted: never saved again, no amount, no
+    reservation at all; and a booking, the first or a retry's at its claim, has
+    no held reservation to give a reason. A lease is on the call once a claim was
+    granted. The first send's owner, start and end stay until the retry's claim
+    replaces them; its result stays, and a call never sent has none. A hold
+    itself is never required: a refusal may be its absence (AXRM-045).
+    """
+    priced = bool(call.tariff_revision)
+    waiting = sent is not None and claims == 0
+    lease = (call.lease_owner is not None, call.lease_until is not None)
+    times = (call.dispatch_started_at is not None, call.finalized_at is not None)
+    result = (
+        call.x_request_tag,
+        call.http_status,
+        call.billed,
+        call.settled_microbrl,
+        call.response_digest,
+    )
+    return all(
+        (
+            (call.version > 1) == priced,
+            priced or not call.reserved_microbrl,
+            priced or not ProviderReservation.objects.filter(call=call).exists(),
+            (priced and not waiting) or call.provider_code not in HELD_REASONS,
+            lease == (call.fence > 0,) * 2,
+            times == (waiting,) * 2,
+            (sent is not None and call.lease_owner == sent[0]) == waiting,
+            result == (sent or NO_RESULT),
+        )
+    )
 
 
 def _settle_saved(
