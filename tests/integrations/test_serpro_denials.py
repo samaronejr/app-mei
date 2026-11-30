@@ -12,7 +12,7 @@ import json
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
@@ -1191,6 +1191,8 @@ DEFINITIVE_401: Final = {
 }
 # The receipt's priced emission and the page's priced consultation.
 RECEIPT_MICROBRL: Final = 320_000
+# One PAGTOWEB page's booking.
+PAGE_MICROBRL: Final = 240_000
 # A budget row's identity: compared at every checkpoint, never its version.
 BUDGET_KEY: Final = ("id", "tenant_id", "provider", "window_start")
 # The call's lease and fencing fields, which only a successful claim advances.
@@ -2660,13 +2662,17 @@ def _die_at_reserve(world: World, patch: pytest.MonkeyPatch) -> None:
     patch.setattr(payments, "reserve", reserve)
 
 
-def _die_after_the_claim_returned_none(world: World, patch: pytest.MonkeyPatch) -> None:
+def _die_after_the_claim_returned_none(
+    world: World,
+    patch: pytest.MonkeyPatch,
+    cause: Callable[[World], None] = _turn_the_window,
+) -> None:
     protocol = import_module("apps.integrations.call_protocol")
     real_reserve, real_claim = protocol.reserve, protocol.claim
 
     def reserve(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         row = real_reserve(*args, **kwargs)
-        _turn_the_window(world)
+        cause(world)
         return row
 
     def claim(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
@@ -2718,6 +2724,69 @@ def test_a_saved_quota_keeps_its_boundary_on_redelivery(
         assert (bool(call.tariff_revision), bool(target["slots"])) == (
             (False, False) if site == "reserve" else (True, True)
         )
+
+
+# A real first claim refused by the budget, then its quote erased: the cause run
+# after the booking, the saved code, the columns erased and the stage-less reason.
+ERASED_QUOTE: Final[
+    dict[str, tuple[Callable[[World], None], str, dict[str, object], str]]
+] = {
+    "tariff": (
+        _turn_the_window,
+        "reserva_vencida",
+        {"tariff_revision": ""},
+        "a reserva de custo da página venceu antes do envio",
+    ),
+    "quote-and-count": (
+        _no_cap,
+        "cota_esgotada",
+        {"tariff_revision": "", "reserved_microbrl": 0, "version": 1},
+        "o limite mensal de consultas acabou",
+    ),
+}
+
+
+@DB
+@pytest.mark.parametrize("cut", list(ERASED_QUOTE))
+def test_a_first_claim_quota_whose_quote_was_erased_claims_no_stage(
+    world: World, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    # Given a real first claim refused by the budget and saved on page 1's call,
+    # its worker dead before settling, then its quote erased (with its count).
+    cause, code, damage, reason = ERASED_QUOTE[cut]
+    with monkeypatch.context() as patch:
+        _die_after_the_claim_returned_none(world, patch, cause)
+        with pytest.raises(SystemExit):
+            world.consult()
+    [call] = world.calls()
+    before = _target(world, call.pk)
+    assert (
+        call.state,
+        call.provider_code,
+        call.version,
+        call.fence,
+        call.attempts,
+        call.reserved_microbrl,
+    ) == (CallState.QUOTA, code, 2, 0, 0, PAGE_MICROBRL)
+    assert call.tariff_revision
+    assert before["observations"] == []
+    assert _slots(before) == [(1, "released", PAGE_MICROBRL)]
+    with tenant_context(world.termo.tenant.pk):
+        ProviderCall.objects.filter(pk=call.pk).update(**damage)
+    after = _target(world, call.pk)
+    assert set(_delta(before["call"], after["call"])) == set(damage)
+    stopped = _stored_query(world)
+    ended: list[PaymentQuery] = []
+    raised = _raised(lambda: ended.append(_redeliver(world, stopped.pk)))
+    # Then no stage is claimed; the saved cause, call and digest stay.
+    assert raised == []
+    assert _ending(ended[0]) == ("cota_esgotada", code, "", False)
+    assert _receipts(world) == [(str(call.pk), call.request_digest)]
+    assert world.sent() == []
+    assert _slots(_target(world, call.pk)) == _slots(before)
+    assert history(world, ended[0]) == (
+        f"O controle de custos recusou a página 1 antes do envio: {reason}. {NONE_SENT}"
+    )
 
 
 def _fresh_checks(patch: pytest.MonkeyPatch) -> list[str]:
@@ -3129,6 +3198,19 @@ def _install(
             return real(*args, **kwargs)
 
         patch.setattr(payments, "claim", renew_then_claim)
+    elif kind == "retry-claim-quota":
+        # Only the retry's claim goes through the protocol's own name.
+        world.script(Reply(status=401))
+        real_claim = protocol.claim
+
+        def refuse_the_retry_claim(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            _no_cap(world)
+            ticket = real_claim(*args, **kwargs)
+            if ticket is None:
+                raise SystemExit
+            return ticket
+
+        patch.setattr(protocol, "claim", refuse_the_retry_claim)
     elif kind == "retry-dispatch-pause":
         world.script(Reply(status=401))
         _cause_after_claim(
@@ -3249,6 +3331,12 @@ def test_a_recorded_refusal_ends_the_same_live_or_retaken(
     [call] = world.calls()
     assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
     assert history(world, query) == detail
+
+
+# A refusal only a saved record shows (its runner dies before it settles).
+SAVED_ONLY: Final[dict[str, tuple[str, str]]] = {
+    "retry-claim-quota": ("cota_esgotada", "cota_esgotada"),
+}
 
 
 def _exit() -> None:
@@ -3590,6 +3678,16 @@ CLIENT_UNSTAGED: Final = (
     "A admissão recusou a consulta: a procuração eletrônica do cliente (00004) não "
     "estava em vigor."
 )
+MOVED_UNSTAGED: Final = (
+    f"A admissão recusou a consulta sem registrar a causa; {KEPT}. {NONE_SENT}"
+)
+QUOTA_1: Final = "O controle de custos recusou a página 1 antes do envio"
+QUOTA_RETRY: Final = (
+    "O controle de custos recusou a nova tentativa da página 1 antes do envio"
+)
+CAP: Final = "o limite mensal de consultas acabou"
+T0: Final = datetime(2026, 1, 1, tzinfo=UTC)
+OTHER: Final = UUID(int=1)
 # One saved refusal, one damaged piece of evidence: (kind, call update, an
 # attempt row inserted over a complete first 401, the stage-less history).
 DAMAGED: Final[
@@ -3609,8 +3707,8 @@ DAMAGED: Final[
     ),
     "observation-ahead": (
         "dispatch-authority",
-        {"attempts": 1},
-        {"fence": 2},
+        {"fence": 2, "attempts": 1},
+        {"fence": 3},
         f"{CLIENT_UNSTAGED} {SENT_ONCE}",
     ),
     "not-401-late": (
@@ -3651,7 +3749,7 @@ DAMAGED: Final[
     ),
     "pause-at-claim": (
         "dispatch-pause",
-        {"fence": 0},
+        {"fence": 0, "lease_owner": None, "lease_until": None},
         None,
         f"{PAUSE_UNSTAGED} {NONE_SENT}",
     ),
@@ -3665,8 +3763,96 @@ DAMAGED: Final[
         "claim-moved",
         {"tariff_revision": ""},
         None,
-        f"A admissão recusou a consulta sem registrar a causa; {KEPT}. {NONE_SENT}",
+        MOVED_UNSTAGED,
     ),
+    "not-401-billed": (
+        "dispatch-pause",
+        {"fence": 2, "attempts": 1},
+        {"fence": 1, "billed": "sim"},
+        f"{PAUSE_UNSTAGED} A página 1 foi enviada e cobrada.",
+    ),
+    "second-result": (
+        "retry-dispatch-pause",
+        {},
+        {"attempt_number": 2, "fence": 2},
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "booking-saved-again": (
+        "reserve-quota",
+        {"version": 2},
+        None,
+        f"{QUOTA_1}: {CAP}. {NONE_SENT}",
+    ),
+    "claim-never-saved": ("claim-moved", {"version": 1}, None, MOVED_UNSTAGED),
+    "booking-with-amount": (
+        "reserve-quota",
+        {"reserved_microbrl": RECEIPT_MICROBRL},
+        None,
+        f"{QUOTA_1}: {CAP}. {NONE_SENT}",
+    ),
+    "booking-held-reason": (
+        "reserve-quota",
+        {"provider_code": "reserva_vencida"},
+        None,
+        f"{QUOTA_1}: a reserva de custo da página venceu antes do envio. {NONE_SENT}",
+    ),
+    "retry-claim-held-reason": (
+        "retry-claim-quota",
+        {"provider_code": "reserva_ausente"},
+        None,
+        f"{QUOTA_RETRY}: a reserva de custo da página não foi encontrada. {SENT_ONCE}",
+    ),
+    "dispatch-fence-erased": (
+        "dispatch-authority",
+        {"fence": 0},
+        None,
+        f"{CLIENT_UNSTAGED} {NONE_SENT}",
+    ),
+    "claim-fence-ahead": ("claim-moved", {"fence": 1}, None, MOVED_UNSTAGED),
+    "retry-claim-fence-ahead": (
+        "retry-claim-quota",
+        {"fence": 2},
+        None,
+        f"{QUOTA_RETRY}: {CAP}. {SENT_ONCE}",
+    ),
+    "retry-claim-other-lease": (
+        "retry-claim-quota",
+        {"lease_owner": OTHER},
+        None,
+        f"{QUOTA_RETRY}: {CAP}. {SENT_ONCE}",
+    ),
+    "retry-dispatch-started": (
+        "retry-dispatch-pause",
+        {"dispatch_started_at": T0},
+        None,
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "retry-call-billed": (
+        "retry-dispatch-pause",
+        {"billed": "sim"},
+        None,
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    "retry-other-owner": (
+        "retry-dispatch-pause",
+        {"x_request_tag": OTHER},
+        None,
+        f"{PAUSE_UNSTAGED} {SENT_ONCE}",
+    ),
+    # Control: a booking refusal saved as a pause no writer leaves; blank on
+    # both trees.
+    "booking-as-pause": (
+        "reserve-quota",
+        {"state": CallState.PAUSED},
+        None,
+        f"O controle de custos recusou a consulta antes do envio: {CAP}. {NONE_SENT}",
+    ),
+}
+# Rows whose damage is the saved state or code itself: (state, code).
+ENDS: Final[dict[str, tuple[str, str]]] = {
+    "booking-held-reason": ("cota_esgotada", "reserva_vencida"),
+    "retry-claim-held-reason": ("cota_esgotada", "reserva_ausente"),
+    "booking-as-pause": ("falha", "cota_esgotada"),
 }
 
 
@@ -3697,30 +3883,153 @@ def test_a_saved_refusal_on_unproven_records_keeps_its_cause_unstaged(
                 "billed": "nao",
                 **row,
             }
-            ProviderCallAttempt.objects.create(
+            sent = ProviderCallAttempt.objects.create(
                 tenant_id=call.tenant_id,
                 client_id=call.client_id,
                 call=call,
                 attempt_id=uuid4(),
                 **attempt,
             )
+            if "attempts" in update:
+                # A counted send's result is on its call too, as finalization
+                # writes both from one result.
+                ProviderCall.objects.filter(pk=call.pk).update(
+                    x_request_tag=sent.attempt_id,
+                    http_status=sent.http_status,
+                    billed=sent.billed,
+                    settled_microbrl=sent.settled_microbrl,
+                    response_digest=sent.response_digest,
+                )
     stopped = _stored_query(world)
     ended: list[PaymentQuery] = []
     raised = _raised(lambda: ended.append(_redeliver(world, stopped.pk)))
     # Then it keeps its saved cause and receipt, with no stage it cannot prove.
     assert raised == []
-    state, code = RECORDED[kind][:2]
+    state, code = ENDS.get(shape) or {**RECORDED, **SAVED_ONLY}[kind][:2]
     assert _ending(ended[0]) == (state, code, "", False)
     assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
     assert history(world, ended[0]) == detail
 
 
-def _lose_the_retry_hold(world: World) -> None:
-    """The retry's own held slot (attempt 2) goes missing before its dispatch."""
+@DB
+def test_a_retry_pause_keeps_its_stage_beside_its_first_sends_provisional_twin(
+    world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
+) -> None:
+    # Given a retry's pause saved on page 1's call, its worker dead before
+    # settling, and a provisional observation of the same first send beside its
+    # complete 401: one physical send, two rows.
+    with monkeypatch.context() as patch:
+        _install("retry-dispatch-pause", world, patch, settings)
+        patch.setattr(payments, "_refused", lambda *_a, **_k: _exit())
+        with pytest.raises(SystemExit):
+            world.consult()
+    [call] = world.calls()
     with tenant_context(world.termo.tenant.pk):
-        ProviderReservation.objects.filter(
-            call__operation="SP-PAG", attempt_number=2
-        ).update(attempt_number=F("attempt_number") + 50)
+        first = ProviderCallAttempt.objects.get(call=call, observation="result")
+        ProviderCallAttempt.objects.create(
+            tenant_id=call.tenant_id,
+            client_id=call.client_id,
+            call=call,
+            attempt_id=first.attempt_id,
+            attempt_number=1,
+            fence=first.fence,
+            observation="uncertain",
+            outcome=CallState.UNCERTAIN,
+        )
+    stopped = _stored_query(world)
+    ended: list[PaymentQuery] = []
+    raised = _raised(lambda: ended.append(_redeliver(world, stopped.pk)))
+    # Then the retry's stage stands: the same send observed twice is one send.
+    assert raised == []
+    state, code, stage, retry, detail = RECORDED["retry-dispatch-pause"]
+    assert _ending(ended[0]) == (state, code, stage, retry)
+    assert [ref for ref, _digest in _receipts(world)] == [str(call.pk)]
+    assert history(world, ended[0]) == detail
+
+
+@DB
+def test_a_saved_refusal_without_its_digest_is_never_settled_with_one(
+    world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
+) -> None:
+    # Given a booking refusal saved on page 1's call, its worker dead before
+    # settling, then the call's request digest erased.
+    with monkeypatch.context() as patch:
+        _install("reserve-quota", world, patch, settings)
+        patch.setattr(payments, "_refused", lambda *_a, **_k: _exit())
+        with pytest.raises(SystemExit):
+            world.consult()
+    [call] = world.calls()
+    with tenant_context(world.termo.tenant.pk):
+        ProviderCall.objects.filter(pk=call.pk).update(request_digest="")
+    stopped = _stored_query(world)
+    raised = _raised(lambda: _redeliver(world, stopped.pk))
+    # Then no receipt is written without its digest, and nothing ends staged.
+    assert raised != []
+    assert _receipts(world) == []
+    query = _stored_query(world)
+    assert (query.state, _stage(query)) == (stopped.state, _stage(stopped))
+
+
+def _misfile_the_retry_hold(
+    world: World, found: list[list[tuple[int, str, int]]]
+) -> None:
+    """After the retry's claim, its own hold (attempt 2) is filed under attempt 1,
+    whose released slot is parked at 52, and that budget month turns over: only a
+    lookup for attempt 1 finds a hold, an expired one."""
+    with tenant_context(world.termo.tenant.pk):
+        slots = ProviderReservation.objects.filter(call__operation="SP-PAG")
+        if not slots.filter(attempt_number=2).exists():
+            return
+        found.append(
+            list(
+                slots.order_by("attempt_number").values_list(
+                    "attempt_number", "state", "microbrl"
+                )
+            )
+        )
+        slots.filter(attempt_number=1).update(attempt_number=52)
+        slots.filter(attempt_number=2).update(attempt_number=1)
+    _turn_the_window(world)
+
+
+class _HoldLookups:
+    """Each held-slot lookup `authorize` makes, recorded, then made as asked."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[object, ...]] = []
+
+    @property
+    def objects(self) -> "_HoldLookups":
+        return self
+
+    def filter(self, **kwargs: Any) -> Any:  # noqa: ANN401
+        rows = ProviderReservation.objects.filter(**kwargs)
+        self.seen.append(
+            (
+                kwargs["call"].pk,
+                kwargs["attempt_number"],
+                kwargs["state"],
+                rows.exists(),
+            )
+        )
+        return rows
+
+
+def _record_hold_lookups(patch: pytest.MonkeyPatch) -> _HoldLookups:
+    """Record the lookups inside `BudgetPolicy.authorize` only."""
+    budget = import_module("apps.integrations.budget")
+    real = budget.BudgetPolicy.authorize
+    lookups = _HoldLookups()
+
+    def authorize(policy: Any, call: ProviderCall) -> bool:  # noqa: ANN401
+        patch.setattr(budget, "ProviderReservation", lookups)
+        try:
+            return bool(real(policy, call))
+        finally:
+            patch.setattr(budget, "ProviderReservation", ProviderReservation)
+
+    patch.setattr(budget.BudgetPolicy, "authorize", authorize)
+    return lookups
 
 
 RETRY_HOLD_MISSING: Final = (
@@ -3740,21 +4049,34 @@ def test_a_retry_whose_own_hold_is_missing_names_that_retry(
     protocol = import_module("apps.integrations.call_protocol")
     world.script(Reply(status=401))
     ended: list[PaymentQuery] = []
+    found: list[list[tuple[int, str, int]]] = []
     if twin == "live":
-        _cause_after_claim(monkeypatch, protocol, lambda: _lose_the_retry_hold(world))
+        lookups = _record_hold_lookups(monkeypatch)
+        _cause_after_claim(
+            monkeypatch, protocol, lambda: _misfile_the_retry_hold(world, found)
+        )
         raised = _raised(lambda: ended.append(world.consult()))
     else:
         with monkeypatch.context() as patch:
-            _cause_after_claim(patch, protocol, lambda: _lose_the_retry_hold(world))
+            lookups = _record_hold_lookups(patch)
+            _cause_after_claim(
+                patch, protocol, lambda: _misfile_the_retry_hold(world, found)
+            )
             patch.setattr(payments, "_refused", lambda *_a, **_k: _exit())
             with pytest.raises(SystemExit):
                 world.consult()
         stopped = _stored_query(world)
         raised = _raised(lambda: ended.append(_redeliver(world, stopped.pk)))
-    # Then the refused retry's own hold is named, never the page's.
+    # Then the refused retry's own hold is named, never the page's: attempt 2's
+    # lookup finds none, where attempt 1's would find an expired hold.
     assert raised == []
     assert _ending(ended[0]) == ("cota_esgotada", "reserva_ausente", "envio", True)
     [call] = world.calls()
+    assert found == [[(1, "released", PAGE_MICROBRL), (2, "reserved", PAGE_MICROBRL)]]
+    assert lookups.seen[-1] == (call.pk, 2, "reserved", False)
+    assert [seen[1:] for seen in lookups.seen[:-1]] == [(1, "reserved", True)] * (
+        len(lookups.seen) - 1
+    )
     assert (call.state, call.provider_code, call.fence, call.attempts) == (
         CallState.QUOTA,
         "reserva_ausente",
@@ -3762,9 +4084,10 @@ def test_a_retry_whose_own_hold_is_missing_names_that_retry(
         1,
     )
     assert len(world.sent()) == 1
-    slots = _slots(_target(world, call.pk))
-    assert sorted(slot[0] for slot in slots) == [1, 52]
-    assert [slot[1] for slot in slots if slot[0] == 1] == ["released"]
+    assert _slots(_target(world, call.pk)) == [
+        (1, "reserved", PAGE_MICROBRL),
+        (52, "released", PAGE_MICROBRL),
+    ]
     assert history(world, ended[0]) == RETRY_HOLD_MISSING
 
 
