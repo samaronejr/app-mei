@@ -13,7 +13,20 @@ version they were rendered with.
       <p class="mt-1">{% if row.badge %}{% include "partials/ui/status_badge.html" with state=row.badge label=row.status_label only %}{% else %}<span>{{ row.status_label }}</span>{% endif %}</p>
       <p class="mt-1 text-sm text-ink-600">{{ row.detail }}</p>
       {% if row.record.evidence_document_id %}<p class="mt-1 text-sm"><a class="ui-link" href="{% url 'staff-document-download' row.record.evidence_document_id %}">Ver evidência</a></p>{% endif %}
+      {% if row.assessment %}<p class="mt-2 text-sm" data-authority-assessment>{{ row.assessment }}</p>{% endif %}
+      {% if row.service == 'ciencia' and row.record.conclusive_manifestation_annex_ii %}
+        <p class="mt-2 text-sm">Operações do Anexo II: usar o prazo mais curto possivel (Anexo II). {{ row.record.conclusive_manifestation_note }}</p>
+      {% endif %}
       {% if panel.may_manage %}
+        {% if row.service == 'ciencia' and row.may_revoke %}
+          <form method="post" action="{% url 'client-authority-action' client.pk row.service 'avaliar_conclusiva' %}" class="mt-3 grid gap-3">{% csrf_token %}
+            <input type="hidden" name="expected_version" value="{{ row.version }}">
+            <p class="text-sm">Toda Ciência registrada exige manifestação conclusiva. A nota OG-R6 identifica as operações do Anexo II e seus prazos menores.</p>
+            <div class="ui-field"><label class="ui-field-label" for="ciencia-conclusive-annex">Classificação profissional dos prazos</label><select class="ui-field-input" id="ciencia-conclusive-annex" name="conclusive_manifestation_annex_ii" required><option value="">Selecione</option><option value="false">Regra geral de 90 dias</option><option value="true">Operações do Anexo II</option></select></div>
+            <div class="ui-field"><label class="ui-field-label" for="ciencia-conclusive-note">Nota OG-R6 (interna)</label><textarea class="ui-field-input" id="ciencia-conclusive-note" name="conclusive_manifestation_note" maxlength="2000">{{ row.record.conclusive_manifestation_note }}</textarea></div>
+            <div><button class="ui-btn ui-btn-primary" type="submit">Registrar análise profissional</button></div>
+          </form>
+        {% endif %}
         {% if row.may_declare %}<form method="post" enctype="multipart/form-data" action="{% url 'client-authority-action' client.pk row.service 'declarar' %}" class="mt-3 grid gap-3 sm:grid-cols-3">{% csrf_token %}
           <input type="hidden" name="expected_version" value="{{ row.version }}"><input type="hidden" name="code" value="{{ row.code }}">
           <div class="ui-field"><label class="ui-field-label" for="authority-{{ row.service }}-from">Válida desde</label><input class="ui-field-input" type="date" name="valid_from" id="authority-{{ row.service }}-from" required></div>

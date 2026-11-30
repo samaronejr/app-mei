@@ -13,13 +13,26 @@ from dataclasses import dataclass
 from enum import StrEnum, auto
 from typing import Final
 
-from django.db.models import QuerySet
-from django.utils import formats
+from django.db.models import (
+    Case,
+    CharField,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    UUIDField,
+    Value,
+    When,
+)
+from django.db.models.functions import Cast, Coalesce
+from django.utils import formats, timezone
 
 from apps.accounts.models import User
+from apps.audit.models import Event
 from apps.authz.services import can
 from apps.clients.models import ClientCompany
 from apps.core.flags import tenant_has
+from apps.core.templatetags.ptbr import BRT
 from apps.integrations.authority import (
     CAPTURE_FLAG,
     FEDERAL_FLAG,
@@ -52,6 +65,8 @@ class Badge(StrEnum):
     DANGER = auto()
 
 
+ASSESSED: Final = "integrations.authority_assessed"
+VERIFIED: Final = "integrations.authority_verified"
 FEDERAL_ROWS: Final = (
     AuthorityService.SITFIS,
     AuthorityService.PAGTOWEB,
@@ -89,6 +104,7 @@ class AuthorityRow:
     may_verify: bool
     may_revoke: bool
     not_required: bool
+    assessment: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +128,12 @@ class AuthorityPanel:
 
 
 def _date(value: dt.date | dt.datetime | None) -> str:
-    return formats.date_format(value, "d/m/Y") if value else ""
+    """Format a date for the firm, reading an instant in São Paulo local time."""
+    if not value:
+        return ""
+    if isinstance(value, dt.datetime):
+        value = timezone.localtime(value, BRT).date()
+    return formats.date_format(value, "d/m/Y")
 
 
 def _person(user: User | None) -> str:
@@ -149,10 +170,9 @@ def _blocked_detail(record: AuthorityRecord) -> str:
 
 def _declared_label(record: AuthorityRecord) -> str:
     if record.verified_by is not None:
-        return (
-            f"Verificada por {_person(record.verified_by)} em "
-            f"{_date(record.created_at)}"
-        )
+        verified_at = getattr(record, "verified_at", None)
+        when = f"em {_date(verified_at)}" if verified_at else "(data não estabelecida)"
+        return f"Verificada por {_person(record.verified_by)} {when}"
     if record.evidence_document_id is not None:
         return "Declarada (evidência anexada)"
     return "Declarada (sem evidência)"
@@ -191,6 +211,24 @@ def _status(  # noqa: PLR0911 - one return per displayed state
             f"{_validity(record)} Vence em breve.",
         )
     return Badge.MANUAL, _declared_label(record), _validity(record)
+
+
+def _assessment(record: AuthorityRecord | None) -> str:
+    """Who recorded the professional classification the head carries, and when."""
+    if record is None or getattr(record, "assessed_at", None) is None:
+        return ""
+    rule = (
+        "operações do Anexo II"
+        if record.conclusive_manifestation_annex_ii
+        else "regra geral de 90 dias"
+    )
+    assessor = getattr(record, "assessor_name", "") or getattr(
+        record, "assessor_email", ""
+    )
+    return (
+        f"Análise profissional ({rule}) registrada por {assessor} "
+        f"em {_date(getattr(record, 'assessed_at', None))}."
+    )
 
 
 def _row(
@@ -244,6 +282,7 @@ def _row(
         may_verify=verifiable,
         may_revoke=decision.usable,
         not_required=False,
+        assessment=_assessment(record),
     )
 
 
@@ -281,11 +320,74 @@ def _certificate(
     )
 
 
+def _chain_events(action: str, *, current_run: bool) -> QuerySet[Event]:
+    """Return `action` events on the head's chain, newest revision first.
+
+    Nested two levels below the head: `current_run` keeps only the revisions after
+    the head's last break in its verifier (a redeclaration or another verifier).
+    """
+    revisions = AuthorityRecord.objects.filter(
+        client_id=OuterRef(OuterRef("client_id")),
+        service=OuterRef(OuterRef("service")),
+        version__lte=OuterRef(OuterRef("version")),
+    )
+    if current_run:
+        revisions = revisions.filter(
+            version__gt=Coalesce(OuterRef(OuterRef("_last_break")), Value(0))
+        )
+    revision_version = AuthorityRecord.objects.filter(
+        pk=Cast(OuterRef("object_id"), output_field=UUIDField())
+    ).values("version")[:1]
+    return (
+        Event.objects.filter(
+            action=action,
+            object_type="AuthorityRecord",
+            object_id__in=revisions.annotate(
+                text_pk=Cast("pk", output_field=CharField())
+            ).values("text_pk"),
+        )
+        .annotate(revision_version=Subquery(revision_version))
+        .order_by("-revision_version", "-created_at", "-id")
+    )
+
+
 def _heads(
     client: ClientCompany, services: tuple[str, ...]
 ) -> QuerySet[AuthorityRecord]:
+    """Each service's head, with its verification and assessment read in the query.
+
+    `verified_at`: the newest real `integrations.authority_verified` event in the
+    head's current run with its verifier; a verifier with no such event (a seeded or
+    carried root) has no established date. The assessment is the newest-revision
+    `integrations.authority_assessed` event on the head's chain.
+    """
+    last_break = (
+        AuthorityRecord.objects.filter(
+            client_id=OuterRef("client_id"),
+            service=OuterRef("service"),
+            version__lte=OuterRef("version"),
+        )
+        .filter(
+            Q(verified_by_id__isnull=True)
+            | ~Q(verified_by_id=OuterRef("verified_by_id"))
+        )
+        .order_by("-version")
+        .values("version")[:1]
+    )
+    verified = _chain_events(VERIFIED, current_run=True)
+    assessed = _chain_events(ASSESSED, current_run=False)
     return (
         AuthorityRecord.objects.filter(client_id=client.pk, service__in=services)
+        .annotate(_last_break=Subquery(last_break))
+        .annotate(
+            verified_at=Case(
+                When(verified_by_id__isnull=True, then=None),
+                default=Subquery(verified.values("created_at")[:1]),
+            ),
+            assessed_at=Subquery(assessed.values("created_at")[:1]),
+            assessor_name=Subquery(assessed.values("actor__full_name")[:1]),
+            assessor_email=Subquery(assessed.values("actor__email")[:1]),
+        )
         .order_by("service", "-version")
         .distinct("service")
         .select_related("verified_by", "declared_by")
