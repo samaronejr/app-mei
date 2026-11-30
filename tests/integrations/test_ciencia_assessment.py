@@ -11,6 +11,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.storage import default_storage
 from django.db import connections
 from django.http import Http404
+from django.test import override_settings
 from django.urls import reverse
 
 from apps.accounts.models import User
@@ -717,6 +718,35 @@ def _authority_effects(client_id: UUID) -> tuple[object, ...]:
     )
 
 
+def _open_issue(world: CienciaWorld, client_id: UUID) -> None:
+    review_on = world.capture.link.capture_start_month
+    if review_on is None:
+        message = "The authority test fixture requires a capture start month."
+        raise ValueError(message)
+    # Verification would resolve this issue if the guard were bypassed.
+    IntegrationIssue.objects.create(
+        tenant_id=world.tenant_id,
+        client_id=client_id,
+        service="ciencia",
+        reason=IssueReason.AUTORIZACAO_AUSENTE,
+        review_on=review_on,
+        owner=world.capture.setup.graph.actor,
+    )
+
+
+def _stored(client_id: UUID, media: Path) -> tuple[object, ...]:
+    quarantine = media / "quarantine"
+    return (
+        Document.objects.filter(client_id=client_id).count(),
+        DocumentIntake.objects.filter(client_id=client_id).count(),
+        {
+            path.relative_to(quarantine): path.read_bytes()
+            for path in quarantine.rglob("*")
+            if path.is_file()
+        },
+    )
+
+
 @pytest.mark.parametrize("operation", ["assess", "declare", "verify", "revoke"])
 @pytest.mark.parametrize("submission", ["current", "stale", "invalid"])
 def test_portfolio_withdrawal_wins_at_the_service_lock(
@@ -731,19 +761,7 @@ def test_portfolio_withdrawal_wins_at_the_service_lock(
     uid = assignment.pk
     with tenant_context(world.tenant_id):
         head = _ready_head(world, operation)
-        review_on = world.capture.link.capture_start_month
-        if review_on is None:
-            message = "The authority test fixture requires a capture start month."
-            raise ValueError(message)
-        # A verification would actually resolve this issue if the guard were bypassed.
-        IntegrationIssue.objects.create(
-            tenant_id=world.tenant_id,
-            client_id=head.client_id,
-            service="ciencia",
-            reason=IssueReason.AUTORIZACAO_AUSENTE,
-            review_on=review_on,
-            owner=world.capture.setup.graph.actor,
-        )
+        _open_issue(world, head.client_id)
         before = _authority_effects(head.client_id)
     _withdraw_at_lock(world, assignment, monkeypatch)
     with tenant_context(world.tenant_id):
@@ -783,6 +801,8 @@ def test_a_client_missing_at_lock_acquisition_is_not_found(
         pytest.param(("invalid-form", "withdraw", 404), id="withdraw-invalid"),
         pytest.param(("stale-form", "withdraw", 404), id="withdraw-stale"),
         pytest.param(("multipart", "withdraw", 404), id="withdraw-multipart"),
+        pytest.param(("bad-evidence", "withdraw", 404), id="withdraw-evidence"),
+        pytest.param(("bad-evidence", "allowed", 422), id="allowed-evidence"),
         pytest.param(("invalid-form", "non-manager", 403), id="visible-403"),
         pytest.param(("invalid-form", "invisible", 404), id="invisible-404"),
         pytest.param(("invalid-form", "allowed", 422), id="allowed-422"),
@@ -823,7 +843,10 @@ def test_the_real_post_gates_diagnostics_and_quarantine(
         "code": "invalido" if submission == "bad-code" else head.code,
         "valid_from": "invalido" if submission == "invalid-form" else head.valid_from,
         "valid_to": "2000-01-01" if submission == "bad-dates" else "",
-        "evidence": upload("competent-proof.pdf", PDF),
+        "evidence": upload(
+            "client.pfx" if submission == "bad-evidence" else "competent-proof.pdf",
+            PDF,
+        ),
     }
     with patch.object(default_storage, "save", wraps=default_storage.save) as save:
         response = browser.post(
@@ -853,3 +876,77 @@ def test_the_real_post_gates_diagnostics_and_quarantine(
             declared = AuthorityRecord.objects.get(supersedes=head)
             assert declared.evidence_document_id is not None
             assert declared.declared_by_id == assignment.user_id
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(("assess", "", 404), id="withdraw-assess-note"),
+        pytest.param(("assess", "", 422), id="allowed-assess-note"),
+        pytest.param(("assess", NOTE, 404), id="withdraw-assess"),
+        pytest.param(("verify", "", 404), id="withdraw-verify"),
+        pytest.param(("revoke", "", 404), id="withdraw-revoke"),
+    ],
+)
+def test_portfolio_withdrawal_wins_at_the_lock_through_each_real_command_post(
+    settings: SettingsWrapper,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, str, int],
+) -> None:
+    """A blank Annex II note passes the form; only the admitted command diagnoses it."""
+    operation, note, status = case
+    action = {
+        "assess": "avaliar_conclusiva",
+        "verify": "verificar",
+        "revoke": "revogar",
+    }[operation]
+    world = ciencia_world(settings, tmp_path, monkeypatch)
+    assignment = _accountant(world, manage=True)
+    uid = assignment.pk
+    browser = world.capture.setup.firm(assignment.user)
+    browser.raise_request_exception = False
+    media = tmp_path / "media"
+    with tenant_context(world.tenant_id):
+        head = _ready_head(world, operation)
+        _open_issue(world, head.client_id)
+        before = _authority_effects(head.client_id), _stored(head.client_id, media)
+
+    data: dict[str, object] = {"expected_version": head.version}
+    if operation == "assess":
+        data.update(
+            conclusive_manifestation_annex_ii="true",
+            conclusive_manifestation_note=note,
+        )
+    if status == 404:
+        _withdraw_at_lock(world, assignment, monkeypatch)
+    with (
+        override_settings(DEBUG=False),
+        patch.object(default_storage, "save", wraps=default_storage.save) as save,
+    ):
+        response = browser.post(
+            reverse(
+                "client-authority-action", args=[head.client_id, "ciencia", action]
+            ),
+            data,
+        )
+    assert response.status_code == status
+    assert save.call_count == 0
+    with tenant_context(world.tenant_id):
+        if status == 404:
+            _assert_withdrawal(assignment, uid)
+        current = authority.head_record(head.client_id, "ciencia")
+        assert current is not None
+        assert (current.pk, current.version) == (head.pk, head.version)
+        assert (
+            _authority_effects(head.client_id),
+            _stored(head.client_id, media),
+        ) == before
+    body = response.content.decode()
+    note_reason = "Registre a nota OG-R6 para aplicar o menor prazo do Anexo II."
+    if status == 404:
+        assert "Este endereço não existe ou não está disponível." in body
+        assert note_reason not in body
+        assert "Nada foi salvo" not in body
+    else:
+        assert note_reason in body
