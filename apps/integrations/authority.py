@@ -7,9 +7,9 @@ is `missing`, and capture additionally needs a current, matching, non-divergent
 provider-held certificate on every active Focus link of the client.
 
 Authority changes are append-only revisions (`AuthorityRecord`): the firm-side
-commands lock the client row, compare the caller's rendered chain `version`, recheck
-`fiscal.authority.manage` inside the lock and append one successor plus an audit
-event, or write nothing. A human declaration is `ativa` but never "verified"; only a
+commands lock the client row, recheck portfolio and management, then compare the
+rendered chain `version` and append one successor plus an audit event, or write
+nothing. A human declaration is `ativa` but never "verified"; only a
 named verifier sets `verified_by`. After a revocation, expiry or provider-detected
 absence, a new declaration waits in `verificacao_pendente` until verified (A7.3).
 
@@ -21,6 +21,8 @@ never marks a missing fact as obtained.
 """
 
 import datetime as dt
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum, auto
 from typing import Final
@@ -28,6 +30,7 @@ from uuid import UUID, uuid5
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.http import Http404
 from django.utils import timezone
 
 from apps.accounts.models import User
@@ -69,6 +72,7 @@ from apps.tenants.models import Tenant
 MANAGE_CAPABILITY: Final = "fiscal.authority.manage"
 WARNING_DAYS: Final = (30, 7, 1)
 EXPIRY_WINDOW_DAYS: Final = WARNING_DAYS[0]
+PROFESSIONAL_NOTE_LIMIT: Final = 2000
 CAPTURE_FLAG: Final = "document_capture"
 FEDERAL_FLAG: Final = "federal_checks"
 # Stable subject ids for per-service problems: one per (client, service), so the
@@ -425,7 +429,6 @@ def _validate_declaration(
     valid_to: dt.date | None,
     today: dt.date,
 ) -> None:
-    _validate_service(service)
     if code != AUTHORITY_CATALOG[service][1]:
         message = "O código não corresponde ao serviço."
         raise ValidationError(message, code="code")
@@ -449,17 +452,34 @@ def _validate_evidence(document: Document | None, client: ClientCompany) -> None
         raise ValidationError(message, code="evidence_document")
 
 
-def _locked_head(
-    actor: User, client_id: UUID, service: str, expected_version: int
-) -> tuple[ClientCompany, AuthorityRecord | None]:
-    """Scope, lock, version, then authority -- every refusal precedes every write."""
+@contextmanager
+def locked_authority_client(actor: User, client_id: UUID) -> Iterator[ClientCompany]:
+    """Hold the client lock through a human command's decision and effects."""
     load_visible_client(actor, client_id)
-    client = ClientCompany.objects.select_for_update().get(pk=client_id)
+    # Don't disclose an entry-time management denial if visibility is lost at the lock.
+    had_management = can(actor, MANAGE_CAPABILITY, client_id)
+    with transaction.atomic():
+        client = ClientCompany.objects.select_for_update().filter(pk=client_id).first()
+        if client is None:
+            raise Http404
+        # Assignments can change while the client lock is being acquired. Use a
+        # separate statement, not the acquiring query's pre-wait snapshot.
+        load_visible_client(actor, client.pk)
+        _require(actor, client.pk)
+        if not had_management:
+            raise PermissionDenied
+        yield client
+
+
+def _locked_head(
+    client: ClientCompany, service: str, expected_version: int
+) -> AuthorityRecord | None:
+    """Compare the requested version inside the authorized client lock."""
+    _validate_service(service)
     head = head_record(client.pk, service)
     if (head.version if head else 0) != expected_version:
         raise IntegrationConflictError(STALE_MESSAGE)
-    _require(actor, client.pk)
-    return client, head
+    return head
 
 
 def _append(  # noqa: PLR0913 - one keyword per column of the new revision
@@ -473,6 +493,13 @@ def _append(  # noqa: PLR0913 - one keyword per column of the new revision
     **fields: object,
 ) -> AuthorityRecord:
     kind, code = AUTHORITY_CATALOG[service]
+    if head is not None:
+        fields.setdefault(
+            "conclusive_manifestation_annex_ii", head.conclusive_manifestation_annex_ii
+        )
+        fields.setdefault(
+            "conclusive_manifestation_note", head.conclusive_manifestation_note
+        )
     record = AuthorityRecord.objects.create(
         tenant_id=client.tenant_id,
         client=client,
@@ -499,7 +526,7 @@ def _append(  # noqa: PLR0913 - one keyword per column of the new revision
     return record
 
 
-def declare_authority(  # noqa: PLR0913 - the rendered form's fields plus the clock
+def declare_authority(  # noqa: PLR0913 - the declaration and optional evidence
     actor: User,
     client_id: UUID,
     *,
@@ -509,16 +536,15 @@ def declare_authority(  # noqa: PLR0913 - the rendered form's fields plus the cl
     expected_version: int,
     valid_to: dt.date | None = None,
     evidence_document: Document | None = None,
+    receive_evidence: Callable[[ClientCompany], Document | None] | None = None,
     today: dt.date | None = None,
 ) -> AuthorityRecord:
-    """Record a human declaration of authority; never a verification."""
+    """Declare authority, receiving any new staff evidence only after admission."""
     on = _today(today)
-    visible = load_visible_client(actor, client_id)
-    _require(actor, visible.pk)
-    _validate_declaration(service, code, valid_from, valid_to, on)
-    _validate_evidence(evidence_document, visible)
-    with transaction.atomic():
-        client, head = _locked_head(actor, client_id, service, expected_version)
+    with locked_authority_client(actor, client_id) as client:
+        head = _locked_head(client, service, expected_version)
+        _validate_declaration(service, code, valid_from, valid_to, on)
+        _validate_evidence(evidence_document, client)
         # A revision whose validity ended -- active or still pending verification --
         # can be declared again; otherwise a pending declaration that lapsed before
         # anyone verified it could never be verified, revoked or replaced.
@@ -533,6 +559,11 @@ def declare_authority(  # noqa: PLR0913 - the rendered form's fields plus the cl
                 "verifique-a ou revogue-a antes de registrar outra."
             )
             raise InvalidTransitionError(message)
+        if receive_evidence is not None:
+            # Intake may save bytes outside this DB transaction. All refusal
+            # checks above must run first, while the same client lock is held.
+            evidence_document = receive_evidence(client)
+            _validate_evidence(evidence_document, client)  # may be a reused document
         return _append(
             client,
             head,
@@ -557,11 +588,8 @@ def verify_authority(
 ) -> AuthorityRecord:
     """Let a named verifier confirm the current declaration (A7.3 -> ativa)."""
     on = _today(today)
-    visible = load_visible_client(actor, client_id)
-    _require(actor, visible.pk)
-    _validate_service(service)
-    with transaction.atomic():
-        client, head = _locked_head(actor, client_id, service, expected_version)
+    with locked_authority_client(actor, client_id) as client:
+        head = _locked_head(client, service, expected_version)
         verifiable = head is not None and (
             head.status == AuthorityStatus.VERIFICACAO_PENDENTE
             or (head.status == AuthorityStatus.ATIVA and head.verified_by_id is None)
@@ -589,6 +617,53 @@ def verify_authority(
         return record
 
 
+def assess_conclusive_manifestation(
+    actor: User,
+    client_id: UUID,
+    *,
+    annex_ii: bool,
+    note: str,
+    expected_version: int,
+) -> AuthorityRecord:
+    """Record an OG-R6 Annex II classification; a registered Ciência is never waived."""
+    with locked_authority_client(actor, client_id) as client:
+        head = _locked_head(client, AuthorityService.CIENCIA, expected_version)
+        note = note.strip()
+        if (
+            not isinstance(annex_ii, bool)
+            or len(note) > PROFESSIONAL_NOTE_LIMIT
+            or (annex_ii and not note)
+        ):
+            message = "Registre a nota OG-R6 para aplicar o menor prazo do Anexo II."
+            raise ValidationError(message, code="conclusive_manifestation_note")
+        if head is None or not evaluate_record(head, timezone.localdate()).usable:
+            message = "Registre uma autorização de Ciência vigente antes da análise."
+            raise InvalidTransitionError(message)
+        if head.evidence_document is None:
+            message = (
+                "A autorização de Ciência precisa da evidência privada do cliente."
+            )
+            raise ValidationError(message, code="evidence_document")
+        _validate_evidence(head.evidence_document, client)
+        return _append(
+            client,
+            head,
+            service=AuthorityService.CIENCIA,
+            status=head.status,
+            # The assessment is its own event and actor; the declarer, verifier,
+            # evidence and validity of the authorization are carried unchanged.
+            action="integrations.authority_assessed",
+            actor=actor,
+            valid_from=head.valid_from,
+            valid_to=head.valid_to,
+            evidence_document=head.evidence_document,
+            declared_by=head.declared_by,
+            verified_by=head.verified_by,
+            conclusive_manifestation_annex_ii=annex_ii,
+            conclusive_manifestation_note=note,
+        )
+
+
 def revoke_authority(
     actor: User,
     client_id: UUID,
@@ -599,11 +674,8 @@ def revoke_authority(
 ) -> AuthorityRecord:
     """Record that the client withdrew the authority (ativa|vencendo -> revogada)."""
     on = _today(today)
-    visible = load_visible_client(actor, client_id)
-    _require(actor, visible.pk)
-    _validate_service(service)
-    with transaction.atomic():
-        client, head = _locked_head(actor, client_id, service, expected_version)
+    with locked_authority_client(actor, client_id) as client:
+        head = _locked_head(client, service, expected_version)
         if head is None or not evaluate_record(head, on).usable:
             message = "Não há autorização vigente para revogar neste serviço."
             raise InvalidTransitionError(message)

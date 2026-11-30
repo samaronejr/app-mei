@@ -118,3 +118,46 @@ def test_a_lapsed_pending_authority_is_renewed_from_the_workspace(
     opened.assert_clean_console()
     with tenant_context(live.firm.tenant.pk):
         assert authority_for(company, "SP-SIT-P", today=viewed_on).state == "unknown"
+
+
+def test_staff_assess_a_verified_ciencia_from_the_panel_form(
+    live_firm: Callable[..., LiveFirm],
+    open_page: Callable[[LiveFirm, User | None], BrowserPage],
+    settings: SettingsWrapper,
+) -> None:
+    """22-05 i: the assessment form after a real declaration and verification."""
+    from apps.integrations.call_models import ProviderCall  # noqa: PLC0415
+
+    settings.CLAMAV_ENABLED = True
+    live = live_firm("browser-assessment", features=FLAGS)
+    live.firm.owner.full_name = "Ana"
+    live.firm.owner.save(update_fields=["full_name"])
+    company = add_client(live.firm, legal_name="Cliente ciência", base="112223330003")
+    opened = open_page(live, None)
+    opened.goto(live.url(f"/clientes/{company.pk}/"))
+    row = opened.page.locator('[data-authority-service="ciencia"]')
+    row.get_by_label("Válida desde").fill("2026-01-01")
+    row.get_by_label("Evidência PDF").set_input_files(
+        {
+            "name": "autorizacao.pdf",
+            "mimeType": "application/pdf",
+            "buffer": b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF",
+        },
+    )
+    row.get_by_role("button", name="Registrar declaração").click()
+    row.get_by_role("button", name="Verificar autorização").click()
+    expect(row.get_by_text("Verificada por Ana em", exact=False)).to_be_visible()
+    row.get_by_label("Classificação profissional dos prazos").select_option("false")
+    row.get_by_role("button", name="Registrar análise profissional").click()
+    expect(
+        row.get_by_text(
+            "Análise profissional (regra geral de 90 dias) registrada por Ana em",
+            exact=False,
+        )
+    ).to_be_visible()
+    expect(row.get_by_text("Verificada por Ana em", exact=False)).to_be_visible()
+    opened.screenshot("AXRM-022-05i-assessment-recorded")
+    axe_check(opened.page)
+    opened.assert_clean_console()
+    with tenant_context(live.firm.tenant.pk):
+        assert not ProviderCall.objects.filter(client_id=company.pk).exists()
