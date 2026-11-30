@@ -585,12 +585,12 @@ def _at_lock(monkeypatch: pytest.MonkeyPatch, before_lock: Callable[[], None]) -
     lock = ClientCompany.objects.select_for_update
     entered = False
 
-    def interleave(**kwargs: bool) -> QuerySet[ClientCompany]:
+    def interleave(*, no_key: bool = False) -> QuerySet[ClientCompany]:
         nonlocal entered
         if not entered:
             entered = True
             before_lock()
-        return lock(**kwargs)
+        return lock(no_key=no_key)
 
     monkeypatch.setattr(ClientCompany.objects, "select_for_update", interleave)
 
@@ -731,13 +731,17 @@ def test_portfolio_withdrawal_wins_at_the_service_lock(
     uid = assignment.pk
     with tenant_context(world.tenant_id):
         head = _ready_head(world, operation)
+        review_on = world.capture.link.capture_start_month
+        if review_on is None:
+            message = "The authority test fixture requires a capture start month."
+            raise ValueError(message)
         # A verification would actually resolve this issue if the guard were bypassed.
         IntegrationIssue.objects.create(
             tenant_id=world.tenant_id,
             client_id=head.client_id,
             service="ciencia",
             reason=IssueReason.AUTORIZACAO_AUSENTE,
-            review_on=world.capture.link.capture_start_month,
+            review_on=review_on,
             owner=world.capture.setup.graph.actor,
         )
         before = _authority_effects(head.client_id)
