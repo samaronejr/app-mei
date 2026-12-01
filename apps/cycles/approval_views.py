@@ -29,12 +29,14 @@ from apps.cycles.approval_forms import (
     ProposalForm,
     observation_status_label,
 )
+from apps.cycles.display_reads import operation_label
 from apps.cycles.effects.build import BuildError, initiation_capability
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.inputs import ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.markers import MarkerState, marker_state
 from apps.cycles.errors import IllegalTransition, VersionConflict
-from apps.cycles.models import ActionExecution, ActionProposal, ProposalState
+from apps.cycles.models import ActionProposal, ProposalState
 from apps.cycles.services.approvals import (
     DecisionResult,
     approve,
@@ -271,12 +273,12 @@ def _card(
         {**row, "name": names.get(row["contact_id"], "")}
         for row in frozen["recipients"]
     ]
-    execution = ActionExecution.objects.filter(proposal=proposal).first()
-    action_label = (
-        "Reabrir ciclo"
-        if frozen["payload"].get("reopen")
-        else proposal.get_action_kind_display()
-    )
+    marker, execution = marker_state(proposal)
+    # AXRM-022: a conflicting marker is read-only history: no decision, execution,
+    # cancellation or revision control.
+    conflict = marker is MarkerState.CONFLICT
+    live = not conflict
+    action_label, _contradicts = operation_label(proposal)
     return render(
         request,
         "cycles/approval_card.html",
@@ -284,10 +286,14 @@ def _card(
             "proposal": proposal,
             "action_label": action_label,
             "execution": execution,
+            "marker_conflict": conflict,
+            # Ruling 1: another revision's marker holds this intent; the decisions stay
+            # available, but this proposal is never executed.
+            "marker_occupied": marker is MarkerState.OCCUPIED,
             "may_execute": (
                 controls.propose
                 and proposal.state == ProposalState.APPROVED
-                and execution is None
+                and marker is MarkerState.ABSENT
                 and expires_at > now
             ),
             "frozen": frozen,
@@ -311,15 +317,17 @@ def _card(
             "decisions": proposal.approvals.select_related("approver").order_by(
                 "decided_at"
             ),
-            "may_approve": controls.approve,
+            "may_approve": live and controls.approve,
             "may_cancel": (
-                controls.propose
+                live
+                and controls.propose
                 and (proposal.initiator_id == request.user.pk or controls.cancel_others)
             ),
-            "may_propose": controls.propose,
+            "may_propose": live and controls.propose,
             "self_approval": proposal.initiator_id == request.user.pk,
-            "awaiting": proposal.state == ProposalState.AWAITING,
-            "open": proposal.state in {ProposalState.AWAITING, ProposalState.APPROVED},
+            "awaiting": live and proposal.state == ProposalState.AWAITING,
+            "open": live
+            and proposal.state in {ProposalState.AWAITING, ProposalState.APPROVED},
             "effects": [
                 {
                     "label": action_label,

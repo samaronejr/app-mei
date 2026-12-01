@@ -7,6 +7,7 @@ from django.db.models import F, Value
 from django.db.models.functions import JSONObject
 
 from apps.cycles.effects.build import definition_hash
+from apps.cycles.effects.stored import selected_observations
 from apps.cycles.index_projection import digest_data
 from apps.cycles.models import (
     CycleAmendment,
@@ -178,9 +179,9 @@ def _queries(reads: "CycleDetailReads") -> "dict[str, QuerySet[Model]]":
     links = EvidenceLink.objects.filter(**scope, request__cycle=cycle)
     documents = Document.objects.filter(**scope, pk__in=links.values("document_id"))
     selected = {
-        identifier
+        str(identifier)
         for proposal in reads.proposals
-        for identifier in proposal.input_spec["observations"]
+        for identifier in selected_observations(proposal.input_spec)
     }
     subjects = {row.obligation_id for row in reads.requests if row.obligation_id}
     subjects.update(

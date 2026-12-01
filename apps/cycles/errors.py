@@ -81,3 +81,12 @@ class UnscannedReviewRefused(IllegalTransition):
     `verificacao_indisponivel` or missing, before any row is written. A subclass of
     `IllegalTransition`, so every caller already answers it as a 409.
     """
+
+
+class ProposalIntegrityError(IllegalTransition):
+    """A stored proposal's input blob contradicts its own row.
+
+    AXRM-022 22-05b1. The database binds the row kind to its frozen manifest but not to
+    the input JSON, so a decoded input must agree with its own column. A contradiction
+    is an integrity refusal, never an invalidation of the effects.
+    """

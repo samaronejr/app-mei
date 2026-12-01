@@ -27,7 +27,7 @@ from apps.core.flags import tenant_has
 from apps.core.refusal import WayBack, refusal_page, sentences
 from apps.cycles.capabilities import CYCLES_OPERATE, CYCLES_REOPEN
 from apps.cycles.display_completion import display_completion_items
-from apps.cycles.display_reads import load_cycle_detail
+from apps.cycles.display_reads import load_cycle_detail, operation_label
 from apps.cycles.display_requests import display_internal
 from apps.cycles.errors import IllegalTransition, VersionConflict
 from apps.cycles.evidence import SUSPENDED_STATES, ReviewDecision
@@ -370,6 +370,9 @@ def _render_detail(
             and CYCLES_REOPEN in reads.allowed,
             "notes": reads.notes,
             "proposals": reads.proposals,
+            "proposal_rows": [
+                (proposal, *operation_label(proposal)) for proposal in reads.proposals
+            ],
             "exceptions": display_exception_rows(
                 request, reads, selected_exception, error
             ),
