@@ -15,8 +15,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 from django.db import IntegrityError
+from django.db.models import F
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
 from apps.cycles.bulk import BulkKind, BulkOperation
@@ -26,7 +28,10 @@ from apps.cycles.models import Exception as CycleException
 from apps.cycles.models import PlaybookVersion
 from apps.cycles.services.bulk import preview_bulk, run_bulk
 from apps.cycles.services.cycle import open_cycle
+from apps.integrations import call_protocol
 from apps.integrations.budget_models import ProviderBudget
+from apps.integrations.call_models import ProviderCall
+from apps.integrations.models import ProviderConnection
 from apps.integrations.serpro import pgmei
 from apps.integrations.serpro.denials import denial_text
 from apps.obligations.models import FederalConsultation, FiscalSituationReport
@@ -52,6 +57,7 @@ from tests.integrations.sitfis_support import (
 from tests.support import enrol_totp
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from uuid import UUID
 
     from pytest_django.fixtures import SettingsWrapper
@@ -74,6 +80,27 @@ OUTCOMES = {
 }
 DETAIL = re.compile(r"data-exception-detail>([^<]*)</p>")
 STATUS = re.compile(r'data-das-guide-status="([^"]*)">([^<]*)</p>')
+# What the guide section says of a refused attempt once whatever refused it has
+# lifted: what happened to it then, never the condition now (AXRM-045).
+NO_QUOTA = (
+    "O pedido foi recusado antes do envio: não havia cota mensal do SERPRO disponível."
+)
+PAUSED = (
+    "O pedido foi recusado antes do envio: a integração com o SERPRO estava pausada."
+)
+NO_AUTHORITY = (
+    "O pedido foi recusado antes do envio: a autorização para o SERPRO não estava "
+    "válida."
+)
+# Each refusal's provider code, the requests SERPRO received, and that sentence.
+REFUSED = {
+    "over-quota": ("cota_esgotada", 0, NO_QUOTA),
+    "no-budget": ("cota_ausente", 0, NO_QUOTA),
+    "paused": ("pausada", 0, PAUSED),
+    "authority": ("bloqueada_autoridade", 0, NO_AUTHORITY),
+    "cancelled": ("", 0, "O pedido foi cancelado antes do envio."),
+    "after-401": ("serpro_401", 1, "O pedido foi cancelado depois de um envio."),
+}
 
 
 def _denied(code: str) -> Reply:
@@ -108,17 +135,18 @@ def _pages(browser: Client, item: CycleException) -> tuple[str, str]:
     return cycle.content.decode(), client.content.decode()
 
 
-def _obtain(world: GuideWorld, reply: Reply, *, refused: bool = False) -> None:
+def _obtain(world: GuideWorld, reply: Reply, *, refused: bool = False) -> int:
     with FakeSerpro((reply, das_reply())) as peer:
         if refused:
             with pytest.raises(pgmei.GuideRefused):
                 pgmei.obtain_das_guide(
                     world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
                 )
-            return
+            return len(peer.requests)
         pgmei.obtain_das_guide(
             world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
         )
+        return len(peer.requests)
 
 
 @pytest.mark.parametrize("code", [CLIENT_022, UNKNOWN_099], ids=["client", "unknown"])
@@ -158,10 +186,23 @@ def _not_linked(world: GuideWorld, monkeypatch: pytest.MonkeyPatch) -> Reply:
     return das_reply()
 
 
-def _over_quota(world: GuideWorld) -> Reply:
+def _budget(world: GuideWorld, **change: object) -> Reply:
     with tenant_context(world.tenant_id):
-        ProviderBudget.objects.update(cap_microbrl=PRICE_MICROBRL - 1)
+        ProviderBudget.objects.update(**change)
     return das_reply()
+
+
+def _before(
+    patcher: pytest.MonkeyPatch, owner: object, name: str, step: Callable[[], object]
+) -> None:
+    """Run `step` before each call `owner` makes to its `name`."""
+    original = getattr(owner, name)
+
+    def stepped(*args: object) -> object:
+        step()
+        return original(*args)
+
+    patcher.setattr(owner, name, stepped)
 
 
 @pytest.mark.parametrize(
@@ -170,11 +211,17 @@ def _over_quota(world: GuideWorld) -> Reply:
         ("refused-400", "guia_nao_obtida"),
         ("malformed", "resultado_incerto"),
         ("over-quota", "cota_esgotada"),
+        ("no-budget", "cota_esgotada"),
+        ("paused", "provedor_pausado"),
+        ("authority", "sem_autorizacao"),
+        ("cancelled", "cancelada"),
+        ("after-401", "cancelada"),
         ("not-linked", "guia_nao_vinculada"),
     ],
 )
 def test_the_guide_section_states_how_the_newest_attempt_ended(
     guide_world: GuideWorld,
+    settings: SettingsWrapper,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
     code: str,
@@ -183,18 +230,51 @@ def test_the_guide_section_states_how_the_newest_attempt_ended(
     url = reverse("cycle-detail", args=[guide_world.cycle.pk])
     # Given no attempt yet: the section states none.
     assert STATUS.findall(staff.get(url).content.decode()) == []
-    # When the cycle's only attempt ends without a guide and without a 403.
+
+    def pause() -> None:
+        settings.SERPRO_PAUSED = True
+
+    def move_authority() -> None:
+        with tenant_context(guide_world.tenant_id):
+            ProviderConnection.objects.update(version=F("version") + 1)
+
+    # When the cycle's only attempt ends without a guide and without a 403. Six are
+    # refused: by the quota at reservation, by a moved authority or a pause at the
+    # claim, by a pause at dispatch, or by a pause at a 401's retry claim.
     replies = {
         "refused-400": lambda: Reply(status=400, body=b'{"status":400}'),
         "malformed": lambda: Reply(body=b"<html>gateway</html>"),
-        "over-quota": lambda: _over_quota(guide_world),
+        "over-quota": lambda: _budget(guide_world, cap_microbrl=PRICE_MICROBRL - 1),
+        "no-budget": lambda: _budget(guide_world, window_start=date(2020, 1, 1)),
+        "after-401": lambda: Reply(status=401),
         "not-linked": lambda: _not_linked(guide_world, monkeypatch),
     }
-    _obtain(guide_world, replies[scenario](), refused=scenario == "over-quota")
+    steps = {
+        "paused": (pgmei, "perform", pause),
+        "authority": (pgmei, "claim", move_authority),
+        "cancelled": (pgmei, "claim", pause),
+        "after-401": (call_protocol, "claim", pause),
+    }
+    if scenario in steps:
+        _before(monkeypatch, *steps[scenario])
+    reply = replies.get(scenario, das_reply)()
+    sends = _obtain(guide_world, reply, refused=scenario in REFUSED)
+    # And whatever refused it has lifted: SERPRO resumes, this month's budget has
+    # room, and a moved authority is the current one.
+    settings.SERPRO_PAUSED = False
+    month = timezone.now().date().replace(day=1)
+    _budget(guide_world, window_start=month, cap_microbrl=2_000_000)
     page = staff.get(url).content.decode()
-    # Then the section states its recorded outcome, and no item shows a 403.
-    labels = {**pgmei.REFUSAL_LABELS, **pgmei.OUTCOME_LABELS}
-    assert STATUS.findall(page) == [(code, labels[code])]
+    # Then the section states its recorded outcome, and no item shows a 403: a
+    # refused attempt as what happened to it, true of its call and of what SERPRO
+    # received.
+    status = pgmei.OUTCOME_LABELS.get(code)
+    if scenario in REFUSED:
+        provider_code, sent, status = REFUSED[scenario]
+        with tenant_context(guide_world.tenant_id):
+            call = ProviderCall.objects.get(operation=pgmei.OPERATION)
+        assert (call.provider_code, sends) == (provider_code, sent)
+    assert STATUS.findall(page) == [(code, status)]
     assert DETAIL.findall(page) == []
 
 
@@ -203,9 +283,9 @@ def test_the_guide_section_states_only_this_cycles_newest_attempt(
 ) -> None:
     # Given this cycle's first attempt is refused by the quota before any I/O, and
     # a newer one, under the next key, is refused by SERPRO with a 403.
-    _obtain(guide_world, _over_quota(guide_world), refused=True)
-    with tenant_context(guide_world.tenant_id):
-        ProviderBudget.objects.update(cap_microbrl=2_000_000)
+    reply = _budget(guide_world, cap_microbrl=PRICE_MICROBRL - 1)
+    _obtain(guide_world, reply, refused=True)
+    _budget(guide_world, cap_microbrl=2_000_000)
     _obtain(guide_world, _denied(UNKNOWN_099))
     # And the client's next cycle has a newer attempt of its own.
     with tenant_context(guide_world.tenant_id):
