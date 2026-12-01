@@ -46,7 +46,7 @@ POLICY_NOTE = "OG-R6: cliente com operacoes abrangidas pelo Anexo II do SINIEF 0
 def world(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> CienciaWorld:
-    return ciencia_world(settings, tmp_path, monkeypatch)
+    return ciencia_world(settings, tmp_path, monkeypatch, received=3)
 
 
 def test_expired_summary_has_a_working_private_xml_import_instead_of_late_ciencia(

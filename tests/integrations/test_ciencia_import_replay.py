@@ -41,7 +41,7 @@ def world(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> CienciaWorld:
     monkeypatch.setattr(timezone, "now", lambda: ADMITTED)
-    return ciencia_world(settings, tmp_path, monkeypatch)
+    return ciencia_world(settings, tmp_path, monkeypatch, received=3)
 
 
 def _import(world: CienciaWorld, body: bytes) -> None:
