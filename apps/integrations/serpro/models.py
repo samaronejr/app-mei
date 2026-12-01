@@ -125,6 +125,14 @@ ACTIVE_QUERY_STATES: Final = frozenset(
 MAX_PAYMENT_PAGES: Final = 10
 
 
+class RefusedStage(models.TextChoices):
+    """The step at which admission refused a consultation's page (AXRM-045)."""
+
+    RESERVA = "reserva", "Reserva"
+    CLAIM = "claim", "Claim"
+    ENVIO = "envio", "Envio"
+
+
 class PaymentQuery(ClientRecord):
     """One PAGTOWEB consultation the firm asked for (or the monthly schedule opened).
 
@@ -163,6 +171,12 @@ class PaymentQuery(ClientRecord):
     payments_found = models.PositiveIntegerField(default=0)
     matched_count = models.PositiveIntegerField(default=0)
     failure_code = models.CharField(max_length=64, blank=True, default="")
+    # Where admission refused the page, frozen with the refusal (AXRM-045).
+    refused_stage = models.CharField(
+        max_length=16, blank=True, default="", choices=RefusedStage.choices
+    )
+    # Whether it refused a retry (a new attempt after a sent page), frozen with it.
+    refused_retry = models.BooleanField(default=False)
     version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(default=timezone.now)
     started_at = models.DateTimeField(null=True, blank=True)
