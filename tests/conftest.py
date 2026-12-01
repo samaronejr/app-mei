@@ -104,6 +104,8 @@ PORTAL_DENIED_TABLES = (
     "obligations_fiscaldocument",
     "obligations_fiscalrevision",
     "obligations_revisionartifact",
+    "obligations_fiscalauthorizationhold",
+    "obligations_fiscalholdmember",
     "integrations_firmintegrationissue",
     "integrations_firmproviderreservation",
     # AXRM-015: PAGTOWEB consultations are firm-side (INV-R10); DenyPortalAccess from
@@ -157,6 +159,8 @@ APPEND_ONLY_TABLES = (
     "obligations_federalpayment",
     "obligations_fiscalrevision",
     "obligations_revisionartifact",
+    "obligations_fiscalauthorizationhold",
+    "obligations_fiscalholdmember",
     # AXRM-016: SITFIS reviews are append-only.
     "cycles_federalreportreview",
     "cycles_fiscaldocumentreview",
@@ -168,6 +172,8 @@ APPEND_ONLY_TABLES = (
 # above also drops column grants, so this is re-applied after it, as in roles.sql.
 APPEND_ONLY_COLUMN_UPDATE: dict[str, tuple[str, ...]] = {
     "obligations_federalpayment": ("matched_obligation_id",),
+    # AXRM-022 22-05 i(b): a review case's resolution is set once staff resolve it.
+    "obligations_fiscalauthorizationhold": ("resolution", "version"),
 }
 
 # AXR1-023: writable-but-undeletable tables — UPDATE stays (revocation sets

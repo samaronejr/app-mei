@@ -237,6 +237,8 @@ $$;
 -- PORTAL_NONE: obligations_fiscaldocument
 -- PORTAL_NONE: obligations_fiscalrevision
 -- PORTAL_NONE: obligations_revisionartifact
+-- PORTAL_NONE: obligations_fiscalauthorizationhold
+-- PORTAL_NONE: obligations_fiscalholdmember
 -- AXRM-021: capture positions, acquisition work and exact-revision reviews are private.
 -- PORTAL_NONE: integrations_syncstream
 -- PORTAL_NONE: integrations_syncrun
@@ -291,7 +293,8 @@ BEGIN
         'integrations_providercallattempt', 'integrations_providereffectbarrier',
         'integrations_firmprovidercallattempt', 'obligations_federalpayment',
         'cycles_federalreportreview', 'cycles_fiscaldocumentreview',
-        'integrations_captureacquisition'
+        'integrations_captureacquisition', 'obligations_fiscalauthorizationhold',
+        'obligations_fiscalholdmember'
     ]
     LOOP
         IF to_regclass('public.' || receipt_table) IS NOT NULL THEN
@@ -309,6 +312,16 @@ DO $$
 BEGIN
     IF to_regclass('public.obligations_federalpayment') IS NOT NULL THEN
         GRANT UPDATE (matched_obligation_id) ON obligations_federalpayment
+            TO app_runtime;
+    END IF;
+END
+$$;
+-- AXRM-022 22-05 i(b): held authorization evidence is retained (obligations.0030).
+-- Only a review case's resolution (and version) is ever set; no binding is updated.
+DO $$
+BEGIN
+    IF to_regclass('public.obligations_fiscalauthorizationhold') IS NOT NULL THEN
+        GRANT UPDATE (resolution, version) ON obligations_fiscalauthorizationhold
             TO app_runtime;
     END IF;
 END

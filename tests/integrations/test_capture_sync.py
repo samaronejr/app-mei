@@ -36,7 +36,7 @@ from tests.integrations.capture_fixtures import (
     page,
     xml,
 )
-from tests.obligations.fiscal_fixtures import nfse
+from tests.obligations.fiscal_fixtures import dated, nfse
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from apps.integrations.focus.capture import PreparedPage
     from apps.integrations.transport_types import ProviderRequest, ProviderResponse
     from apps.obligations.fiscal_ingest import FiscalSource
-    from apps.obligations.models import Document, FiscalDocument
+    from apps.obligations.models import Document
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -182,7 +182,7 @@ def test_crash_during_the_second_registration_rolls_back_the_entire_page(
         original: Document,
         intake: DocumentIntake,
         extraction: FiscalExtraction,
-    ) -> FiscalDocument:
+    ) -> fiscal_ingest.Registration:
         nonlocal registered
         assert connection.in_atomic_block
         registered += 1
@@ -508,3 +508,77 @@ def test_higher_cce_sequence_fetches_latest_correction_xml_once(
         assert artifact.document.uploaded_by_id is None
     with default_storage.open(artifact.document.storage_key, "rb") as stored:
         assert stored.read() == correction
+
+
+def test_capture_reports_a_held_day_and_acquires_nothing_for_it(
+    world: CaptureWorld, settings: SettingsWrapper
+) -> None:
+    """R4: bytes held for review of their day are never a capture acquisition."""
+    from apps.integrations.sync_models import CaptureAcquisition  # noqa: PLC0415
+    from apps.obligations import models as obligation_models  # noqa: PLC0415
+
+    assert hasattr(obligation_models, "FiscalAuthorizationHold")
+
+    world.ingest(version=1)  # the same version, recorded without a day
+    offer = dated("2026-09-16T08:00:00-03:00", xml())
+    api, stream = capture_api(), world.stream()
+    replies = (
+        page([item(1, full=True)]),
+        Reply(body=offer, headers=(("Content-Type", "application/xml"),)),
+    )
+    with FakeFocus(replies) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert api.synchronize(world.tenant_id, stream.pk).state == "concluida"
+    with tenant_context(world.tenant_id):
+        holds = list(obligation_models.FiscalAuthorizationHold.objects.all())
+        assert len(holds) == 1, holds
+        [hold] = holds
+        assert str(hold.offered_on) == "2026-09-16"
+        assert hold.held_by_id is None
+        [original] = hold.members.values_list("document_id", flat=True)
+        assert not CaptureAcquisition.objects.filter(document_id=original).exists()
+        assert not RevisionArtifact.objects.filter(document_id=original).exists()
+
+
+def test_a_held_original_still_accounts_its_independent_correction(
+    world: CaptureWorld, settings: SettingsWrapper
+) -> None:
+    """R5: the original stays unaccepted; its independent CC-e is not dropped."""
+    from apps.integrations.sync_models import CaptureAcquisition  # noqa: PLC0415
+    from apps.obligations import models as obligation_models  # noqa: PLC0415
+
+    assert hasattr(obligation_models, "FiscalAuthorizationHold")
+    world.ingest(version=1)  # the same version, recorded without a day
+    offer = dated("2026-09-16T08:00:00-03:00", xml())
+    correction = (
+        '<procEventoNFe xmlns="http://www.portalfiscal.inf.br/nfe">'
+        f"<evento><infEvento><chNFe>{key(1)}</chNFe><tpEvento>110110</tpEvento>"
+        "<nSeqEvento>2</nSeqEvento><detEvento><xCorrecao>Synthetic correction"
+        "</xCorrecao></detEvento></infEvento></evento></procEventoNFe>"
+    ).encode()
+    api, stream = capture_api(), world.stream()
+    replies = (
+        page([item(1, full=True, cce=2)]),
+        Reply(body=offer, headers=(("Content-Type", "application/xml"),)),
+        Reply(body=correction),
+    )
+    with FakeFocus(replies) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        run = api.synchronize(world.tenant_id, stream.pk)
+    assert run.state == "concluida"
+    with tenant_context(world.tenant_id):
+        holds = list(obligation_models.FiscalAuthorizationHold.objects.all())
+        assert len(holds) == 1, holds
+        [hold] = holds
+        revision = hold.revision
+        [original] = hold.members.values_list("document_id", flat=True)
+        assert not CaptureAcquisition.objects.filter(document_id=original).exists()
+        assert RevisionArtifact.objects.filter(
+            revision=revision, role="xml_cce"
+        ).exists()
+        assert list(
+            CaptureAcquisition.objects.filter(
+                revision=revision, role="xml_cce"
+            ).values_list("sequence", "state")
+        ) == [(2, "retida")]
+    assert world.reload(stream).committed_cursor == "1"

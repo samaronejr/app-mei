@@ -213,7 +213,7 @@ class CaptureWorld:
                 capture_binding_id=self.link.pk,
             )
         assert result is not None
-        return result
+        return result.document
 
 
 def capture_world(

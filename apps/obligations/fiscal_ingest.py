@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from typing import Final
 from uuid import UUID
 from xml.etree.ElementTree import Element, SubElement, tostring
@@ -43,13 +44,17 @@ from apps.cycles.extraction.v2 import (
 )
 from apps.cycles.intake import staff_upload, vault_upload
 from apps.cycles.parsing import UnsafeDocument
+from apps.cycles.retention_records import ContentPurgeClaim
 from apps.cycles.scanning import scan_intake, scanner_from_settings
 from apps.integrations.authority import Problem, raise_problem
 from apps.integrations.models import ClientProviderLink, ProviderEnvironment
+from apps.obligations.fiscal_dates import authorization_day
 from apps.obligations.models import (
     AcquisitionOrigin,
     Document,
+    FiscalAuthorizationHold,
     FiscalDocument,
+    FiscalHoldMember,
     FiscalRevision,
     RevisionArtifact,
 )
@@ -58,7 +63,9 @@ from apps.tenants.models import Membership, Tenant
 
 __all__ = [
     "FiscalSource",
+    "Outcome",
     "PreparedFiscalDocument",
+    "Registration",
     "ingest_fiscal_document",
     "prepare_fiscal_document",
     "scanner_from_settings",
@@ -71,6 +78,8 @@ ROLE_COUNTERPART: Final = {
     "prestador": "tomador",
 }
 TERMINAL_STATES: Final = ("cancelada", "substituida")
+# Indexes each exact original admitted to a review case (ruling R4).
+RETAINED: Final = "fiscal.authorization_evidence_retained"
 REFERENCE_MAX: Final = 64
 KEY_MAX: Final = 128
 MUNICIPALITY_CODE_LENGTH: Final = 7
@@ -99,6 +108,23 @@ class FiscalSource:
     source_effective_at: datetime | None = None
 
 
+class Outcome(StrEnum):
+    """What a registration did with the offered original."""
+
+    ACCEPTED = "accepted"  # an original of its revision (new or replayed)
+    HELD = "held"  # retained privately for review of its verified day
+    UNCHANGED = "unchanged"  # a stored day stands, or a resolved replay; nothing new
+    CONFLICT = "conflict"  # a consistency incident; nothing linked
+
+
+@dataclass(frozen=True, slots=True)
+class Registration:
+    """The fiscal identity and what happened to the offered original."""
+
+    document: FiscalDocument
+    outcome: Outcome
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedFiscalDocument:
     """Scanned original and extraction; registration is a database-only phase."""
@@ -108,7 +134,7 @@ class PreparedFiscalDocument:
     intake: DocumentIntake
     extraction: FiscalExtraction
 
-    def register(self, receipt_ref: str) -> FiscalDocument:
+    def register(self, receipt_ref: str) -> Registration:
         """Register these prepared bytes inside the caller's page transaction."""
         return _register(
             replace(self.context, receipt_ref=receipt_ref),
@@ -365,12 +391,151 @@ def _incident(
     )
 
 
+def _provenance(
+    context: FiscalSource, client: ClientCompany, extraction: FiscalExtraction
+) -> dict[str, str]:
+    """Bind trusted source evidence separately from canonical semantic bytes."""
+    provenance = (
+        _binding(context, client) if extraction.summary_only else {"role_basis": "xml"}
+    )
+    if context.fiscal_state is not None:
+        provenance["status_basis"] = "provider_snapshot"
+    if extraction.authorized_on is not None and environment_matches(
+        context.environment, extraction.environment
+    ):
+        provenance["authorized_on"] = extraction.authorized_on.isoformat()
+    return provenance
+
+
+def environment_matches(routing: str, issued: str) -> bool:
+    """Whether an invoice's own tpAmb fits the routing context it arrives through.
+
+    `fake` carries no SEFAZ environment and skips the check; a real target needs
+    the same environment; `trial` and anything unknown fail closed.
+    """
+    if routing == "fake":
+        return True
+    return routing in {"producao", "homologacao"} and issued == routing
+
+
+def _require_environment(context: FiscalSource, extraction: FiscalExtraction) -> None:
+    """Refuse a full invoice that does not prove a real target's environment."""
+    if (
+        extraction.family == "nfe"
+        and not extraction.summary_only
+        and context.environment != "fake"
+        and not environment_matches(context.environment, extraction.environment)
+    ):
+        code = "environment_mismatch"
+        raise UnsafeDocument(code)
+
+
+def _hold(
+    context: FiscalSource,
+    fiscal: FiscalDocument,
+    revision: FiscalRevision,
+    original: Document,
+    offered_on: date,
+) -> Registration:
+    """Retain an exact original for review of a day its version never recorded.
+
+    Under the client lock (ruling R4): an exact revision/original already disposed
+    of is a replay that adds no member or event, live only while its case is open;
+    bytes already purged or claimed for purge, even by an unfinished claim, are
+    unavailable; one open case per revision holds every original offered for its
+    day, and a different pending day is an incident.
+    """
+    disposed = (
+        FiscalHoldMember.objects.filter(hold__revision=revision, document=original)
+        .values_list("hold__resolution", flat=True)
+        .first()
+    )
+    if disposed is not None:
+        return Registration(fiscal, Outcome.UNCHANGED if disposed else Outcome.HELD)
+    if (
+        Document.objects.filter(pk=original.pk, purged_at__isnull=False).exists()
+        or ContentPurgeClaim.objects.filter(
+            client_id=original.client_id,
+            content_kind="document",
+            content_id=original.pk,
+        ).exists()
+    ):
+        message = "Original retido indisponivel."
+        raise ValidationError(message, code="retained_original_unavailable")
+    hold = FiscalAuthorizationHold.objects.filter(
+        revision=revision, resolution=""
+    ).first()
+    if hold is not None and hold.offered_on != offered_on:
+        _incident(fiscal, revision.client, original)
+        return Registration(fiscal, Outcome.CONFLICT)
+    if hold is None:
+        hold = FiscalAuthorizationHold.objects.create(
+            tenant_id=context.tenant_id,
+            client_id=revision.client_id,
+            revision=revision,
+            offered_on=offered_on,
+            held_by=context.actor,
+        )
+    FiscalHoldMember.objects.create(
+        tenant_id=context.tenant_id,
+        client_id=revision.client_id,
+        hold=hold,
+        document=original,
+    )
+    record_event(
+        action=RETAINED,
+        tenant_id=context.tenant_id,
+        actor=context.actor,
+        obj=ObjectRef("FiscalAuthorizationHold", str(hold.pk)),
+        metadata={
+            "revision_id": str(revision.pk),
+            "original_document_id": str(original.pk),
+            "offered_on": offered_on.isoformat(),
+        },
+    )
+    return Registration(fiscal, Outcome.HELD)
+
+
+def _settle(
+    context: FiscalSource,
+    fiscal: FiscalDocument,
+    revision: FiscalRevision | None,
+    original: Document,
+    provenance: dict[str, str],
+) -> Registration | None:
+    """Decide the offered authorization day against its source version (ruling R3).
+
+    One decoder reads both sides once the semantic digests agree. Unusable evidence
+    never creates a fresh verified revision or hold; at an established version it
+    is a CONFLICT, as are two different days. A day offered where none was recorded
+    is held for review; a stored day stands UNCHANGED against an offer without one.
+    None continues normally: no revision yet, or compatible evidence (no day on
+    either side, or the same day).
+    """
+    offered = authorization_day(provenance)
+    if revision is None:
+        if offered.usable:
+            return None
+        message = "Dia de autorizacao inutilizavel."
+        raise ValidationError(message, code="unusable_authorization_day")
+    stored = authorization_day(revision.provenance)
+    if stored.usable and offered.usable:
+        if offered.day == stored.day:
+            return None
+        if offered.day is None:
+            return Registration(fiscal, Outcome.UNCHANGED)
+        if stored.day is None:
+            return _hold(context, fiscal, revision, original, offered.day)
+    _incident(fiscal, revision.client, original)
+    return Registration(fiscal, Outcome.CONFLICT)
+
+
 def _register(
     context: FiscalSource,
     original: Document,
     intake: DocumentIntake,
     extraction: FiscalExtraction,
-) -> FiscalDocument:
+) -> Registration:
     projection = _projection(extraction)
     values = {field.name: field.value for field in extraction.fields}
     state = (
@@ -403,11 +568,8 @@ def _register(
         ).encode()
     ).hexdigest()
     _, client = _authorize(context)
-    provenance = (
-        _binding(context, client) if extraction.summary_only else {"role_basis": "xml"}
-    )
-    if context.fiscal_state is not None:
-        provenance["status_basis"] = "provider_snapshot"
+    _require_environment(context, extraction)
+    provenance = _provenance(context, client, extraction)
     fiscal, _ = FiscalDocument.objects.get_or_create(
         client=client,
         environment=context.environment,
@@ -448,7 +610,10 @@ def _register(
     ).first()
     if revision is not None and revision.semantic_digest != digest:
         _incident(fiscal, client, original)
-        return fiscal
+        return Registration(fiscal, Outcome.CONFLICT)
+    settled = _settle(context, fiscal, revision, original, provenance)
+    if settled is not None:
+        return settled
     if revision is None:
         revision = FiscalRevision.objects.create(
             tenant_id=context.tenant_id,
@@ -484,15 +649,16 @@ def _register(
         ).values_list("provider_version", flat=True)
     )
     if int(context.provider_version) < newest_source_version:
-        return fiscal
+        return Registration(fiscal, Outcome.ACCEPTED)
     if fiscal.current_revision is not None and (
         fiscal.current_revision.fiscal_state in TERMINAL_STATES
         and state != fiscal.current_revision.fiscal_state
     ):
         _incident(fiscal, client, original)
-        return fiscal
+        # Linked to its own revision above; only the head move is refused.
+        return Registration(fiscal, Outcome.ACCEPTED)
     if fiscal.current_revision_id == revision.pk:
-        return fiscal
+        return Registration(fiscal, Outcome.ACCEPTED)
     counterpart = ROLE_COUNTERPART[context.client_role]
     for name, value in projection.items():
         setattr(fiscal, name, value)
@@ -511,7 +677,7 @@ def _register(
         obj=ObjectRef("FiscalRevision", str(revision.pk)),
         metadata={"document_id": str(fiscal.pk), "role_verification": role},
     )
-    return fiscal
+    return Registration(fiscal, Outcome.ACCEPTED)
 
 
 def prepare_fiscal_document(
@@ -566,8 +732,8 @@ def ingest_fiscal_document(  # noqa: PLR0913 - the plan's keyword-only server co
     fiscal_state: str | None = None,
     replacement_key: str = "",
     source_effective_at: datetime | None = None,
-) -> FiscalDocument | None:
-    """Return its fiscal identity, or None while the scan cannot clear the original."""
+) -> Registration | None:
+    """Return the registration, or None while the scan cannot clear the original."""
     assert_no_transaction()
     context = FiscalSource(
         tenant_id,

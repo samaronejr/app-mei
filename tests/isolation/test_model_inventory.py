@@ -96,6 +96,10 @@ SWEEP_LABELS: Final = frozenset(
         "obligations.FiscalDocument",
         "obligations.FiscalRevision",
         "obligations.RevisionArtifact",
+        # AXRM-022 22-05 i: held authorization evidence, tests/obligations/
+        # test_fiscal_documents.py and tests/integrations/test_capture_sync.py.
+        "obligations.FiscalAuthorizationHold",
+        "obligations.FiscalHoldMember",
         "tenants.AccountExport",
         "tenants.AccountExportAttempt",
         "tenants.BillingAccount",

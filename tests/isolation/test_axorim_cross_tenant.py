@@ -156,6 +156,8 @@ def test_the_enumeration_covers_every_axorim_model_and_nothing_else() -> None:
         "obligations.FiscalDocument",
         "obligations.FiscalRevision",
         "obligations.RevisionArtifact",
+        "obligations.FiscalAuthorizationHold",
+        "obligations.FiscalHoldMember",
         # AXR1-023's support-grant ledger.
         "tenants.SupportGrant",
         "authz.UserCapabilityGrant",
@@ -665,6 +667,10 @@ class _ParentProbe:
             # AXRM-014: an unchanged clone would hit the per-client document-number
             # unique (23505) before the composite could fire.
             overrides["numero_documento"] = "clone-numero"
+        if model._meta.db_table == "obligations_fiscalauthorizationhold":
+            # AXRM-022 22-05 i(b): an open clone would hit the one-open-per-revision
+            # unique (23505) first; a resolved clone leaves only the composite.
+            overrides["resolution"] = "clone"
         if model._meta.db_table == "integrations_captureacquisition":
             # A second work item must clear revision/role/sequence uniqueness
             # before the probed composite can fire. Keep its byte-state CHECK
