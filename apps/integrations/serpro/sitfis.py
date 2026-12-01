@@ -45,6 +45,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import OuterRef, Subquery, UUIDField, Value
+from django.db.models.functions import Cast, NullIf
 from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
@@ -86,7 +88,11 @@ from apps.integrations.models import (
 )
 from apps.integrations.serpro.adapter import SerproAdapter
 from apps.integrations.serpro.codec import build_request, parse_response
-from apps.integrations.serpro.denials import DenialCause, denial_cause
+from apps.integrations.serpro.denials import (
+    DenialCause,
+    denial_cause,
+    recorded_denial,
+)
 from apps.integrations.serpro.parties import termo_parties
 from apps.integrations.serpro.sitfis_wire import (
     ReportWireBusyError,
@@ -110,7 +116,7 @@ from apps.obligations.models.federal import MAX_EMISSION_ATTEMPTS
 from apps.obligations.system_ingest import ingest_system_document as _ingest_document
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Collection, Iterator
     from uuid import UUID
 
     from apps.accounts.models import User
@@ -170,6 +176,25 @@ DENIAL_ENDINGS: Final[dict[str, str]] = {
     DenialCause.PROCURACAO_CLIENTE: FiscalReportState.NEGADO,
     DenialCause.DESCONHECIDA: FiscalReportState.INCERTO,
 }
+
+
+def _report_denials(report_ids: Collection[UUID]) -> dict[UUID, str]:
+    """Return the 403 the call that ended each report recorded, if one did (A6)."""
+    # A report that ended without a call has a blank ref: it compares as no call.
+    ref = NullIf(OuterRef("consultation__provider_ref"), Value(""))
+    ending = ProviderCall.objects.filter(
+        pk=Cast(ref, UUIDField()), state=CallState.DENIED
+    ).values("provider_code")[:1]
+    rows = FiscalSituationReport.objects.filter(pk__in=report_ids).values_list(
+        "pk", Subquery(ending)
+    )
+    return {
+        pk: text
+        for pk, code in rows
+        if code and (text := recorded_denial(CallState.DENIED, code))
+    }
+
+
 REASONS: Final = {
     REPORT_FAILED: ExceptionReason(
         "Confira o relatório de situação fiscal na Receita: ele não foi obtido "
@@ -177,6 +202,7 @@ REASONS: Final = {
         "tentativas). Nenhuma nova emissão é feita automaticamente; peça um novo "
         "relatório quando a causa estiver resolvida.",
         label="relatório de situação fiscal não obtido",
+        detail=_report_denials,
     ),
 }
 

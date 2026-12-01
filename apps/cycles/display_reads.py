@@ -39,6 +39,7 @@ from apps.cycles.models import (
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.services.cycle import require_enabled, tenant_id
 from apps.delivery.models import MessageState, OutboundMessage
+from apps.integrations.serpro.pgmei import attempt_fact
 from apps.obligations.coverage import FACET_KINDS, CoverageItem, _engagement_state
 from apps.obligations.models import (
     Obligation,
@@ -70,6 +71,8 @@ class CycleFacts(TypedDict):
     display_has_notes: bool
     display_has_proposals: bool
     display_has_exceptions: bool
+    # AXRM-045: the guide section's newest attempt, read with this row.
+    display_guide_attempt: dict[str, str] | None
 
 
 class ProposalFacts(TypedDict):
@@ -106,6 +109,7 @@ class CycleDetailReads:
     valid_waivers: frozenset[UUID]
     unresolved_messages: tuple[MessageHead, ...]
     index_current: bool
+    guide_attempt: dict[str, str] | None
 
 
 def _cycle(
@@ -148,6 +152,7 @@ def _cycle(
             display_has_exceptions=Exists(
                 CycleException.objects.filter(cycle_id=OuterRef("pk"))
             ),
+            display_guide_attempt=attempt_fact(),
         )
     )
     return get_object_or_404(rows)
@@ -263,6 +268,7 @@ def load_cycle_detail(actor: "User", cycle_id: UUID) -> CycleDetailReads:
         valid_waivers=display_valid_waivers(cycle, requests),
         unresolved_messages=tuple(cycle.display_messages),
         index_current=False,
+        guide_attempt=cycle.display_guide_attempt,
     )
     if cycle.display_index_digest is not None:
         return replace(

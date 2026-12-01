@@ -27,7 +27,9 @@ from uuid import UUID
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import DatabaseError, IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import CharField, OuterRef, Q, Subquery
+from django.db.models.fields.json import KT
+from django.db.models.functions import Cast, JSONObject
 from django.http import Http404
 from django.utils import timezone
 
@@ -82,6 +84,13 @@ from apps.integrations.serpro.codec import (
     build_request,
     parse_response,
 )
+from apps.integrations.serpro.denials import (
+    DENIAL_TEXT,
+    DenialCause,
+    denial_text,
+    recorded_denial,
+    result_cause,
+)
 from apps.integrations.serpro.termo import (
     TermoInvalidoError,
     read_signed_termo,
@@ -112,7 +121,7 @@ from apps.obligations.system_ingest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Mapping, Sequence
     from datetime import date
 
     from apps.accounts.models import User
@@ -166,12 +175,25 @@ REFUSED_CODES: Final[dict[str, str]] = {
     CallState.AUTHORITY: "sem_autorizacao",
     CallState.CANCELLED: "cancelada",
 }
+
+
+def _guide_denials(call_ids: Collection[UUID]) -> dict[UUID, str]:
+    """Return the 403 each guide item's own call recorded (A6), where it was one."""
+    rows = ProviderCall.objects.filter(pk__in=call_ids).values_list(
+        "pk", "state", "provider_code"
+    )
+    return {
+        pk: text for pk, state, code in rows if (text := recorded_denial(state, code))
+    }
+
+
 REASONS: Final = {
     GUIDE_NOT_OBTAINED: ExceptionReason(
         "Confira a recusa da Receita para a guia DAS oficial. Corrija a causa e "
         "solicite de novo em outro dia, ou gere a guia pelo PGMEI.",
         blocks_completion=False,
         label="guia DAS oficial não obtida",
+        detail=_guide_denials,
     ),
     GUIDE_NOT_LINKED: ExceptionReason(
         "A guia DAS oficial foi emitida, mas não pôde ser anexada ao ciclo. "
@@ -196,7 +218,21 @@ REFUSAL_LABELS: Final = {
     "cancelada": "O pedido foi cancelado antes do envio.",
     "limite_diario": "O limite de pedidos desta guia hoje foi atingido.",
 }
+# A billed 403 names its cause; "sem procuração" only for the client's own (A6).
+DENIAL_OUTCOMES: Final[dict[str, str]] = {
+    DenialCause.PROCURACAO_CLIENTE: "guia_sem_procuracao",
+    DenialCause.TERMO_ESCRITORIO: "guia_termo_recusado",
+    DenialCause.CREDENCIAL_PLATAFORMA: "guia_credencial_plataforma",
+    DenialCause.SERVICO_NAO_ELEGIVEL: "guia_servico_nao_elegivel",
+    DenialCause.FALHA_DO_PROVEDOR: "guia_falha_procuracoes",
+    DenialCause.DESCONHECIDA: "guia_recusa_desconhecida",
+}
+DENIAL_LABELS: Final = {
+    code: f"Guia não obtida. {DENIAL_TEXT[cause]}."
+    for cause, code in DENIAL_OUTCOMES.items()
+}
 OUTCOME_LABELS: Final = {
+    **DENIAL_LABELS,
     "guia_obtida": "Guia obtida",
     "guia_existente": "Guia obtida",
     "em_andamento": "Pedido em andamento",
@@ -204,6 +240,27 @@ OUTCOME_LABELS: Final = {
     "guia_nao_vinculada": "Guia emitida, não anexada",
     "resultado_incerto": "Resultado incerto",
     "guia_recuperada": "Guia recuperada de um pedido anterior",
+}
+# What refused an attempt, as it stood then: the guide section states what happened
+# to that attempt; `REFUSAL_LABELS` words the request itself (AXRM-045).
+_REFUSED_THEN: Final = {
+    "cota_esgotada": "não havia cota mensal do SERPRO disponível",
+    "provedor_pausado": "a integração com o SERPRO estava pausada",
+    "sem_autorizacao": "a autorização para o SERPRO não estava válida",
+}
+# How a final attempt with no linked guide ended, for the cycle's guide section.
+_ENDED: Final[dict[str, str]] = {
+    **REFUSED_CODES,
+    CallState.SUCCESS: "guia_nao_vinculada",
+    CallState.UNCERTAIN: "resultado_incerto",
+}
+_STATUS_LABELS: Final = {
+    **OUTCOME_LABELS,
+    "cancelada": "O pedido foi cancelado antes do envio.",
+    **{
+        code: f"O pedido foi recusado antes do envio: {then}."
+        for code, then in _REFUSED_THEN.items()
+    },
 }
 
 
@@ -230,12 +287,13 @@ class GuideDeferredError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class GuideOutcome:
-    """Identifiers and a code; never guide bytes, amounts or taxpayer data."""
+    """Identifiers, a code and a 403's bounded code; never guide bytes or amounts."""
 
     code: str
     call_id: UUID
     document_id: UUID | None = None
     link_id: UUID | None = None
+    provider_code: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,21 +641,7 @@ def obtain_das_guide(
         raise GuideRefused(code)
     if code == "guia_obtida" and existing is not None:
         code = "guia_existente"
-    with tenant_context(tenant_id):
-        document = _guide_document(call)
-        link = (
-            EvidenceLink.objects.filter(
-                document=document, request__cycle_id=prepared.cycle_id
-            ).first()
-            if document is not None
-            else None
-        )
-    return GuideOutcome(
-        code,
-        call.pk,
-        document.pk if document is not None else None,
-        link.pk if link is not None else None,
-    )
+    return _outcome(tenant_id, call, code, prepared.cycle_id)
 
 
 def _send(
@@ -835,22 +879,46 @@ def _earlier_outcome(
         code = settle_guide(tenant_id, call.pk, cycle_id=prepared.cycle_id, actor=actor)
         if code == "guia_obtida":
             code = "guia_recuperada"
-        with tenant_context(tenant_id):
-            document = _guide_document(call)
-            link = (
-                EvidenceLink.objects.filter(
-                    document=document, request__cycle_id=prepared.cycle_id
-                ).first()
-                if document is not None
-                else None
-            )
-        return GuideOutcome(
-            code,
-            call.pk,
-            document.pk if document is not None else None,
-            link.pk if link is not None else None,
-        )
+        return _outcome(tenant_id, call, code, prepared.cycle_id)
     return None
+
+
+def _outcome(
+    tenant_id: UUID, call: ProviderCall, code: str, cycle_id: UUID
+) -> GuideOutcome:
+    """Return a settled call's outcome, its guide in the cycle and a 403's code."""
+    with tenant_context(tenant_id):
+        document = _guide_document(call)
+        link = (
+            EvidenceLink.objects.filter(
+                document=document, request__cycle_id=cycle_id
+            ).first()
+            if document is not None
+            else None
+        )
+        provider_code = (
+            ProviderCall.objects.values_list("provider_code", flat=True).get(pk=call.pk)
+            if code in DENIAL_LABELS
+            else ""
+        )
+    return GuideOutcome(
+        code,
+        call.pk,
+        document.pk if document is not None else None,
+        link.pk if link is not None else None,
+        provider_code,
+    )
+
+
+def _not_obtained(call: ProviderCall) -> str:
+    """Return a refused guide's outcome: a billed 403 names its cause (A6)."""
+    cause = result_cause(call.state, call.provider_code)
+    return DENIAL_OUTCOMES[cause] if cause else "guia_nao_obtida"
+
+
+def denied_label(provider_code: str) -> str:
+    """State a refused guide, naming its 403 cause with the bounded code."""
+    return f"Guia não obtida. {denial_text(provider_code)}"
 
 
 def _guide_document(call: ProviderCall) -> Document | None:
@@ -1074,7 +1142,7 @@ def settle_guide(
             return "guia_recuperada" if code == "guia_obtida" else code
         if call.state != CallState.SUCCESS:
             _own(call, GUIDE_NOT_OBTAINED)
-            return "guia_nao_obtida"
+            return _not_obtained(call)
         return _settle_success(call, cycle_id, actor)
 
 
@@ -1129,19 +1197,45 @@ def evaluate_guide_conditions(tenant: Tenant, today: date) -> None:
     del today
 
 
-def guide_panel(
+def attempt_fact() -> Subquery:
+    """Select a cycle's newest guide call with the cycle row, as recorded.
+
+    A call belongs to the cycle whose request event names its key, as for
+    `_guide_predecessors`; the client's other cycles never count (AXRM-045).
+    """
+    keys = Event.objects.filter(
+        action=REQUESTED_EVENT,
+        object_type="ServiceCycle",
+        object_id=Cast(OuterRef(OuterRef("pk")), CharField()),
+    ).values(key=KT("metadata__request_key"))
+    return Subquery(
+        ProviderCall.objects.filter(
+            client_id=OuterRef("client_id"), operation=OPERATION, request_key__in=keys
+        )
+        .order_by("-created_at", "-pk")
+        .values(
+            fact=JSONObject(
+                state="state", provider_code="provider_code", attempts="attempts"
+            )
+        )[:1]
+    )
+
+
+def guide_panel(  # noqa: PLR0913 - every argument is a read the page already holds
     cycle: ServiceCycle,
     *,
     allowed: frozenset[str],
     profile: TaxProfile | None,
     requests: Sequence[EvidenceRequest],
     links: Sequence[EvidenceLink],
+    attempt: Mapping[str, str | int] | None,
 ) -> dict[str, object] | None:
     """Context for the cycle page's guide section, from reads the page already holds.
 
     No query of its own: the regime comes from the page's coverage read (None when
-    the engagement does not cover the competence). The service re-checks every
-    gate, including the SERPRO link and the termo, when the action runs.
+    the engagement does not cover the competence), and the newest attempt from
+    `attempt_fact` on the cycle row. The service re-checks every gate, including
+    the SERPRO link and the termo, when the action runs.
     """
     if cycle.engagement.service_kind != "mei_mensal" or not tenant_has(
         cycle.tenant_id, "federal_checks"
@@ -1160,6 +1254,11 @@ def guide_panel(
         if row.title == GUIDE_TITLE and row.state == FIRM_ONLY_STATE
     }
     obtained = any(link.request_id in guide_requests for link in links)
+    code, status = (
+        ("guia_obtida", OUTCOME_LABELS["guia_obtida"])
+        if obtained
+        else _attempt_status(attempt)
+    )
     try:
         cost = brl(estimated_cost_microbrl())
     except GuideRefused:
@@ -1167,7 +1266,22 @@ def guide_panel(
     return {
         "eligible": not reason,
         "reason": REFUSAL_LABELS.get(reason, ""),
-        "code": "guia_obtida" if obtained else "",
-        "status": OUTCOME_LABELS["guia_obtida"] if obtained else "",
+        "code": code,
+        "status": status,
         "cost": cost,
     }
+
+
+def _attempt_status(attempt: Mapping[str, str | int] | None) -> tuple[str, str]:
+    """State how the newest attempt ended, as recorded; reading it settles nothing."""
+    if attempt is None:
+        return "", ""
+    state, provider_code = str(attempt["state"]), str(attempt["provider_code"])
+    if cause := result_cause(state, provider_code):
+        return DENIAL_OUTCOMES[cause], denied_label(provider_code)
+    code = _ENDED.get(state, "guia_nao_obtida") if CALL_FINAL[state] else "em_andamento"
+    label = _STATUS_LABELS[code]
+    if attempt["attempts"]:
+        # Refused at a retry: SERPRO had already received this request once.
+        label = label.replace("antes do envio", "depois de um envio")
+    return code, label

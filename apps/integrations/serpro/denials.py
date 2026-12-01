@@ -121,3 +121,8 @@ def result_cause(state: str, code: str) -> str:
 def denial_text(code: str) -> str:
     """pt-BR copy for one stored 403 code, with the code itself shown."""
     return f"{DENIAL_TEXT[denial_cause(code)]} (código {code})."
+
+
+def recorded_denial(state: str, code: str) -> str:
+    """Return the copy of the 403 a call recorded, or '' when it recorded none."""
+    return denial_text(code) if result_cause(state, code) else ""

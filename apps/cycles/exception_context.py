@@ -133,6 +133,21 @@ def display_exception_rows(
     )
 
 
+def _details(visible: list[CycleException]) -> dict[tuple[str, UUID], str]:
+    """Each item's recorded detail, read once per reason that registers a reader."""
+    subjects: dict[str, set[UUID]] = {}
+    for problem in visible:
+        subjects.setdefault(problem.reason_code, set()).add(problem.subject_ref)
+    details = {}
+    for code, refs in subjects.items():
+        reason = reason_for(code)
+        if reason is not None and reason.detail is not None:
+            details.update(
+                {(code, ref): text for ref, text in reason.detail(refs).items()}
+            )
+    return details
+
+
 def present_exceptions(
     visible: list[CycleException],
     selection: ExceptionSelection,
@@ -143,6 +158,7 @@ def present_exceptions(
     selected, error = selection.selected, selection.error
     roster, may_review = controls.roster, controls.may_review
     evidence = evidence_destinations(visible, may_review)
+    details = _details(visible)
     result = []
     for problem in visible:
         reason = reason_for(problem.reason_code)
@@ -151,6 +167,7 @@ def present_exceptions(
             {
                 "exception": problem,
                 "internal": next(iter(problem.internals.all())),
+                "detail": details.get((problem.reason_code, problem.subject_ref), ""),
                 "label": label,
                 "title": f"Pendência: {label}",
                 "is_active": problem.state in ACTIVE_STATES,

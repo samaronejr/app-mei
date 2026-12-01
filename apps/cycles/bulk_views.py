@@ -20,6 +20,7 @@ from apps.clients.views import require_tenant
 from apps.cycles.bulk import (
     ACTIVE_OPERATIONS,
     UNFINISHED_ITEMS,
+    BulkItem,
     BulkItemState,
     BulkKind,
     BulkOperation,
@@ -43,7 +44,7 @@ from apps.cycles.services.bulk import (
 from apps.cycles.services.cycle import tenant_id
 from apps.cycles.tasks import run_bulk_operation
 from apps.delivery.services import remaining_quota
-from apps.integrations.serpro.pgmei import REFUSAL_LABELS, brl
+from apps.integrations.serpro.pgmei import REFUSAL_LABELS, brl, denied_label
 
 REASONS = {
     "client_inactive": "Cliente inativo.",
@@ -184,6 +185,15 @@ def bulk_start(request: AuthenticatedRequest) -> HttpResponse:
     )
 
 
+def _reason(result: BulkItem | None, preview: str) -> str:
+    """Label an item's outcome; a guide's 403 shows its cause and bounded code."""
+    if result is None:
+        return REASONS.get(preview, "")
+    if code := str(result.result_json.get("provider_code", "")):
+        return denied_label(code)
+    return REASONS.get(str(result.result_json.get("code", "")), "")
+
+
 def _context(operation: BulkOperation) -> dict[str, object]:
     results = {row.subject_ref: row for row in operation.items.order_by("position")}
     counts = Counter(row.state for row in results.values())
@@ -191,12 +201,7 @@ def _context(operation: BulkOperation) -> dict[str, object]:
         {
             "snapshot": item,
             "result": results.get(str(item.subject_ref)),
-            "reason": REASONS.get(
-                str(results[str(item.subject_ref)].result_json.get("code", ""))
-                if str(item.subject_ref) in results
-                else item.reason,
-                "",
-            ),
+            "reason": _reason(results.get(str(item.subject_ref)), item.reason),
         }
         for item in checked_items(operation)
     ]
