@@ -6,7 +6,7 @@
     {% for document in fiscal_documents %}<li class="border-t pt-3" data-fiscal-document="{{ document.pk }}">
       <a class="ui-link break-all" href="{% url 'document-review' document.pk %}?ciclo={{ cycle.pk }}">{{ document.document_key }}</a>
       <p class="text-sm">{{ document.family }} · {{ document.counterpart_name }} · {{ document.fiscal_state }} · versão {{ document.provider_version }}</p>
-      <p class="text-sm text-ink-600">{% if document.source == 'captura' %}Capturado do provedor{% elif document.source == 'upload_cliente' %}Enviado pelo cliente{% else %}Importado pela equipe{% endif %} · {{ document.provider }} · {{ document.environment }} · {{ document.observed_at|data_hora }}</p>
+      <p class="text-sm text-ink-600"><span data-current-origin="{{ document.current_origin }}">{{ document.current_origin_label }}</span>{% if document.current_provider %} · <span data-current-provider="{{ document.current_provider }}">{{ document.current_provider }}</span>{% endif %} · {{ document.environment }} · {{ document.observed_at|data_hora }}</p>
       <p class="text-sm">{% if document.summary_only %}Resumo · requer XML completo{% endif %}{% if document.review_decision == 'aceito' %} · Aceito pela equipe{% elif document.review_decision == 'rejeitado' %} · Não aceito{% elif document.review_decision == 'requer_xml' %} · Revisão: requer XML{% elif document.review_decision == 'documento_de_terceiro' %} · Documento de terceiro{% else %} · Aguardando revisão{% endif %}</p>
     </li>{% empty %}<li>Nenhum documento fiscal capturado ou importado neste período.</li>{% endfor %}
   </ul>

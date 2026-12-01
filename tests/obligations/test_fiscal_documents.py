@@ -157,6 +157,8 @@ def test_bound_summary_v10_then_full_v12_has_one_identity_and_confirmed_role(
         "link_id": str(binding.pk),
         "provider_company_ref": "700020",
         "client_cnpj": CLIENT,
+        "source": "captura",
+        "provider": "focus",
     }
     with tenant_context(setup.graph.tenant.pk):
         assert not CycleException.objects.filter(
@@ -185,7 +187,11 @@ def test_bound_summary_v10_then_full_v12_has_one_identity_and_confirmed_role(
     assert str(current.total) == "1500.25"
     assert revision_of(current).source_namespace == "focus:nfe_recebidas"
     assert revision_of(current).receipt_ref == "fake-call-12"
-    assert revision_of(current).provenance == {"role_basis": "xml"}
+    assert revision_of(current).provenance == {
+        "role_basis": "xml",
+        "source": "captura",
+        "provider": "focus",
+    }
     assert revision_of(current).semantic_digest == (
         "6c0101851118b3dad359b45678a54c5c2a06b3a49c92768d7a5cdb0cabd4940a"
     )

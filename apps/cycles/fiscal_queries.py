@@ -12,6 +12,7 @@ from django.db.models.functions import JSONObject
 from apps.authz.portfolio import visible_clients
 from apps.cycles.fiscal_records import FiscalDocumentReview
 from apps.cycles.services.cycle import tenant_id
+from apps.obligations.fiscal_origin import current_origin_sql, current_provider_sql
 from apps.obligations.models import FiscalDocument
 
 if TYPE_CHECKING:
@@ -28,8 +29,9 @@ class PeriodDocumentRow(TypedDict):
     family: str
     counterpart_name: str
     fiscal_state: str
-    source: str
-    provider: str
+    current_origin: str
+    current_origin_label: str
+    current_provider: str
     environment: str
     summary_only: bool
     provider_version: str
@@ -85,8 +87,11 @@ def period_document_rows(*, enabled: bool) -> ArraySubquery | Value:
                 family="family",
                 counterpart_name="counterpart_name",
                 fiscal_state="fiscal_state",
-                source="source",
-                provider="provider",
+                current_origin=current_origin_sql("current_revision__provenance"),
+                current_origin_label=current_origin_sql(
+                    "current_revision__provenance", label=True
+                ),
+                current_provider=current_provider_sql("current_revision__provenance"),
                 environment="environment",
                 summary_only="summary_only",
                 provider_version="current_revision__provider_version",

@@ -18,6 +18,7 @@ from apps.clients.models import AssignmentRole, ClientAssignment
 from apps.core.flags import tenant_has
 from apps.cycles.fiscal_records import FiscalDocumentReview
 from apps.cycles.services.cycle import tenant_id
+from apps.obligations.fiscal_origin import CAPTURED, current_origin_sql
 from apps.obligations.models import FiscalDocument
 
 
@@ -29,11 +30,16 @@ def fiscal_documents(context: SourceContext) -> SourceQuery:
     assigned = ClientAssignment.objects.filter(
         client_id=OuterRef("client_id"), role=AssignmentRole.PRIMARY
     ).order_by("pk")
-    rows = FiscalDocument.objects.filter(
-        client_id__in=context.clients.values("pk"),
-        source="captura",
-        current_revision__isnull=False,
-    ).filter(~Exists(reviewed))
+    # Capture-only: the producer recorded on the CURRENT head, never the first one.
+    rows = (
+        FiscalDocument.objects.filter(
+            client_id__in=context.clients.values("pk"),
+            current_revision__isnull=False,
+        )
+        .alias(head_origin=current_origin_sql("current_revision__provenance"))
+        .filter(head_origin=CAPTURED)
+        .filter(~Exists(reviewed))
+    )
     if not tenant_has(tenant_id(), "document_capture"):
         rows = rows.none()
     return project(

@@ -201,7 +201,7 @@ FISCAL = QueueSpec(
     CYCLES_REVIEW,
     pending_documents,
     "cycles/_fiscal_document_rows.html",
-    (_("Cliente"), _("Documento"), _("Origem"), _("Capturado em"), _("Situação")),
+    (_("Cliente"), _("Documento"), _("Origem"), _("Observado em"), _("Situação")),
 )
 
 
