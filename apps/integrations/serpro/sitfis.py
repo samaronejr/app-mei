@@ -45,8 +45,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import OuterRef, Subquery, UUIDField
-from django.db.models.functions import Cast
+from django.db.models import OuterRef, Subquery, UUIDField, Value
+from django.db.models.functions import Cast, NullIf
 from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
@@ -180,14 +180,13 @@ DENIAL_ENDINGS: Final[dict[str, str]] = {
 
 def _report_denials(report_ids: Collection[UUID]) -> dict[UUID, str]:
     """Return the 403 the call that ended each report recorded, if one did (A6)."""
+    # A report that ended without a call has a blank ref: it compares as no call.
+    ref = NullIf(OuterRef("consultation__provider_ref"), Value(""))
     ending = ProviderCall.objects.filter(
-        pk=Cast(OuterRef("consultation__provider_ref"), UUIDField()),
-        state=CallState.DENIED,
+        pk=Cast(ref, UUIDField()), state=CallState.DENIED
     ).values("provider_code")[:1]
-    rows = (
-        FiscalSituationReport.objects.filter(pk__in=report_ids)
-        .exclude(consultation__provider_ref="")
-        .values_list("pk", Subquery(ending))
+    rows = FiscalSituationReport.objects.filter(pk__in=report_ids).values_list(
+        "pk", Subquery(ending)
     )
     return {
         pk: text
