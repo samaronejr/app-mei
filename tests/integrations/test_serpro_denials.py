@@ -39,7 +39,12 @@ from apps.integrations.authority import (
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.call_contracts import AdmissionDeniedError
-from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
+from apps.integrations.call_models import (
+    CallState,
+    FirmProviderCall,
+    ProviderCall,
+    ProviderCallAttempt,
+)
 from apps.integrations.models import (
     ClientProviderLink,
     IntegrationIssue,
@@ -96,7 +101,22 @@ def _row_parts(world: World, query: PaymentQuery) -> tuple[str, str]:
         past = query_detail(stored, page_calls([stored])[stored.pk])
     detail = str(history_row(world, stored).detail)
     assert detail.startswith(past)
-    return past, detail.removeprefix(past).strip()
+    now = detail.removeprefix(past).strip()
+    # Only a client refusal, a termo refusal or a firm-issue refusal states its
+    # recorded condition now; every other row stays exactly as recorded.
+    cause = stored.failure_code.removeprefix("encerrado-")
+    assert (
+        not now
+        or stored.state == "sem_procuracao"
+        or (
+            stored.state == "falha"
+            and (
+                cause in {"termo_ausente", "termo_nao_vigente"}
+                or cause.startswith(("termo_nao_vigente-v", "pendencia-"))
+            )
+        )
+    ), now
+    return past, now
 
 
 def history(world: World, query: PaymentQuery) -> str:
@@ -4224,9 +4244,9 @@ def test_a_page_paid_and_kept_after_the_adoption_read_is_adopted_not_dropped(
 # and compares it with the row staff see, so only the added present-tense part is
 # asserted.
 TERMO_NOW: Final = "Há agora um termo do escritório em vigor; consulte novamente."
-TERMO_PENDING: Final = (
-    "Um termo novo foi enviado e aguarda a resposta da Receita; até lá o termo do "
-    "escritório segue fora de vigor."
+TERMO_UNSETTLED: Final = (
+    "O envio de um termo novo foi iniciado, mas não há resultado registrado; o termo "
+    "do escritório segue fora de vigor."
 )
 TERMO_OUT: Final = "O termo do escritório segue fora de vigor; envie um termo novo."
 ISSUE_OPEN: Final = "Essa pendência do escritório continua aberta."
@@ -4273,6 +4293,22 @@ def _termo(world: World, reply: Reply) -> None:
 def _unanswered() -> Reply:
     """A 503: the termo's outcome is uncertain, so its submission stays `enviado`."""
     return Reply(status=503)
+
+
+def _termo_call(world: World) -> tuple[str, int, bool]:
+    """The newest termo submission's call: its state, its sends, and whether owned.
+
+    Owned: the firm's open uncertain-outcome issue cites that call.
+    """
+    with tenant_context(world.termo.tenant.pk):
+        call = FirmProviderCall.objects.order_by("-authorization__submitted_at")[0]
+        owned = any(
+            str(call.pk) in issue.evidence_refs
+            for issue in FirmIntegrationIssue.objects.filter(
+                reason="chamada_provedor_incerta", state__in=ACTIVE_STATES
+            )
+        )
+    return call.state, call.attempts, owned
 
 
 def _declare(
@@ -4350,13 +4386,63 @@ def test_a_missing_termo_reads_the_firms_termo_as_it_is_now(world: World) -> Non
     assert (refused.state, refused.failure_code) == ("falha", "termo_ausente")
     # Then the panel adds the termo as it is now: still out of force.
     assert _now(world, refused) == TERMO_OUT
-    # When a renewal is sent and SERPRO's answer leaves it pending, then it is
-    # stated as pending: a sent termo is never in force by itself.
+    # When a renewal is dispatched and SERPRO's 503 leaves its outcome uncertain,
+    # then the firm owns that outcome, and the panel states only that the
+    # dispatch has no recorded result: no awaited reply, no termo in force.
     _termo(world, _unanswered())
-    assert _now(world, refused) == TERMO_PENDING
+    assert _termo_call(world) == ("incerta", 1, True)
+    assert _now(world, refused) == TERMO_UNSETTLED
     # When a renewal is accepted, then the termo is in force now.
     _termo(world, support.termo_reply())
     assert _now(world, refused) == TERMO_NOW
+
+
+@DB
+def test_a_termo_refused_before_its_first_byte_never_reads_as_sent(
+    world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
+) -> None:
+    # Given the consultation stopped on the missing termo, and a renewal that
+    # SERPRO's pause refuses at dispatch, after its claim, before its first byte.
+    _termo(world, denied(code=PLATFORM_016))
+    refused = world.consult()
+    firm_calls = import_module("apps.integrations.firm_calls")
+    begin_io = firm_calls.firm_begin_io
+
+    def begin_after_pause(ticket: Any) -> Any:  # noqa: ANN401
+        settings.SERPRO_PAUSED = True
+        return begin_io(ticket)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(firm_calls, "firm_begin_io", begin_after_pause)
+        with pytest.raises(AdmissionDeniedError):
+            _termo(world, support.termo_reply())
+    settings.SERPRO_PAUSED = False
+    assert _termo_call(world) == ("pausada", 0, False)
+    assert len(world.sent("/Apoiar")) == 1
+    # Then nothing reads as sent: the termo is out of force, to be sent anew.
+    assert _now(world, refused) == TERMO_OUT
+
+
+@DB
+def test_a_termo_dispatched_through_another_connection_says_nothing_of_this_one(
+    world: World,
+) -> None:
+    # Given the consultation stopped on the missing termo, and a renewal with no
+    # recorded result whose call is recorded on another environment's connection.
+    _termo(world, denied(code=PLATFORM_016))
+    refused = world.consult()
+    _termo(world, _unanswered())
+    termo = world.termo
+    with tenant_context(termo.tenant.pk):
+        other = ProviderConnection.objects.create(
+            tenant=termo.tenant, provider="serpro", environment="homologacao"
+        )
+        moved = FirmProviderCall.objects.filter(state="incerta").update(
+            connection=other, environment="homologacao"
+        )
+    assert moved == 1
+    # Then this connection's termo reads only its own records: out of force.
+    assert _now(world, refused) == TERMO_OUT
 
 
 @DB
