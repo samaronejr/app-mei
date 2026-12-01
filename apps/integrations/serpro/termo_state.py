@@ -44,3 +44,23 @@ def termo_in_force(connection_id: UUID, today: date) -> bool:
             state=CallState.SUCCESS,
         ).exists()
     )
+
+
+def termo_renewal_pending(connection_id: UUID) -> bool:
+    """Whether a termo sent here after the settled head still awaits its outcome.
+
+    A submission newer than the head has no outcome yet (the head is the newest
+    settled one); still `enviado`, it never puts a termo in force by itself.
+    """
+    head = termo_head(connection_id)
+    through_connection = FirmProviderCall.objects.filter(
+        connection_id=connection_id,
+        authorization__signed_document_id=OuterRef("signed_document_id"),
+        authorization__submitted_at=OuterRef("submitted_at"),
+    )
+    pending = FirmAuthorization.objects.filter(
+        Exists(through_connection), status=FirmAuthorizationStatus.ENVIADO
+    )
+    if head is not None:
+        pending = pending.filter(submitted_at__gt=head.submitted_at)
+    return pending.exists()

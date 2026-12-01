@@ -182,10 +182,7 @@ def block_holds(reason: str, connection: ProviderConnection) -> bool:
     A code recorded without an identity (an older one) never holds unless proven.
     """
     if reason.startswith(ISSUE_PREFIX):
-        cited = _cited([reason.removeprefix(ISSUE_PREFIX)[:36]])
-        return FirmIntegrationIssue.objects.filter(
-            pk__in=cited, state__in=ACTIVE_STATES
-        ).exists()
+        return issue_identity(reason) in open_issues([reason])
     if reason.startswith(TERMO_PREFIX):
         version = reason.removeprefix(TERMO_PREFIX)
         return (
@@ -194,6 +191,22 @@ def block_holds(reason: str, connection: ProviderConnection) -> bool:
             and not termo_in_force(connection.pk, timezone.localdate())
         )
     return False
+
+
+def issue_identity(reason: str) -> str:
+    """Return the issue id a `pendencia-<id>-<403>` reason recorded."""
+    return reason.removeprefix(ISSUE_PREFIX)[:36]
+
+
+def open_issues(reasons: list[str]) -> frozenset[str]:
+    """Return which of these recorded issues are still open, in one read."""
+    cited = _cited([issue_identity(reason) for reason in reasons])
+    return frozenset(
+        str(pk)
+        for pk in FirmIntegrationIssue.objects.filter(
+            pk__in=cited, state__in=ACTIVE_STATES
+        ).values_list("pk", flat=True)
+    )
 
 
 def firm_reason(reason: str) -> bool:

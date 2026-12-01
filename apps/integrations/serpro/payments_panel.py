@@ -16,10 +16,14 @@ from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
 from django.conf import settings
+from django.utils import timezone
 
 from apps.authz.services import can
 from apps.core.flags import tenant_has
+from apps.core.tenancy import tenant_context
+from apps.integrations.authority import Admission
 from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
+from apps.integrations.models import AuthorityStatus
 from apps.integrations.serpro.denials import (
     DenialCause,
     denial_cause,
@@ -36,17 +40,23 @@ from apps.integrations.serpro.payments import (
     CHECKS,
     FIRM_REFUSALS,
     FLAG,
+    client_authority,
     page_numbers,
     receipt_request_key,
 )
+from apps.integrations.serpro.termo_state import termo_in_force, termo_renewal_pending
 from apps.integrations.serpro.work import (
     ADMISSION_REFUSED,
     BLOCK_PREFIX,
     CLEARED_PREFIX,
     CLIENT_ABSENT,
     ISSUE_PREFIX,
+    TERMO_NOT_IN_FORCE,
+    TERMO_PREFIX,
     firm_reason,
     frozen_code,
+    issue_identity,
+    open_issues,
 )
 from apps.obligations.models import (
     Document,
@@ -57,9 +67,11 @@ from apps.obligations.models import (
 
 if TYPE_CHECKING:
     from datetime import date
+    from uuid import UUID
 
     from apps.accounts.models import User
     from apps.clients.models import ClientCompany
+    from apps.integrations.authority import AuthorityDecision
 
 HISTORY: Final = 5
 # A firm-side admission refusal: never the client's procuracao (AXRM-045).
@@ -405,17 +417,131 @@ def query_label(query: PaymentQuery) -> str:
     return PaymentQueryState(query.state).label
 
 
-def query_detail(query: PaymentQuery, pages: list[PageFact]) -> str:
+# A refusal's recorded condition as it is now (AXRM-045 panel part). Only that
+# same condition is read: the termo actually in force today (a sent renewal or a
+# version move proves nothing), that same issue's state, the client's authority
+# decision. A refusal recorded with no identity for its blocker claims nothing.
+TERMO_NOW: Final = {
+    "vigente": "Há agora um termo do escritório em vigor; consulte novamente.",
+    "pendente": (
+        "Um termo novo foi enviado e aguarda a resposta da Receita; até lá o termo "
+        "do escritório segue fora de vigor."
+    ),
+    "fora": "O termo do escritório segue fora de vigor; envie um termo novo.",
+}
+ISSUE_NOW: Final = {
+    True: "Essa pendência do escritório continua aberta.",
+    False: "Essa pendência do escritório já foi encerrada; consulte novamente.",
+}
+# `evaluate_record`'s reason for a verified authority whose validity starts later.
+NOT_YET_IN_FORCE: Final = "ainda_nao_vigente"
+
+
+@dataclass(frozen=True, slots=True)
+class Present:
+    """What holds now for the refusals one panel lists, read once for the panel.
+
+    The client's PAGTOWEB authority per link, the firm termo per connection and
+    which recorded firm issues are still open.
+    """
+
+    authority: dict[UUID, AuthorityDecision]
+    termo: dict[UUID, str]
+    open_issues: frozenset[str]
+
+
+def _condition(query: PaymentQuery) -> str:
+    """Name the recorded condition a refusal's present sentence reads, or ''."""
+    if query.state == PaymentQueryState.SEM_PROCURACAO:
+        return "cliente"
+    code = query.failure_code
+    if query.state != PaymentQueryState.FALHA or not firm_refusal(code):
+        return ""
+    cause = code.removeprefix(CLEARED_PREFIX)
+    if cause in {"termo_ausente", TERMO_NOT_IN_FORCE} or cause.startswith(TERMO_PREFIX):
+        return "termo"
+    return "pendencia" if cause.startswith(ISSUE_PREFIX) else ""
+
+
+def _termo_now(connection_id: UUID) -> str:
+    if termo_in_force(connection_id, timezone.localdate()):
+        return "vigente"
+    return "pendente" if termo_renewal_pending(connection_id) else "fora"
+
+
+def read_present(queries: list[PaymentQuery]) -> Present:
+    """Read the present state the listed refusals are worded by, once per panel."""
+    by_kind: dict[str, list[PaymentQuery]] = {}
+    for query in queries:
+        by_kind.setdefault(_condition(query), []).append(query)
+    if not set(by_kind) - {""}:
+        return Present({}, {}, frozenset())
+    one_per_link = {query.link_id: query for query in by_kind.get("cliente", [])}
+    with tenant_context(queries[0].tenant_id):
+        authority = {
+            link: client_authority(query) for link, query in one_per_link.items()
+        }
+        termo = {
+            connection: _termo_now(connection)
+            for connection in {q.link.connection_id for q in by_kind.get("termo", [])}
+        }
+        issues = [
+            q.failure_code.removeprefix(CLEARED_PREFIX)
+            for q in by_kind.get("pendencia", [])
+        ]
+        return Present(authority, termo, open_issues(issues) if issues else frozenset())
+
+
+def _client_now(decision: AuthorityDecision) -> str:
+    """State the client's PAGTOWEB authority now, worded from its decision."""
+    if decision.usable:
+        return "A procuração do cliente está em vigor agora; consulte novamente."
+    record = decision.record
+    if decision.reason == NOT_YET_IN_FORCE and record and record.valid_from:
+        return (
+            "A procuração do cliente já foi verificada e vale a partir de "
+            f"{record.valid_from:%d/%m/%Y}; consulte a partir dessa data."
+        )
+    if decision.reason == AuthorityStatus.VERIFICACAO_PENDENTE:
+        return "A procuração do cliente foi registrada e aguarda verificação."
+    if decision.state is Admission.EXPIRED:
+        return "A procuração do cliente está vencida; registre e verifique uma nova."
+    if decision.state is Admission.MISSING:
+        return (
+            "Não há procuração do cliente em vigor; registre e verifique a procuração."
+        )
+    return ""
+
+
+def present_text(query: PaymentQuery, present: Present) -> str:
+    """State a refusal's recorded condition as it is now, or '' when none is known."""
+    match _condition(query):
+        case "cliente":
+            return _client_now(present.authority[query.link_id])
+        case "termo":
+            return TERMO_NOW[present.termo[query.link.connection_id]]
+        case "pendencia":
+            cause = query.failure_code.removeprefix(CLEARED_PREFIX)
+            return ISSUE_NOW[issue_identity(cause) in present.open_issues]
+    return ""
+
+
+def query_detail(
+    query: PaymentQuery, pages: list[PageFact], present: Present | None = None
+) -> str:
     """Explain one ended consultation, then which of its pages were sent and billed.
 
     The page facts come from the consultation's recorded page calls and their
-    attempts, never from its page counter (AXRM-045).
+    attempts, never from its page counter (AXRM-045). With `present`, a refusal
+    then states its recorded condition as it is now.
     """
     if query.state in ACTIVE_QUERY_STATES:
         return "Consulta em andamento. A página é atualizada ao recarregar."
     if quota_refusal(query, pages):
         return f"{_quota_text(query, pages)} {page_facts(pages)}"
-    return f"{_outcome(query)} {page_facts(pages)}"
+    detail = f"{_outcome(query)} {page_facts(pages)}"
+    now = present_text(query, present) if present else ""
+    return f"{detail} {now}" if now else detail
 
 
 def _outcome(query: PaymentQuery) -> str:  # noqa: PLR0911 - one per state
@@ -550,9 +676,9 @@ def federal_payments_panel(
     if not tenant_has(client.tenant_id, FLAG):
         return None
     queries = list(
-        PaymentQuery.objects.filter(client_id=client.pk).order_by("-created_at", "-pk")[
-            :HISTORY
-        ]
+        PaymentQuery.objects.filter(client_id=client.pk)
+        .select_related("link")
+        .order_by("-created_at", "-pk")[:HISTORY]
     )
     payments = list(
         FederalPayment.objects.filter(client_id=client.pk, periodo_apuracao=period)
@@ -593,6 +719,7 @@ def federal_payments_panel(
         )
     running = bool(queries) and queries[0].state in ACTIVE_QUERY_STATES
     calls_by_query = page_calls(queries)
+    present = read_present(queries)
     return FederalPaymentsPanel(
         period=period,
         queries=[
@@ -600,7 +727,7 @@ def federal_payments_panel(
                 query=query,
                 label=query_label(query),
                 badge=QUERY_BADGES.get(query.state, ""),
-                detail=query_detail(query, calls_by_query[query.pk]),
+                detail=query_detail(query, calls_by_query[query.pk], present),
                 environment_label=_environment_label(query.environment),
             )
             for query in queries
