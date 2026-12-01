@@ -6,7 +6,7 @@ serializes identity creation and head movement. Stale snapshots stay immutable.
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -17,6 +17,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.http import Http404
 from django.utils import timezone
 
 from apps.accounts.models import User
@@ -42,7 +43,7 @@ from apps.cycles.extraction.v2 import (
     FiscalExtraction,
     extract,
 )
-from apps.cycles.intake import staff_upload, vault_upload
+from apps.cycles.intake import UploadRejected, staff_upload, vault_upload
 from apps.cycles.parsing import UnsafeDocument
 from apps.cycles.retention_records import ContentPurgeClaim
 from apps.cycles.scanning import scan_intake, scanner_from_settings
@@ -63,9 +64,11 @@ from apps.tenants.models import Membership, Tenant
 
 __all__ = [
     "FiscalSource",
+    "OriginalNotClean",
     "Outcome",
     "PreparedFiscalDocument",
     "Registration",
+    "compatible_replay",
     "ingest_fiscal_document",
     "prepare_fiscal_document",
     "scanner_from_settings",
@@ -86,6 +89,7 @@ MUNICIPALITY_CODE_LENGTH: Final = 7
 MONEY_MAX: Final = Decimal(10**12)
 CENT: Final = Decimal("0.01")
 BINDING_ERROR: Final = "Resumo sem vinculo de captura valido para este cliente."
+UNAVAILABLE: Final = "Original retido indisponivel."
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +110,15 @@ class FiscalSource:
     fiscal_state: str | None = None
     replacement_key: str = ""
     source_effective_at: datetime | None = None
+
+
+class OriginalNotClean(Exception):  # noqa: N818 - domain vocabulary
+    """The scan did not clear the original; `intake` is the exact one staged."""
+
+    def __init__(self, intake: DocumentIntake) -> None:
+        """Keep the exact intake, so a refusal reports its own verdict."""
+        super().__init__(intake.state)
+        self.intake = intake
 
 
 class Outcome(StrEnum):
@@ -307,9 +320,21 @@ def _payload(
     return payload
 
 
-def _original(context: FiscalSource, payload: bytes) -> Document:
+def _original(
+    context: FiscalSource, payload: bytes, admit: Callable[[], object] | None
+) -> Document:
     with tenant_context(context.tenant_id):
-        tenant, client = _authorize(context)
+        if admit is None:
+            tenant, client = _authorize(context)
+        else:
+            # The caller's admission decides inside the stager's saving transaction
+            # (ruling R2); these reads only name the scope it will lock.
+            # PLATFORM_QUERY_OK: trusted ingestion names one exact tenant.
+            tenant = Tenant.objects.get(pk=context.tenant_id)
+            named = ClientCompany.objects.filter(pk=context.client_id).first()
+            if named is None:
+                raise Http404
+            client = named
     if context.source == "captura":
         return ingest_system_document(
             tenant_id=tenant.pk,
@@ -325,12 +350,21 @@ def _original(context: FiscalSource, payload: bytes) -> Document:
         raise PermissionDenied
     with tenant_context(tenant.pk):
         upload = SimpleUploadedFile("documento-fiscal.xml", payload)
-        document, _ = (
-            staff_upload(context.actor, upload, tenant=tenant, client=client)
-            if context.source == "importacao_equipe"
-            else vault_upload(context.actor, upload, tenant=tenant, client=client)
-        )
-    return document
+        try:
+            document, _ = (
+                staff_upload(
+                    context.actor, upload, tenant=tenant, client=client, admit=admit
+                )
+                if context.source == "importacao_equipe"
+                else vault_upload(context.actor, upload, tenant=tenant, client=client)
+            )
+        except UploadRejected as error:
+            # Commit the refused original/intake before reporting the refusal, as
+            # system_ingest does. Never orphan its held quarantine bytes.
+            refusal = error
+        else:
+            return document
+    raise refusal
 
 
 def _classify(
@@ -367,6 +401,9 @@ def _classify(
     state = IntakeState.DIVERGENT if role == "divergent" else IntakeState.CLASSIFIED
     reason = "documento_fiscal_divergente" if role == "divergent" else extraction.note
     intake = DocumentIntake.objects.select_for_update().get(pk=intake.pk)
+    if intake.state == IntakeState.LINKED and state == IntakeState.CLASSIFIED:
+        # A clean original a reviewer accepted stays `vinculado` (ruling R6).
+        return
     if intake.state != state or intake.reason != reason:
         intake.state, intake.reason = state, reason
         intake.version += 1
@@ -434,6 +471,46 @@ def _require_environment(context: FiscalSource, extraction: FiscalExtraction) ->
         raise UnsafeDocument(code)
 
 
+def _purge_bound(original: Document) -> bool:
+    """Tell whether the bytes are purged or claimed for purge, even unfinished."""
+    return (
+        Document.objects.filter(pk=original.pk, purged_at__isnull=False).exists()
+        or ContentPurgeClaim.objects.filter(
+            client_id=original.client_id,
+            content_kind="document",
+            content_id=original.pk,
+        ).exists()
+    )
+
+
+def _require_available(
+    context: FiscalSource, original: Document, intake: DocumentIntake
+) -> None:
+    """Accept only the exact original still retained clean (ruling R6).
+
+    Called under the client fence before classification or any fiscal write: the
+    scoped row with the staged bytes and the source's visibility, its own bound
+    intake with a clean verdict (a missing intake is unavailable), and no purge.
+    """
+    current = (
+        DocumentIntake.objects.select_for_update()
+        .filter(pk=intake.pk, document_id=original.pk)
+        .first()
+    )
+    retained = Document.objects.filter(
+        pk=original.pk,
+        sha256=original.sha256,
+        portal_visible=context.source == "upload_cliente",
+    ).exists()
+    if (
+        current is None
+        or current.state not in CLEAN_STATES
+        or not retained
+        or _purge_bound(original)
+    ):
+        raise ValidationError(UNAVAILABLE, code="retained_original_unavailable")
+
+
 def _hold(
     context: FiscalSource,
     fiscal: FiscalDocument,
@@ -456,16 +533,8 @@ def _hold(
     )
     if disposed is not None:
         return Registration(fiscal, Outcome.UNCHANGED if disposed else Outcome.HELD)
-    if (
-        Document.objects.filter(pk=original.pk, purged_at__isnull=False).exists()
-        or ContentPurgeClaim.objects.filter(
-            client_id=original.client_id,
-            content_kind="document",
-            content_id=original.pk,
-        ).exists()
-    ):
-        message = "Original retido indisponivel."
-        raise ValidationError(message, code="retained_original_unavailable")
+    if _purge_bound(original):
+        raise ValidationError(UNAVAILABLE, code="retained_original_unavailable")
     hold = FiscalAuthorizationHold.objects.filter(
         revision=revision, resolution=""
     ).first()
@@ -534,13 +603,8 @@ def _settle(
     return Registration(fiscal, Outcome.CONFLICT)
 
 
-def _register(
-    context: FiscalSource,
-    original: Document,
-    intake: DocumentIntake,
-    extraction: FiscalExtraction,
-) -> Registration:
-    projection = _projection(extraction)
+def _digest(context: FiscalSource, extraction: FiscalExtraction) -> str:
+    """Hash these facts into the immutable semantic digest (never the day)."""
     values = {field.name: field.value for field in extraction.fields}
     state = (
         context.fiscal_state
@@ -564,14 +628,52 @@ def _register(
                 else None
             ),
         )
-    digest = hashlib.sha256(
+    return hashlib.sha256(
         json.dumps(
             semantics,
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
     ).hexdigest()
+
+
+def compatible_replay(
+    prepared: PreparedFiscalDocument,
+    revision: FiscalRevision,
+    client: ClientCompany,
+) -> bool:
+    """Whether registering `prepared` again at `revision` would change nothing (R5).
+
+    Decided under the caller's client fence with registration's own predicate: the
+    exact original is still available, the semantic digest is the stored one, and
+    the offered and stored authorization-day evidence name the same usable day.
+    """
+    _require_available(prepared.context, prepared.original, prepared.intake)
+    if revision.semantic_digest != _digest(prepared.context, prepared.extraction):
+        return False
+    offered = authorization_day(
+        _provenance(prepared.context, client, prepared.extraction)
+    )
+    stored = authorization_day(revision.provenance)
+    return offered.usable and stored.usable and offered.day == stored.day
+
+
+def _register(
+    context: FiscalSource,
+    original: Document,
+    intake: DocumentIntake,
+    extraction: FiscalExtraction,
+) -> Registration:
+    projection = _projection(extraction)
+    values = {field.name: field.value for field in extraction.fields}
+    state = (
+        context.fiscal_state
+        if context.fiscal_state is not None
+        else extraction.fiscal_state
+    )
+    digest = _digest(context, extraction)
     _, client = _authorize(context)
+    _require_available(context, original, intake)
     _require_environment(context, extraction)
     provenance = _provenance(context, client, extraction)
     fiscal, _ = FiscalDocument.objects.get_or_create(
@@ -616,6 +718,7 @@ def _register(
         _incident(fiscal, client, original)
         return Registration(fiscal, Outcome.CONFLICT)
     settled = _settle(context, fiscal, revision, original, provenance)
+    replayed = revision is not None
     if settled is not None:
         return settled
     if revision is None:
@@ -652,7 +755,10 @@ def _register(
             document=fiscal, source_namespace=context.source_namespace
         ).values_list("provider_version", flat=True)
     )
-    if int(context.provider_version) < newest_source_version:
+    if int(context.provider_version) < newest_source_version or (
+        # A replayed revision is linked, never re-promoted over a later head.
+        replayed and fiscal.current_revision_id != revision.pk
+    ):
         return Registration(fiscal, Outcome.ACCEPTED)
     if fiscal.current_revision is not None and (
         fiscal.current_revision.fiscal_state in TERMINAL_STATES
@@ -689,15 +795,23 @@ def prepare_fiscal_document(
     *,
     payload_bytes: bytes | None,
     summary: Mapping[str, str] | None,
-) -> PreparedFiscalDocument | None:
-    """Quarantine, scan and extract outside transactions, without registering."""
+    admit: Callable[[], object] | None = None,
+) -> PreparedFiscalDocument:
+    """Quarantine, scan and extract outside transactions, without registering.
+
+    A staff caller may pass `admit`, its own trusted admission, which then decides
+    inside the transaction that saves or reuses the private original (ruling R2).
+    Raises `OriginalNotClean` with the exact staged intake when the scan does not
+    clear it.
+    """
     assert_no_transaction()
     payload = _payload(context, payload_bytes, summary)
-    with tenant_context(context.tenant_id):
-        _, client = _authorize(context)
-        if summary is not None:
-            _binding(context, client)
-    original = _original(context, payload)
+    if admit is None:
+        with tenant_context(context.tenant_id):
+            _, client = _authorize(context)
+            if summary is not None:
+                _binding(context, client)
+    original = _original(context, payload, admit)
     with tenant_context(context.tenant_id):
         intake = DocumentIntake.objects.get(document=original)
     if intake.state not in CLEAN_STATES:
@@ -710,7 +824,7 @@ def prepare_fiscal_document(
         with tenant_context(context.tenant_id):
             intake = DocumentIntake.objects.get(pk=intake.pk)
     if intake.state not in CLEAN_STATES:
-        return None
+        raise OriginalNotClean(intake)
     extraction = extract(intake, payload)
     if not extraction.document_key or len(extraction.document_key) > KEY_MAX:
         code = "missing_fiscal_key"
@@ -755,10 +869,11 @@ def ingest_fiscal_document(  # noqa: PLR0913 - the plan's keyword-only server co
         replacement_key,
         source_effective_at,
     )
-    prepared = prepare_fiscal_document(
-        context, payload_bytes=payload_bytes, summary=summary
-    )
-    if prepared is None:
+    try:
+        prepared = prepare_fiscal_document(
+            context, payload_bytes=payload_bytes, summary=summary
+        )
+    except OriginalNotClean:
         return None
     with tenant_context(tenant_id):
         return prepared.register(receipt_ref)

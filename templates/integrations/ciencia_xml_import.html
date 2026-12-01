@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Importar XML recebido{% endblock %}
+{% block heading %}Importar XML recebido{% endblock %}
+{% block content %}
+<div class="mx-auto max-w-3xl min-w-0">
+  <a class="ui-link" href="{% url 'cycle-detail' cycle.pk %}">Voltar ao ciclo</a>
+  <p class="mt-4 font-semibold">{{ cycle.client.legal_name }}</p>
+  <p class="mt-2 break-all">{{ chave }}</p>
+  <p class="mt-3">Obtenha o XML no sistema oficial ou com o emitente e envie o arquivo original. Esta importa&#231;&#227;o n&#227;o registra Ci&#234;ncia nem outro evento no provedor.</p>
+  <p class="mt-2 text-sm">O arquivo passa pela verifica&#231;&#227;o antiv&#237;rus e deve corresponder &#224; chave, ao cliente destinat&#225;rio e ao per&#237;odo deste ciclo.</p>
+  {% if notice %}<p class="mt-4 font-semibold" role="status">{{ notice }}</p>{% endif %}
+  <form method="post" enctype="multipart/form-data" class="ui-panel mt-6 grid min-w-0 gap-4 p-4" novalidate>{% csrf_token %}
+    {% if form.non_field_errors %}<div role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    {% if choose_environment %}<div class="ui-field"><label class="ui-field-label" for="{{ form.environment.id_for_label }}">{{ form.environment.label }}</label>{{ form.environment }}{% if form.environment.errors %}<div role="alert">{{ form.environment.errors }}</div>{% endif %}</div>{% else %}{{ form.environment.as_hidden }}{% if form.environment.errors %}<div role="alert">{{ form.environment.errors }}</div>{% endif %}{% endif %}
+    <div class="ui-field"><label class="ui-field-label" for="{{ form.xml.id_for_label }}">{{ form.xml.label }}</label>{{ form.xml }}{% if form.xml.errors %}<div role="alert">{{ form.xml.errors }}</div>{% endif %}</div>
+    <div><button class="ui-btn ui-btn-primary" type="submit">Importar XML desta chave</button></div>
+  </form>
+</div>
+{% endblock %}

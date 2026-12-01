@@ -507,12 +507,13 @@ def _prepare_page(
             replacement_key=entry.replacement,
             source_effective_at=entry.effective_at,
         )
-        fiscal = fiscal_ingest.prepare_fiscal_document(
-            context, payload_bytes=full, summary=entry.summary
-        )
-        if fiscal is None:
+        try:
+            fiscal = fiscal_ingest.prepare_fiscal_document(
+                context, payload_bytes=full, summary=entry.summary
+            )
+        except fiscal_ingest.OriginalNotClean as unclean:
             code = "verificacao_indisponivel"
-            raise CaptureReadError(code)
+            raise CaptureReadError(code) from unclean
         expected_key = (
             entry.key if run.stream.collection == "nfe_recebidas" else f"NFS{entry.key}"
         )

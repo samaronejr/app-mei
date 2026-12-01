@@ -32,6 +32,7 @@ DTD_FORBIDDEN: Final = "dtd_forbidden"
 ENTITIES_FORBIDDEN: Final = "entities_forbidden"
 EXTERNAL_FORBIDDEN: Final = "external_forbidden"
 MALFORMED: Final = "malformed"
+UNSUPPORTED_ENCODING: Final = "unsupported_encoding"
 TOO_MANY_PAGES: Final = "too_many_pages"
 TIMEOUT: Final = "timeout"
 
@@ -65,6 +66,10 @@ def parse_xml(payload: bytes) -> Element:
         raise UnsafeDocument(EXTERNAL_FORBIDDEN) from error
     except ParseError as error:
         raise UnsafeDocument(MALFORMED) from error
+    except (LookupError, ValueError) as error:
+        # The declared encoding: an unknown codec, or a multi-byte one expat refuses.
+        # defusedxml's own refusals subclass ValueError and are caught above.
+        raise UnsafeDocument(UNSUPPORTED_ENCODING) from error
 
 
 def pdf_text(

@@ -120,6 +120,9 @@ PT_BR_LABELS: Final[frozenset[str]] = frozenset(
         "Tipo de acesso",
         "Duração (horas)",
         "Clientes visíveis (vazio = somente dados do escritório)",
+        # 22-05 ii(b): the received-XML import form in apps/integrations.
+        "Ambiente",
+        "XML original da NF-e",
     }
 )
 APPROVED_ENGLISH_LABELS: Final[dict[str, str]] = {}

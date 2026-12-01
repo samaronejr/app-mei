@@ -510,6 +510,40 @@ FISCAL_RECEIPT_SCOPE_LINES: tuple[tuple[str, str, int, str], ...] = (
         "Requires a received full invoice to prove a real target's environment."
         + FISCAL_RECEIPT_ONLY,
     ),
+    # AXRM-022 22-05 ii: staff import of an obtained received XML for one received key.
+    (
+        "apps/integrations/ciencia_import.py",
+        'label="XML original da NF-e",',
+        1,
+        "Labels the upload of an already received XML." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/integrations/ciencia_import.py",
+        'extraction.family != "nfe"',
+        1,
+        "Refuses an imported XML of another family." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/integrations/ciencia_import.py",
+        'family="nfe",',
+        1,
+        "Selects the received key the import completes." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/integrations/ciencia_import.py",
+        '"O XML n\\u00e3o traz a chave de acesso da NF-e." + NOTHING_REGISTERED',
+        1,
+        "Explains a refused import of an already received XML." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/integrations/ciencia_import.py",
+        (
+            '"O XML n\\u00e3o p\\u00f4de ser lido como a NF-e desta chave."'
+            " + NOTHING_REGISTERED"
+        ),
+        1,
+        "Explains a refused import of an already received XML." + FISCAL_RECEIPT_ONLY,
+    ),
     (
         "apps/cycles/extraction/v2.py",
         "if not root.tag.startswith(NFE):",

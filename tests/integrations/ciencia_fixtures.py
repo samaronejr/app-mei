@@ -11,8 +11,9 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.effects.manifest import ActionKind
 from apps.integrations.call_models import ProviderCall
 from apps.integrations.models import AuthorityRecord
-from apps.obligations.models import Document
-from tests.integrations.capture_fixtures import CaptureWorld, capture_world
+from apps.obligations.models import Document, FiscalDocument
+from tests.integrations.capture_fixtures import CaptureWorld, capture_world, key
+from tests.obligations.fiscal_fixtures import summary
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -32,10 +33,14 @@ def manifestation_kind() -> ActionKind:
 
 @dataclass
 class CienciaWorld:
-    """A real capture graph with private client authority evidence."""
+    """A real capture graph with private client authority evidence.
+
+    `documents` are the received keys captured as summaries, for the XML import.
+    """
 
     capture: CaptureWorld
     authority: AuthorityRecord
+    documents: tuple[FiscalDocument, ...] = ()
 
     @property
     def tenant_id(self) -> UUID:
@@ -52,7 +57,11 @@ class CienciaWorld:
 
 
 def ciencia_world(
-    settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    settings: SettingsWrapper,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    received: int = 0,
 ) -> CienciaWorld:
     """Reuse capture, clocks, RLS, budget and company-token fixtures unchanged."""
     captured = capture_world(settings, tmp_path, monkeypatch)
@@ -86,4 +95,8 @@ def ciencia_world(
             declared_by=graph.actor,
             verified_by=graph.actor,
         )
-    return CienciaWorld(captured, authority)
+    documents = tuple(
+        captured.ingest(version=index, summary={**summary(), "chNFe": key(index)})
+        for index in range(1, received + 1)
+    )
+    return CienciaWorld(captured, authority, documents)

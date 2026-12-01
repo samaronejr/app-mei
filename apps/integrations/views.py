@@ -47,6 +47,7 @@ from apps.integrations.authority import (
     revoke_authority,
     verify_authority,
 )
+from apps.integrations.credential_files import CERTIFICATE_SUFFIXES
 from apps.integrations.models import AUTHORITY_CATALOG, AuthorityService
 from apps.integrations.services import IntegrationConflictError, InvalidTransitionError
 from apps.integrations.workspace import CAPTURE_ROWS, FEDERAL_ROWS
@@ -54,7 +55,6 @@ from apps.obligations.models import Document
 from apps.tenants.models import Tenant
 
 EVIDENCE_TYPES: Final = frozenset({PDF, PNG, JPEG})
-CERTIFICATE_SUFFIXES: Final = (".pfx", ".p12", ".pem", ".key", ".cer", ".crt", ".der")
 HEADING: Final = "Não foi possível registrar a autorização"
 
 
