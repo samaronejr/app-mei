@@ -326,7 +326,7 @@ def test_refused_recovery_is_firm_work_and_the_client_call_sends_nothing(
     denial = json.dumps(
         {
             "status": 403,
-            "mensagens": [{"codigo": "AcessoNegado-ICGERENCIADOR-016", "texto": "x"}],
+            "mensagens": [{"codigo": "AcessoNegado-ICGERENCIADOR-020", "texto": "x"}],
             "dados": "{}",
         }
     ).encode()

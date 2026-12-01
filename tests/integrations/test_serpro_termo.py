@@ -2,8 +2,11 @@
 
 import base64
 import hashlib
+import io
 import json
 from datetime import UTC, date, timedelta
+from functools import partial
+from importlib import import_module
 from pathlib import Path
 from uuid import UUID, uuid4
 from xml.etree.ElementTree import Element
@@ -13,6 +16,7 @@ from defusedxml import ElementTree
 from django.core.exceptions import PermissionDenied
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
+from django.core.management import call_command
 from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
@@ -79,13 +83,16 @@ SIGNATURE = (
     "<SignatureValue>AQ==</SignatureValue><KeyInfo><X509Data>"
     "<X509Certificate>AQ==</X509Certificate></X509Data></KeyInfo></Signature>"
 ).encode()
-DENIAL_016 = json.dumps(
-    {
-        "status": 403,
-        "mensagens": [{"codigo": "AcessoNegado-ICGERENCIADOR-016", "texto": "x"}],
-        "dados": "{}",
-    }
-).encode()
+
+
+def denial(code: str) -> bytes:
+    return json.dumps(
+        {"status": 403, "mensagens": [{"codigo": code, "texto": "x"}], "dados": "{}"}
+    ).encode()
+
+
+# 020 is the termo's own refusal; 016 is the platform's credentials (A6, AXRM-045).
+DENIAL_020 = denial("AcessoNegado-ICGERENCIADOR-020")
 
 
 def shape(element: Element) -> tuple[str, dict[str, str], list[object]]:
@@ -330,10 +337,10 @@ def test_accepted_termo_records_its_validity_and_resolves_firm_work(
 @pytest.mark.parametrize(
     "reply",
     [
-        Reply(status=403, body=DENIAL_016),
+        Reply(status=403, body=DENIAL_020),
         Reply(status=400, body=b'{"status":400,"mensagens":[],"dados":"{}"}'),
     ],
-    ids=["403-016", "400"],
+    ids=["403-020", "400"],
 )
 def test_refused_termo_is_recorded_and_owned_by_the_firm(
     world: SyntheticTermo, reply: Reply
@@ -805,3 +812,121 @@ def test_daily_sweep_owns_unsettled_submissions_after_the_latest_settled_one(
         # Then both unknown outcomes are owned by one item, once.
         assert head is None
         assert owned == [(UNCERTAIN, [str(first.pk), str(second.pk)])]
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["AcessoNegado-ICGERENCIADOR-016", "AcessoNegado-ICGERENCIADOR-021"],
+    ids=["credential", "service"],
+)
+def test_a_platform_403_keeps_the_termo_in_force_while_the_firm_issue_opens(
+    world: SyntheticTermo, code: str
+) -> None:
+    # Given an accepted termo in force, and a newer signed one that SERPRO answers
+    # with a platform 403: the platform owns it, never the termo (A6, AXRM-045).
+    with FakeSerpro((accepted(), Reply(status=403, body=denial(code)))) as peer:
+        assert submit(world, peer.origin) == "sucesso"
+        assert submit(world, peer.origin, version=2) == "negada"
+        assert len(peer.requests) == 2
+    # Then the accepted termo still governs, and the interim firm issue opens,
+    # citing only the refused call.
+    with tenant_context(world.tenant.pk):
+        head = termo_head(world.connection.pk)
+        assert head is not None
+        assert head.status == "aceito"
+        assert termo_in_force(world.connection.pk, timezone.localdate())
+        refused = FirmProviderCall.objects.get(state="negada")
+        owned = list(
+            FirmIntegrationIssue.objects.filter(state__in=ACTIVE_STATES).values_list(
+                "reason", "evidence_refs"
+            )
+        )
+    assert owned == [(PROC_MISSING, [str(refused.pk)])]
+
+
+def test_a_termo_403_whose_worker_dies_before_settling_is_owned_by_its_call(
+    world: SyntheticTermo,
+) -> None:
+    # Given the termo's own 403 becomes final, and the worker dies before the
+    # submission settles: only the firm-call hook has seen it (A6, AXRM-045).
+    with FakeSerpro((Reply(status=403, body=DENIAL_020),)) as peer:
+        crash_after_final(world, peer.origin)
+        assert len(peer.requests) == 1
+    # Then the firm issue is open already, citing only that call.
+    with tenant_context(world.tenant.pk):
+        refused = FirmProviderCall.objects.get(state="negada")
+        owned = list(
+            FirmIntegrationIssue.objects.filter(state__in=ACTIVE_STATES).values_list(
+                "reason", "evidence_refs"
+            )
+        )
+    assert owned == [(PROC_MISSING, [str(refused.pk)])]
+
+
+def operator_submit(world: SyntheticTermo, version: int) -> dict[str, object]:
+    """Submit the scanned termo through the operator command; return what it prints."""
+    stdout = io.StringIO()
+    call_command(
+        "serpro_authorization",
+        "submit",
+        "--tenant",
+        str(world.tenant.pk),
+        "--actor",
+        str(world.actor.pk),
+        "--connection",
+        str(world.connection.pk),
+        "--expected-version",
+        str(version),
+        "--document",
+        str(world.document.pk),
+        "--contratante",
+        world.parties.contratante,
+        "--firm",
+        world.parties.firm,
+        stdout=stdout,
+    )
+    printed: dict[str, object] = json.loads(stdout.getvalue())
+    return printed
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["AcessoNegado-ICGERENCIADOR-099", "Erro-ICGERENCIADOR-031"],
+    ids=["unknown", "provider"],
+)
+def test_an_unknown_or_provider_403_leaves_the_termo_and_shows_staff_its_code(
+    world: SyntheticTermo, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # Given an accepted termo in force, and a newer signed one that SERPRO answers
+    # with a 403 whose cause is unknown or SERPRO's own (A6, AXRM-045).
+    command = import_module(
+        "apps.integrations.management.commands.serpro_authorization"
+    )
+    with FakeSerpro((accepted(), Reply(status=403, body=denial(code)))) as peer:
+        assert submit(world, peer.origin) == "sucesso"
+        monkeypatch.setattr(
+            command,
+            "TermoSubmission",
+            partial(TermoSubmission, fake_origin=peer.origin),
+        )
+        # When staff submit it through the operator command.
+        printed = operator_submit(world, version=2)
+        assert len(peer.requests) == 2
+    # Then staff see the bounded code that submission recorded.
+    assert printed == {"state": "negada", "status": 403, "provider_code": code}
+    # And the accepted termo still governs: nothing refused it or opened termo work.
+    with tenant_context(world.tenant.pk):
+        head = termo_head(world.connection.pk)
+        assert head is not None
+        assert head.status == "aceito"
+        assert termo_in_force(world.connection.pk, timezone.localdate())
+        refused = FirmProviderCall.objects.get(state="negada")
+    assert active_issues(world) == []
+    # When the daily sweep runs, it owns the unsettled submission as uncertain.
+    sweep(world, timezone.localdate())
+    with tenant_context(world.tenant.pk):
+        owned = [
+            (i.reason, i.evidence_refs)
+            for i in FirmIntegrationIssue.objects.filter(state__in=ACTIVE_STATES)
+        ]
+    assert owned == [(UNCERTAIN, [str(refused.pk)])]
