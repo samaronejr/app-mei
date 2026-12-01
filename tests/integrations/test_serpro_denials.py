@@ -930,10 +930,10 @@ def test_a_refusals_history_keeps_the_403_frozen_when_it_was_refused(
 def test_a_firm_termo_call_403_before_the_run_ends_it_as_the_missing_termo(
     world: World,
 ) -> None:
-    # Given the firm's SP-TERMO call answers 403/016: that firm call (never a
-    # client page) opens the issue, and the issue cites only it.
-    termo, platform = world.termo, "AcessoNegado-ICGERENCIADOR-016"
-    world.script(denied(code=platform))
+    # Given the firm's SP-TERMO call answers 403/020, the termo's own refusal:
+    # that firm call (never a client page) opens the issue, and it cites only it.
+    termo = world.termo
+    world.script(denied(code=TERMO_020))
     with tenant_context(termo.tenant.pk):
         version = ProviderConnection.objects.get(pk=termo.connection.pk).version
     submit_termo(
@@ -4263,7 +4263,6 @@ CLIENT_NONE: Final = (
 CLIENT_EXPIRED: Final = (
     "A procuração do cliente está vencida; registre e verifique uma nova."
 )
-PLATFORM_016: Final = "AcessoNegado-ICGERENCIADOR-016"
 
 
 def _now(world: World, query: PaymentQuery) -> str:
@@ -4381,7 +4380,7 @@ def _refusal(world: World, state: str, code: str) -> PaymentQuery:
 def test_a_missing_termo_reads_the_firms_termo_as_it_is_now(world: World) -> None:
     # Given SERPRO refused the firm's termo, so the consultation stopped on the
     # missing termo before any page.
-    _termo(world, denied(code=PLATFORM_016))
+    _termo(world, denied(code=TERMO_020))
     refused = world.consult()
     assert (refused.state, refused.failure_code) == ("falha", "termo_ausente")
     # Then the panel adds the termo as it is now: still out of force.
@@ -4403,7 +4402,7 @@ def test_a_termo_refused_before_its_first_byte_never_reads_as_sent(
 ) -> None:
     # Given the consultation stopped on the missing termo, and a renewal that
     # SERPRO's pause refuses at dispatch, after its claim, before its first byte.
-    _termo(world, denied(code=PLATFORM_016))
+    _termo(world, denied(code=TERMO_020))
     refused = world.consult()
     firm_calls = import_module("apps.integrations.firm_calls")
     begin_io = firm_calls.firm_begin_io
@@ -4429,7 +4428,7 @@ def test_a_termo_dispatched_through_another_connection_says_nothing_of_this_one(
 ) -> None:
     # Given the consultation stopped on the missing termo, and a renewal with no
     # recorded result whose call is recorded on another environment's connection.
-    _termo(world, denied(code=PLATFORM_016))
+    _termo(world, denied(code=TERMO_020))
     refused = world.consult()
     _termo(world, _unanswered())
     termo = world.termo
@@ -4465,7 +4464,7 @@ def test_a_termo_refusal_cleared_by_a_version_move_never_reads_in_force(
     # When SERPRO refuses the renewal: the version moves, so the saved blocker no
     # longer holds by identity, and no termo is in force.
     lapsed["now"] = False
-    _termo(world, denied(code=PLATFORM_016))
+    _termo(world, denied(code=TERMO_020))
     lease_runs_out(world, query.pk)
     settled = payments.run_payment_query(query.tenant_id, query.pk)
     assert settled.failure_code.removeprefix("encerrado-") == call.provider_code
