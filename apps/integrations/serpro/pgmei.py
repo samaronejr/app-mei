@@ -241,13 +241,27 @@ OUTCOME_LABELS: Final = {
     "resultado_incerto": "Resultado incerto",
     "guia_recuperada": "Guia recuperada de um pedido anterior",
 }
+# What refused an attempt, as it stood then: the guide section states what happened
+# to that attempt; `REFUSAL_LABELS` words the request itself (AXRM-045).
+_REFUSED_THEN: Final = {
+    "cota_esgotada": "não havia cota mensal do SERPRO disponível",
+    "provedor_pausado": "a integração com o SERPRO estava pausada",
+    "sem_autorizacao": "a autorização para o SERPRO não estava válida",
+}
 # How a final attempt with no linked guide ended, for the cycle's guide section.
 _ENDED: Final[dict[str, str]] = {
     **REFUSED_CODES,
     CallState.SUCCESS: "guia_nao_vinculada",
     CallState.UNCERTAIN: "resultado_incerto",
 }
-_STATUS_LABELS: Final = {**REFUSAL_LABELS, **OUTCOME_LABELS}
+_STATUS_LABELS: Final = {
+    **OUTCOME_LABELS,
+    "cancelada": "O pedido foi cancelado antes do envio.",
+    **{
+        code: f"O pedido foi recusado antes do envio: {then}."
+        for code, then in _REFUSED_THEN.items()
+    },
+}
 
 
 class GuideRefused(Exception):  # noqa: N818 - domain vocabulary
@@ -1199,7 +1213,11 @@ def attempt_fact() -> Subquery:
             client_id=OuterRef("client_id"), operation=OPERATION, request_key__in=keys
         )
         .order_by("-created_at", "-pk")
-        .values(fact=JSONObject(state="state", provider_code="provider_code"))[:1]
+        .values(
+            fact=JSONObject(
+                state="state", provider_code="provider_code", attempts="attempts"
+            )
+        )[:1]
     )
 
 
@@ -1210,7 +1228,7 @@ def guide_panel(  # noqa: PLR0913 - every argument is a read the page already ho
     profile: TaxProfile | None,
     requests: Sequence[EvidenceRequest],
     links: Sequence[EvidenceLink],
-    attempt: Mapping[str, str] | None,
+    attempt: Mapping[str, str | int] | None,
 ) -> dict[str, object] | None:
     """Context for the cycle page's guide section, from reads the page already holds.
 
@@ -1254,12 +1272,16 @@ def guide_panel(  # noqa: PLR0913 - every argument is a read the page already ho
     }
 
 
-def _attempt_status(attempt: Mapping[str, str] | None) -> tuple[str, str]:
+def _attempt_status(attempt: Mapping[str, str | int] | None) -> tuple[str, str]:
     """State how the newest attempt ended, as recorded; reading it settles nothing."""
     if attempt is None:
         return "", ""
-    state, provider_code = attempt["state"], attempt["provider_code"]
+    state, provider_code = str(attempt["state"]), str(attempt["provider_code"])
     if cause := result_cause(state, provider_code):
         return DENIAL_OUTCOMES[cause], denied_label(provider_code)
     code = _ENDED.get(state, "guia_nao_obtida") if CALL_FINAL[state] else "em_andamento"
-    return code, _STATUS_LABELS[code]
+    label = _STATUS_LABELS[code]
+    if attempt["attempts"]:
+        # Refused at a retry: SERPRO had already received this request once.
+        label = label.replace("antes do envio", "depois de um envio")
+    return code, label
