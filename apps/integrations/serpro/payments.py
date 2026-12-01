@@ -70,6 +70,7 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.intake import UploadRejected, UploadScannerOff
 from apps.cycles.services.exceptions import ExceptionReason
 from apps.integrations.authority import (
+    AuthorityDecision,
     Problem,
     authority_for,
     authority_subject,
@@ -707,12 +708,12 @@ def _still_absent(query: PaymentQuery) -> bool:
     same cause holds, so a re-verification since the refusal opens nothing.
     """
     ClientCompany.objects.select_for_update().get(pk=query.client_id)
-    return client_authority_absent(query)
+    return not client_authority(query).usable
 
 
-def client_authority_absent(query: PaymentQuery) -> bool:
-    """Whether the client's PAGTOWEB authority is unusable right now."""
-    return not authority_for(query.client, PAGE_OPERATION, link=query.link).usable
+def client_authority(query: PaymentQuery) -> AuthorityDecision:
+    """Return the client's PAGTOWEB authority for this consultation, right now."""
+    return authority_for(query.client, PAGE_OPERATION, link=query.link)
 
 
 def _authority_refusal(

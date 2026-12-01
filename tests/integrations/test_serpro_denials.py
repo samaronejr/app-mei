@@ -12,7 +12,7 @@ import json
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
@@ -21,18 +21,30 @@ from typing import Any, Final
 from uuid import UUID, uuid4
 
 import pytest
+from django.db import connection
 from django.db.models import F
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
-from apps.integrations.authority import head_record, revoke_authority
+from apps.integrations.authority import (
+    declare_authority,
+    head_record,
+    revoke_authority,
+    verify_authority,
+)
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.call_contracts import AdmissionDeniedError
-from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
+from apps.integrations.call_models import (
+    CallState,
+    FirmProviderCall,
+    ProviderCall,
+    ProviderCallAttempt,
+)
 from apps.integrations.models import (
     ClientProviderLink,
     IntegrationIssue,
@@ -41,10 +53,14 @@ from apps.integrations.models import (
 from apps.integrations.serpro import payments
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
 from apps.integrations.serpro.codec import build_request
-from apps.integrations.serpro.models import FirmIntegrationIssue, PaymentQuery
+from apps.integrations.serpro.models import (
+    ACTIVE_STATES,
+    FirmIntegrationIssue,
+    PaymentQuery,
+)
 from apps.integrations.serpro.parties import termo_parties
 from apps.integrations.serpro.payments_panel import federal_payments_panel as panel
-from apps.integrations.serpro.payments_panel import query_detail
+from apps.integrations.serpro.payments_panel import page_calls, query_detail
 from apps.integrations.serpro.reauthentication import COMPLETE_401
 from apps.integrations.serpro.work import ADMISSION_REFUSED, CLIENT_ABSENT, TERMO_PREFIX
 from apps.integrations.transport_types import ProviderResponse
@@ -74,9 +90,38 @@ def history_row(world: World, query: PaymentQuery) -> Any:  # noqa: ANN401
     return row
 
 
+def _row_parts(world: World, query: PaymentQuery) -> tuple[str, str]:
+    """The client page's row for one consultation, split in two parts.
+
+    Its recorded history (the history-only sentence, which the row must start
+    with), then what the panel adds about the recorded condition now.
+    """
+    with tenant_context(query.tenant_id):
+        stored = PaymentQuery.objects.get(pk=query.pk)
+        past = query_detail(stored, page_calls([stored])[stored.pk])
+    detail = str(history_row(world, stored).detail)
+    assert detail.startswith(past)
+    now = detail.removeprefix(past).strip()
+    # Only a client refusal, a termo refusal or a firm-issue refusal states its
+    # recorded condition now; every other row stays exactly as recorded.
+    cause = stored.failure_code.removeprefix("encerrado-")
+    assert (
+        not now
+        or stored.state == "sem_procuracao"
+        or (
+            stored.state == "falha"
+            and (
+                cause in {"termo_ausente", "termo_nao_vigente"}
+                or cause.startswith(("termo_nao_vigente-v", "pendencia-"))
+            )
+        )
+    ), now
+    return past, now
+
+
 def history(world: World, query: PaymentQuery) -> str:
-    """The client page's sentence for one consultation."""
-    return str(history_row(world, query).detail)
+    """The client page's recorded history sentence for one consultation."""
+    return _row_parts(world, query)[0]
 
 
 FIXTURE: Final = Path(__file__).parents[1] / "fixtures" / "providers" / "serpro"
@@ -4191,3 +4236,357 @@ def test_a_page_paid_and_kept_after_the_adoption_read_is_adopted_not_dropped(
     view = settled(world, query.pk)
     assert view["query"][:4] == ("encontrado", "", 1, 1)  # type: ignore[index]
     assert (view["payments"], view["requests"]) == (1, 1)
+
+
+# 45-panel: after a refusal's recorded history, the panel states that same recorded
+# condition as it is now, read once per panel (AXRM-045 panel split; review :220,
+# :261-263). Each witness reads the history-only sentence through `query_detail`
+# and compares it with the row staff see, so only the added present-tense part is
+# asserted.
+TERMO_NOW: Final = "Há agora um termo do escritório em vigor; consulte novamente."
+TERMO_UNSETTLED: Final = (
+    "O envio de um termo novo foi iniciado, mas não há resultado registrado; o termo "
+    "do escritório segue fora de vigor."
+)
+TERMO_OUT: Final = "O termo do escritório segue fora de vigor; envie um termo novo."
+ISSUE_OPEN: Final = "Essa pendência do escritório continua aberta."
+ISSUE_CLOSED: Final = (
+    "Essa pendência do escritório já foi encerrada; consulte novamente."
+)
+CLIENT_IN_FORCE: Final = (
+    "A procuração do cliente está em vigor agora; consulte novamente."
+)
+CLIENT_PENDING: Final = "A procuração do cliente foi registrada e aguarda verificação."
+CLIENT_NONE: Final = (
+    "Não há procuração do cliente em vigor; registre e verifique a procuração."
+)
+CLIENT_EXPIRED: Final = (
+    "A procuração do cliente está vencida; registre e verifique uma nova."
+)
+PLATFORM_016: Final = "AcessoNegado-ICGERENCIADOR-016"
+
+
+def _now(world: World, query: PaymentQuery) -> str:
+    """What the panel adds after a refusal's recorded history: its condition now."""
+    return _row_parts(world, query)[1]
+
+
+def _termo(world: World, reply: Reply) -> None:
+    """Staff send the firm's termo through its connection; SERPRO answers `reply`."""
+    termo = world.termo
+    world.script(reply)
+    with tenant_context(termo.tenant.pk):
+        version = ProviderConnection.objects.get(pk=termo.connection.pk).version
+    submit_termo(
+        termo.actor,
+        termo.tenant.pk,
+        TermoSubmission(
+            termo.connection.pk,
+            termo.document.pk,
+            version,
+            termo.parties,
+            world.gateway.origin,
+        ),
+    )
+
+
+def _unanswered() -> Reply:
+    """A 503: the termo's outcome is uncertain, so its submission stays `enviado`."""
+    return Reply(status=503)
+
+
+def _termo_call(world: World) -> tuple[str, int, bool]:
+    """The newest termo submission's call: its state, its sends, and whether owned.
+
+    Owned: the firm's open uncertain-outcome issue cites that call.
+    """
+    with tenant_context(world.termo.tenant.pk):
+        call = FirmProviderCall.objects.order_by("-authorization__submitted_at")[0]
+        owned = any(
+            str(call.pk) in issue.evidence_refs
+            for issue in FirmIntegrationIssue.objects.filter(
+                reason="chamada_provedor_incerta", state__in=ACTIVE_STATES
+            )
+        )
+    return call.state, call.attempts, owned
+
+
+def _declare(
+    world: World,
+    *,
+    valid_from: date = date(2026, 1, 1),
+    valid_to: date | None = None,
+    today: date | None = None,
+) -> None:
+    """Staff declare the client's 00004 for PAGTOWEB; it awaits verification."""
+    termo = world.termo
+    with tenant_context(termo.tenant.pk):
+        head = head_record(termo.client.pk, "pagtoweb")
+        declare_authority(
+            termo.actor,
+            termo.client.pk,
+            service="pagtoweb",
+            code="00004",
+            valid_from=valid_from,
+            valid_to=valid_to,
+            expected_version=head.version if head else 0,
+            today=today,
+        )
+
+
+def _verify(world: World, today: date | None = None) -> None:
+    """Staff verify the client's declared 00004 for PAGTOWEB."""
+    termo = world.termo
+    with tenant_context(termo.tenant.pk):
+        head = head_record(termo.client.pk, "pagtoweb")
+        assert head is not None
+        verify_authority(
+            termo.actor,
+            termo.client.pk,
+            service="pagtoweb",
+            expected_version=head.version,
+            today=today,
+        )
+
+
+def _client_refused(world: World, monkeypatch: pytest.MonkeyPatch) -> PaymentQuery:
+    """The client's 00004 is revoked after the claim; the refusal is settled."""
+    query = _stopped_at_settlement(world, monkeypatch, lambda: _revoke(world))
+    lease_runs_out(world, query.pk)
+    refused = payments.run_payment_query(query.tenant_id, query.pk)
+    assert (refused.state, refused.failure_code) == ("sem_procuracao", CLIENT_ABSENT)
+    return refused
+
+
+def _refusal(world: World, state: str, code: str) -> PaymentQuery:
+    """A consultation ended by a refusal, as settlement leaves it."""
+    termo = world.termo
+    with tenant_context(termo.tenant.pk):
+        return PaymentQuery.objects.create(
+            tenant=termo.tenant,
+            client=termo.client,
+            link=world.link,
+            trigger="agendada",
+            request_key=uuid4().hex * 2,
+            range_start=support.COMPETENCE,
+            range_end=date(2026, 10, 27),
+            environment="fake",
+            state=state,
+            failure_code=code,
+            finished_at=timezone.now(),
+        )
+
+
+@DB
+def test_a_missing_termo_reads_the_firms_termo_as_it_is_now(world: World) -> None:
+    # Given SERPRO refused the firm's termo, so the consultation stopped on the
+    # missing termo before any page.
+    _termo(world, denied(code=PLATFORM_016))
+    refused = world.consult()
+    assert (refused.state, refused.failure_code) == ("falha", "termo_ausente")
+    # Then the panel adds the termo as it is now: still out of force.
+    assert _now(world, refused) == TERMO_OUT
+    # When a renewal is dispatched and SERPRO's 503 leaves its outcome uncertain,
+    # then the firm owns that outcome, and the panel states only that the
+    # dispatch has no recorded result: no awaited reply, no termo in force.
+    _termo(world, _unanswered())
+    assert _termo_call(world) == ("incerta", 1, True)
+    assert _now(world, refused) == TERMO_UNSETTLED
+    # When a renewal is accepted, then the termo is in force now.
+    _termo(world, support.termo_reply())
+    assert _now(world, refused) == TERMO_NOW
+
+
+@DB
+def test_a_termo_refused_before_its_first_byte_never_reads_as_sent(
+    world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
+) -> None:
+    # Given the consultation stopped on the missing termo, and a renewal that
+    # SERPRO's pause refuses at dispatch, after its claim, before its first byte.
+    _termo(world, denied(code=PLATFORM_016))
+    refused = world.consult()
+    firm_calls = import_module("apps.integrations.firm_calls")
+    begin_io = firm_calls.firm_begin_io
+
+    def begin_after_pause(ticket: Any) -> Any:  # noqa: ANN401
+        settings.SERPRO_PAUSED = True
+        return begin_io(ticket)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(firm_calls, "firm_begin_io", begin_after_pause)
+        with pytest.raises(AdmissionDeniedError):
+            _termo(world, support.termo_reply())
+    settings.SERPRO_PAUSED = False
+    assert _termo_call(world) == ("pausada", 0, False)
+    assert len(world.sent("/Apoiar")) == 1
+    # Then nothing reads as sent: the termo is out of force, to be sent anew.
+    assert _now(world, refused) == TERMO_OUT
+
+
+@DB
+def test_a_termo_dispatched_through_another_connection_says_nothing_of_this_one(
+    world: World,
+) -> None:
+    # Given the consultation stopped on the missing termo, and a renewal with no
+    # recorded result whose call is recorded on another environment's connection.
+    _termo(world, denied(code=PLATFORM_016))
+    refused = world.consult()
+    _termo(world, _unanswered())
+    termo = world.termo
+    with tenant_context(termo.tenant.pk):
+        other = ProviderConnection.objects.create(
+            tenant=termo.tenant, provider="serpro", environment="homologacao"
+        )
+        moved = FirmProviderCall.objects.filter(state="incerta").update(
+            connection=other, environment="homologacao"
+        )
+    assert moved == 1
+    # Then this connection's termo reads only its own records: out of force.
+    assert _now(world, refused) == TERMO_OUT
+
+
+@DB
+def test_a_termo_refusal_cleared_by_a_version_move_never_reads_in_force(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the termo lapses after this client's claim, so dispatch saves the
+    # versioned termo refusal, and the worker dies before settling it.
+    work = import_module("apps.integrations.serpro.work")
+    lapsed = {"now": False}
+    real_termo = work.termo_in_force
+
+    def termo_in_force(*args: Any) -> bool:  # noqa: ANN401
+        return not lapsed["now"] and real_termo(*args)
+
+    monkeypatch.setattr(work, "termo_in_force", termo_in_force)
+    query = _stopped_at_settlement(world, monkeypatch, lambda: lapsed.update(now=True))
+    [call] = world.calls()
+    assert call.provider_code.startswith(TERMO_PREFIX)
+    # When SERPRO refuses the renewal: the version moves, so the saved blocker no
+    # longer holds by identity, and no termo is in force.
+    lapsed["now"] = False
+    _termo(world, denied(code=PLATFORM_016))
+    lease_runs_out(world, query.pk)
+    settled = payments.run_payment_query(query.tenant_id, query.pk)
+    assert settled.failure_code.removeprefix("encerrado-") == call.provider_code
+    # Then the panel reads the termo as it is now, never as back in force.
+    assert _now(world, settled) == TERMO_OUT
+
+
+@DB
+def test_a_recorded_issue_reads_open_then_closed_by_its_own_state(world: World) -> None:
+    # Given the firm's issue refuses this consultation while it is open.
+    _block_without_a_403(world)
+    refused = world.consult()
+    assert refused.failure_code == first_issue(world)
+    assert _now(world, refused) == ISSUE_OPEN
+    # When that issue is resolved and a different one opens on the connection,
+    # then the refusal reads its own issue: closed.
+    issue = refused.failure_code.removeprefix("pendencia-")[:36]
+    with tenant_context(world.termo.tenant.pk):
+        FirmIntegrationIssue.objects.filter(pk=issue).update(state="resolvida")
+    _block_without_a_403(world)
+    with tenant_context(world.termo.tenant.pk):
+        assert (
+            FirmIntegrationIssue.objects.exclude(pk=issue)
+            .filter(state__in=ACTIVE_STATES)
+            .exists()
+        )
+    assert _now(world, refused) == ISSUE_CLOSED
+
+
+@DB
+def test_a_cleared_issue_refusal_reads_that_same_issue_as_it_is_now(
+    world: World,
+) -> None:
+    # Given a refusal settled with its issue's cleared code, while that same issue
+    # is open now.
+    _block_without_a_403(world)
+    refused = _refusal(world, "falha", f"encerrado-{first_issue(world)}")
+    # Then the cleared code proves nothing about now: that issue reads as open.
+    assert _now(world, refused) == ISSUE_OPEN
+
+
+@DB
+@pytest.mark.parametrize(
+    "code",
+    [
+        "autorizacao_procurador_ausente",
+        ADMISSION_REFUSED,
+        "bloqueio-AcessoNegado-ICGERENCIADOR-020",
+        "encerrado-autorizacao_procurador_ausente",
+    ],
+)
+def test_a_firm_refusal_with_no_blocker_identity_claims_nothing_now(
+    world: World, code: str
+) -> None:
+    # Given a refusal recorded with no identity for its blocker, while a firm
+    # issue is open on the connection.
+    _block_without_a_403(world)
+    refused = _refusal(world, "falha", code)
+    # Then nothing is inferred about the present: no open or closed blocker.
+    assert _now(world, refused) == ""
+
+
+@DB
+def test_a_client_refusal_reads_the_clients_authority_as_it_is_now(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the client's refusal settled while its 00004 is revoked.
+    refused = _client_refused(world, monkeypatch)
+    assert _now(world, refused) == CLIENT_NONE
+    # When staff declare a new 00004, then it awaits verification.
+    _declare(world)
+    assert _now(world, refused) == CLIENT_PENDING
+    # When it is verified, then it is in force now.
+    _verify(world)
+    assert _now(world, refused) == CLIENT_IN_FORCE
+
+
+@DB
+@pytest.mark.parametrize("kind", ["starts-later", "expired"])
+def test_a_client_refusal_words_a_verified_authority_not_in_force_by_its_dates(
+    world: World, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # Given the client's refusal settled, then a verified 00004 that is not in
+    # force today: it starts tomorrow, or it ended yesterday.
+    refused = _client_refused(world, monkeypatch)
+    today = timezone.localdate()
+    if kind == "starts-later":
+        _declare(world, valid_from=today + timedelta(days=1))
+        _verify(world)
+        expected = (
+            "A procuração do cliente já foi verificada e vale a partir de "
+            f"{today + timedelta(days=1):%d/%m/%Y}; consulte a partir dessa data."
+        )
+    else:
+        earlier = today - timedelta(days=10)
+        _declare(world, valid_to=today - timedelta(days=1), today=earlier)
+        _verify(world, today=earlier)
+        expected = CLIENT_EXPIRED
+    # Then the panel words it from that decision, never "registre" for a new start.
+    assert _now(world, refused) == expected
+
+
+@DB
+def test_the_panel_reads_the_present_once_however_many_refusals_it_lists(
+    world: World,
+) -> None:
+    # Given one consultation refused for each kind of present reading: the
+    # client's authority, the firm's termo and a firm issue.
+    _block_without_a_403(world)
+    issue = first_issue(world)
+    rows = [
+        _refusal(world, "sem_procuracao", CLIENT_ABSENT),
+        _refusal(world, "falha", "termo_ausente"),
+        _refusal(world, "falha", issue),
+    ]
+    with CaptureQueriesContext(connection) as few:
+        history(world, rows[0])
+    # When the panel lists two more refusals of the same kinds.
+    _refusal(world, "sem_procuracao", CLIENT_ABSENT)
+    _refusal(world, "falha", "termo_ausente")
+    with CaptureQueriesContext(connection) as more:
+        history(world, rows[0])
+    # Then it reads the present with the same queries, not once per row.
+    assert len(more) == len(few)
