@@ -48,13 +48,16 @@ def _file(name: str) -> FilePayload:
     return FilePayload(name=name, mimeType="application/xml", buffer=xml(1))
 
 
-def _checked(opened: BrowserPage) -> None:
+def _checked(opened: BrowserPage, refusals: int = 0) -> None:
+    """No overflow and no axe finding; the console logs only each refusal's 422."""
     page = opened.page
     assert page.evaluate(
         "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
     )
     axe_check(page)
-    opened.assert_clean_console()
+    errors = opened.console_errors
+    assert len(errors) == refusals, errors
+    assert all("status of 422" in error for error in errors), errors
 
 
 def test_a_staff_accountant_imports_a_received_xml_at_both_widths(  # noqa: PLR0913, PLR0917 - fixtures
@@ -99,7 +102,7 @@ def test_a_staff_accountant_imports_a_received_xml_at_both_widths(  # noqa: PLR0
         expect(page.get_by_role("alert")).to_contain_text(
             "Selecione o ambiente desta chave."
         )
-        _checked(opened)
+        _checked(opened, refusals=1)
         page.get_by_label("Ambiente").select_option("fake")
         page.get_by_label("XML original da NF-e").set_input_files(
             files=[_file("nota.p12")]
@@ -108,7 +111,7 @@ def test_a_staff_accountant_imports_a_received_xml_at_both_widths(  # noqa: PLR0
         expect(page.get_by_role("alert")).to_contain_text(
             "Arquivos de certificado digital ou de chave privada não são aceitos"
         )
-        _checked(opened)
+        _checked(opened, refusals=2)
         assert seen.saves == []
         page.get_by_label("Ambiente").select_option("fake")
         page.get_by_label("XML original da NF-e").set_input_files(
@@ -124,6 +127,6 @@ def test_a_staff_accountant_imports_a_received_xml_at_both_widths(  # noqa: PLR0
             panel.locator('[data-current-origin="importacao_equipe"]')
         ).to_have_count(1)
         panel.scroll_into_view_if_needed()
-        _checked(opened)
+        _checked(opened, refusals=2)
     assert len(quarantined(seen)) == 1
     assert (seen.sends, journal(world)) == ([], [])
