@@ -723,3 +723,284 @@ def test_money_boundary_refusals_preserve_the_rejected_scalar(raw: str) -> None:
     with pytest.raises(ValueError, match=raw) as error:
         _money(raw)
     assert error.value.args == (raw,)
+
+
+# 22-05 i, blocker 2 (ruling R1): one bound invoice; only an attributable direct
+# protocol speaks for its state and day; ambiguity proves nothing.
+
+NFE_NS = "http://www.portalfiscal.inf.br/nfe"
+FIXTURE_PROTOCOL = (
+    f"<infProt><tpAmb>2</tpAmb><chNFe>{KEY}</chNFe><cStat>100</cStat></infProt>"
+).encode()
+
+
+def _protocol(
+    *,
+    key: str = KEY,
+    amb: str = "2",
+    status: str = "100",
+    received: str = "2026-09-16T08:00:00-03:00",
+    extra: str = "",
+) -> bytes:
+    return (
+        f"<infProt><tpAmb>{amb}</tpAmb><chNFe>{key}</chNFe>"
+        f"<dhRecbto>{received}</dhRecbto><cStat>{status}</cStat>{extra}</infProt>"
+    ).encode()
+
+
+def _proof(result: object) -> tuple[str, date | None]:
+    """The extraction's state and day; an extractor without a day field proves none."""
+    assert hasattr(result, "authorized_on"), (
+        "the extractor records no authorization day"
+    )
+    return result.fiscal_state, result.authorized_on  # type: ignore[attr-defined]
+
+
+def _with_protocol(protocol: bytes, raw: bytes | None = None) -> bytes:
+    body = nfe() if raw is None else raw
+    assert FIXTURE_PROTOCOL in body
+    return body.replace(FIXTURE_PROTOCOL, protocol, 1)
+
+
+def test_the_fixture_protocol_proves_its_state_but_no_day() -> None:
+    result = extract(clean(), nfe())
+    assert _proof(result) == ("autorizada", None)
+    assert getattr(result, "environment", None) == "homologacao"
+
+
+@pytest.mark.parametrize(
+    ("status", "received", "day"),
+    [
+        ("100", "2026-09-16T08:00:00-03:00", date(2026, 9, 16)),
+        # 01:30 UTC on the 17th is still the 16th in São Paulo.
+        ("150", "2026-09-17T01:30:00+00:00", date(2026, 9, 16)),
+    ],
+)
+def test_an_attributable_authorization_dates_the_invoice(
+    status: str, received: str, day: date
+) -> None:
+    result = extract(
+        clean(), _with_protocol(_protocol(status=status, received=received))
+    )
+    assert _proof(result)[1] == day
+    assert result.fiscal_state == "autorizada"
+
+
+def test_an_attributed_denial_keeps_its_status_and_proves_no_day() -> None:
+    result = extract(clean(), _with_protocol(_protocol(status="110")))
+    assert _proof(result)[1] is None
+    assert result.fiscal_state not in {"autorizada", "desconhecida"}
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        b"<infProt><cStat>100</cStat></infProt>",
+        _protocol(key="3" * 44),
+        _protocol(extra=f"<chNFe>{KEY}</chNFe>"),
+        _protocol(extra="<cStat>100</cStat>"),
+        f"<infProt><chNFe>{KEY}</chNFe><cStat>100</cStat></infProt>".encode(),
+    ],
+    ids=[
+        "bare-status",
+        "another-key",
+        "duplicate-key",
+        "duplicate-status",
+        "no-environment",
+    ],
+)
+def test_a_weak_protocol_supplies_neither_state_nor_day(protocol: bytes) -> None:
+    result = extract(clean(), _with_protocol(protocol))
+    assert _proof(result) == ("desconhecida", None)
+
+
+def test_a_naive_receipt_time_leaves_the_attributed_state_without_a_day() -> None:
+    result = extract(clean(), _with_protocol(_protocol(received="2026-09-16T08:00:00")))
+    assert _proof(result) == ("autorizada", None)
+
+
+@pytest.mark.parametrize("order", ["misplaced-first", "misplaced-last"])
+def test_the_direct_protocol_wins_over_a_misplaced_node_in_either_order(
+    order: str,
+) -> None:
+    misplaced = (
+        b"<extra><protNFe>"
+        + _protocol(received="2026-01-01T08:00:00-03:00")
+        + b"</protNFe></extra>"
+    )
+    raw = _with_protocol(_protocol())
+    close = b"</nfeProc>"
+    if order == "misplaced-first":
+        raw = raw.replace(b"<protNFe>", misplaced + b"<protNFe>", 1)
+    else:
+        raw = raw.replace(close, misplaced + close, 1)
+    assert _proof(extract(clean(), raw))[1] == date(2026, 9, 16)
+
+
+def test_two_direct_protocols_prove_nothing() -> None:
+    raw = _with_protocol(_protocol())
+    raw = raw.replace(
+        b"</protNFe>",
+        b"</protNFe><protNFe>"
+        + _protocol(received="2026-09-20T08:00:00-03:00")
+        + b"</protNFe>",
+        1,
+    )
+    result = extract(clean(), raw)
+    assert _proof(result) == ("desconhecida", None)
+
+
+@pytest.mark.parametrize(
+    ("variant", "code"),
+    [
+        ("two-invoices", "multiple_fiscal_documents"),
+        ("contradicting-amb", "environment_mismatch"),
+        ("duplicate-invoice-amb", "environment_mismatch"),
+        ("unsupported-root", "unsupported_fiscal_xml"),
+    ],
+)
+def test_an_ambiguous_received_structure_is_refused(variant: str, code: str) -> None:
+    raw = _with_protocol(_protocol())
+    nfe_start, nfe_end = raw.index(b"<NFe>"), raw.index(b"</NFe>") + len(b"</NFe>")
+    if variant == "two-invoices":
+        raw = raw[:nfe_end] + raw[nfe_start:nfe_end] + raw[nfe_end:]
+    elif variant == "contradicting-amb":
+        raw = _with_protocol(_protocol(amb="1"))
+    elif variant == "duplicate-invoice-amb":
+        raw = raw.replace(
+            b"<tpAmb>2</tpAmb><dhEmi>", b"<tpAmb>2</tpAmb><tpAmb>1</tpAmb><dhEmi>", 1
+        )
+    else:
+        raw = (
+            f'<enviNFe xmlns="{NFE_NS}">'.encode()
+            + raw[nfe_start:nfe_end]
+            + b"</enviNFe>"
+        )
+    outcome: object
+    try:
+        outcome = extract(clean(), raw)
+    except UnsafeDocument as error:
+        outcome = error
+    assert isinstance(outcome, UnsafeDocument), outcome
+    assert str(outcome) == code
+
+
+@pytest.mark.parametrize(
+    ("routing", "issued", "matches"),
+    [
+        ("fake", "", True),
+        ("producao", "producao", True),
+        ("homologacao", "homologacao", True),
+        ("homologacao", "producao", False),
+        ("producao", "", False),
+        ("trial", "homologacao", False),
+    ],
+)
+def test_the_writer_dates_only_through_a_matching_routing_environment(
+    routing: str, issued: str, matches: bool
+) -> None:
+    from apps.obligations import fiscal_ingest  # noqa: PLC0415
+
+    assert hasattr(fiscal_ingest, "environment_matches")
+    assert fiscal_ingest.environment_matches(routing, issued) is matches
+    extraction = replace(
+        extract(clean(), _with_protocol(_protocol())), environment=issued
+    )
+    provenance = fiscal_ingest._provenance(
+        replace(source_context(), environment=routing),
+        None,  # type: ignore[arg-type] # unused for a full XML
+        extraction,
+    )
+    assert ("authorized_on" in provenance) is matches, provenance
+
+
+def test_an_unknown_environment_on_both_sides_proves_nothing() -> None:
+    raw = _with_protocol(_protocol(amb="9")).replace(
+        b"<tpAmb>2</tpAmb><dhEmi>", b"<tpAmb>9</tpAmb><dhEmi>", 1
+    )
+    result = extract(clean(), raw)
+    assert (
+        *_proof(result),
+        getattr(result, "environment", None),
+    ) == (
+        "desconhecida",
+        None,
+        "",
+    )
+
+
+# :709 finding 4: competing direct evidence, competing parties, calendar edges.
+
+
+def _refusal(raw: bytes) -> object:
+    try:
+        return extract(clean(), raw)
+    except UnsafeDocument as error:
+        return error
+
+
+@pytest.mark.parametrize("order", ["contradiction-first", "contradiction-last"])
+def test_competing_direct_protocols_cannot_hide_an_environment_contradiction(
+    order: str,
+) -> None:
+    agreeing = b"<protNFe>" + _protocol() + b"</protNFe>"
+    contradicting = b"<protNFe>" + _protocol(amb="1") + b"</protNFe>"
+    pair = (
+        contradicting + agreeing
+        if order == "contradiction-first"
+        else agreeing + contradicting
+    )
+    raw = _with_protocol(_protocol())
+    start = raw.index(b"<protNFe>")
+    end = raw.index(b"</protNFe>") + len(b"</protNFe>")
+    outcome = _refusal(raw[:start] + pair + raw[end:])
+    assert isinstance(outcome, UnsafeDocument), outcome
+    assert str(outcome) == "environment_mismatch"
+
+
+@pytest.mark.parametrize(
+    "recipient",
+    [
+        f"<dest><CNPJ>{CLIENT}</CNPJ></dest><dest><CNPJ>{COUNTERPART}</CNPJ></dest>",
+        f"<dest><CNPJ>{COUNTERPART}</CNPJ></dest><dest><CNPJ>{CLIENT}</CNPJ></dest>",
+        f"<dest><CNPJ>{CLIENT}</CNPJ><CPF>12345678909</CPF></dest>",
+        f"<dest><CPF>12345678909</CPF><CNPJ>{CLIENT}</CNPJ></dest>",
+    ],
+    ids=["two-dest", "two-dest-swapped", "cnpj-and-cpf", "cpf-and-cnpj"],
+)
+def test_competing_recipients_are_refused_not_chosen_by_order(recipient: str) -> None:
+    raw = nfe()
+    start = raw.index(b"<dest>")
+    end = raw.index(b"</dest>") + len(b"</dest>")
+    outcome = _refusal(raw[:start] + recipient.encode() + raw[end:])
+    assert isinstance(outcome, UnsafeDocument), outcome
+    assert str(outcome) == "ambiguous_party"
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        ("2026-09-16T08:00:00-03:00", "2026-09-20T08:00:00-03:00"),
+        ("2026-09-20T08:00:00-03:00", "2026-09-16T08:00:00-03:00"),
+    ],
+    ids=["16-20", "20-16"],
+)
+def test_conflicting_receipt_times_prove_neither_status_nor_day(
+    times: tuple[str, str],
+) -> None:
+    second = f"<dhRecbto>{times[1]}</dhRecbto>"
+    result = extract(
+        clean(), _with_protocol(_protocol(received=times[0], extra=second))
+    )
+    assert _proof(result) == ("desconhecida", None)
+
+
+def test_an_instant_converting_past_the_calendar_proves_no_day() -> None:
+    edge = _protocol(received="0001-01-01T00:30:00+03:00")
+    outcome: object
+    try:
+        outcome = extract(clean(), _with_protocol(edge))
+    except Exception as error:  # noqa: BLE001 - an uncaught overflow is the defect
+        outcome = error
+    assert not isinstance(outcome, BaseException), outcome
+    assert _proof(outcome) == ("autorizada", None)

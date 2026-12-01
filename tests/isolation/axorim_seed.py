@@ -80,6 +80,9 @@ NEW_OBLIGATION_MODELS = (
     "FiscalDocument",
     "FiscalRevision",
     "RevisionArtifact",
+    # AXRM-022 22-05 i(b): a review case and its exact originals (ruling R4).
+    "FiscalAuthorizationHold",
+    "FiscalHoldMember",
 )
 # AXR1-023: the support-grant ledger, tenant-scoped without a client column.
 NEW_TENANT_MODELS = (
@@ -1363,6 +1366,21 @@ REQUIRED_TENANT_PAIRED_PARENTS: Final = frozenset(
             "obligations_revisionartifact",
             "document_id",
             "revisionartifact_document_id_scope_fk",
+        ),
+        (
+            "obligations_fiscalauthorizationhold",
+            "revision_id",
+            "fiscalauthorizationhold_revision_id_scope_fk",
+        ),
+        (
+            "obligations_fiscalholdmember",
+            "hold_id",
+            "fiscalholdmember_hold_id_scope_fk",
+        ),
+        (
+            "obligations_fiscalholdmember",
+            "document_id",
+            "fiscalholdmember_document_id_scope_fk",
         ),
         (
             "obligations_fiscalsituationreport",

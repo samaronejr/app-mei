@@ -20,6 +20,7 @@ from apps.core.retention import RetentionClass
 from apps.core.tasks import PlatformTask, assert_no_transaction
 from apps.core.tenancy import tenant_context
 from apps.cycles.evidence import CLEAN_STATES, DocumentIntake
+from apps.cycles.intake import UploadRejected
 from apps.cycles.parsing import UnsafeDocument, parse_xml
 from apps.cycles.scanning import scan_intake
 from apps.cycles.services.exceptions import ExceptionReason
@@ -58,6 +59,8 @@ from apps.obligations.models import (
 from apps.obligations.system_ingest import ingest_system_document
 
 if TYPE_CHECKING:
+    from xml.etree.ElementTree import Element
+
     from django.db.models import QuerySet
 
     from apps.integrations.call_models import ProviderCall
@@ -299,8 +302,19 @@ def _version(value: object) -> str:
     return str(int(str(value)))
 
 
+def _row(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Refuse a repeated issue timestamp before JSON keeps only its last value.
+
+    Ruling R2: within one raw row even equal values refuse the page, before the
+    start-month filter or a summary is built. Other fields keep JSON's rules.
+    """
+    if [name for name, _ in pairs].count("data_emissao") > 1:
+        raise ValueError
+    return dict(pairs)
+
+
 def _entries(payload: bytes, collection: str) -> list[Entry]:
-    rows = json.loads(payload)
+    rows = json.loads(payload, object_pairs_hook=_row)
     if not isinstance(rows, list) or len(rows) > PAGE_SIZE:
         raise ValueError
     entries = []
@@ -358,15 +372,26 @@ def _entries(payload: bytes, collection: str) -> list[Entry]:
     return entries
 
 
+def _declared_once(event: Element, name: str) -> str:
+    """Return a CC-e event field's one value; missing or repeated binds nothing."""
+    found = event.findall(f"{{*}}{name}")
+    if len(found) != 1:
+        raise ValueError(name)
+    return (found[0].text or "").strip()
+
+
 def _correction(
     run: SyncRun, link: ClientProviderLink, entry: Entry, guard: TokenGuard
 ) -> tuple[Document | None, UUID | None, int]:
     if not entry.correction:
         return None, None, 0
     with tenant_context(run.tenant_id):
+        # Only retained, unpurged bytes satisfy the replay; an empty receipt does not.
         retained = CaptureAcquisition.objects.filter(
             stream_id=run.stream_id,
             role="xml_cce",
+            state="retida",
+            document__purged_at=None,
             revision__document__document_key=entry.key,
             sequence__gte=entry.correction,
         ).exists()
@@ -387,23 +412,32 @@ def _correction(
         guard=guard,
     )
     root = parse_xml(payload)
-    sequence = int(root.findtext(".//{*}nSeqEvento", "0"))
+    # Ruling R5: key, type and sequence come from the ONE direct event together.
+    events = root.findall("{*}infEvento") + root.findall("{*}evento/{*}infEvento")
+    if len(events) != 1:
+        raise ValueError
+    sequence = int(_declared_once(events[0], "nSeqEvento"))
     if (
-        root.findtext(".//{*}chNFe") != entry.key
-        or root.findtext(".//{*}tpEvento") != "110110"
+        _declared_once(events[0], "chNFe") != entry.key
+        or _declared_once(events[0], "tpEvento") != "110110"
         or sequence < entry.correction
     ):
         raise ValueError
-    document = ingest_system_document(
-        tenant_id=run.tenant_id,
-        client_id=run.client_id,
-        origin=AcquisitionOrigin.PROVIDER_CAPTURE,
-        receipt_ref=str(call.pk),
-        payload=payload,
-        filename="carta-correcao.xml",
-        content_type="application/xml",
-        retention_class=RetentionClass.FISCAL_EVIDENCE,
-    )
+    try:
+        document = ingest_system_document(
+            tenant_id=run.tenant_id,
+            client_id=run.client_id,
+            origin=AcquisitionOrigin.PROVIDER_CAPTURE,
+            receipt_ref=str(call.pk),
+            payload=payload,
+            filename="carta-correcao.xml",
+            content_type="application/xml",
+            retention_class=RetentionClass.FISCAL_EVIDENCE,
+        )
+    except UploadRejected as error:
+        # Bytes this client already purged or refused cannot be retained again:
+        # the page stays retryable at its cursor instead of being accounted.
+        raise ValueError(entry.key) from error
     with tenant_context(run.tenant_id):
         intake = DocumentIntake.objects.get(document=document)
     if intake.state not in CLEAN_STATES:
@@ -533,33 +567,32 @@ def _commit_page(run: SyncRun, page: PreparedPage, guard: TokenGuard) -> SyncRun
         for entry in page.entries:
             prepared = entry.fiscal
             context = prepared.context
-            fiscal = prepared.register(page.receipt_ref)
+            registration = prepared.register(page.receipt_ref)
             revision = FiscalRevision.objects.get(
-                document=fiscal,
+                document=registration.document,
                 source_namespace=context.source_namespace,
                 provider_version=context.provider_version,
             )
-            # A conflicting version was surfaced by the register. Its rejected
-            # original must never become an artifact of the established revision.
-            if not RevisionArtifact.objects.filter(
-                revision=revision, document=prepared.original
-            ).exists():
-                continue
-            retained = not prepared.extraction.summary_only
-            CaptureAcquisition.objects.get_or_create(
-                tenant_id=run.tenant_id,
-                client_id=run.client_id,
-                revision=revision,
-                role="xml_original",
-                sequence=0,
-                defaults={
-                    "stream": stream,
-                    "run": current,
-                    "state": "retida" if retained else "pendente",
-                    "document": prepared.original if retained else None,
-                    "call_id": entry.call_id if retained else None,
-                },
-            )
+            # Only an accepted original is acquired: bytes held for review of their
+            # day, offered against a stored day that stands, or in conflict never
+            # join the revision. An independently obtained correction belongs to
+            # this exact source version on every outcome, current or not (R5).
+            if registration.outcome is fiscal_ingest.Outcome.ACCEPTED:
+                retained = not prepared.extraction.summary_only
+                CaptureAcquisition.objects.get_or_create(
+                    tenant_id=run.tenant_id,
+                    client_id=run.client_id,
+                    revision=revision,
+                    role="xml_original",
+                    sequence=0,
+                    defaults={
+                        "stream": stream,
+                        "run": current,
+                        "state": "retida" if retained else "pendente",
+                        "document": prepared.original if retained else None,
+                        "call_id": entry.call_id if retained else None,
+                    },
+                )
             if entry.correction is not None:
                 RevisionArtifact.objects.get_or_create(
                     tenant_id=run.tenant_id,

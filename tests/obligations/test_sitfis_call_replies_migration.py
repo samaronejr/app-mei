@@ -14,8 +14,9 @@ from tests.obligations.test_federal_records_migration import _firm
 
 pytestmark = pytest.mark.django_db(transaction=True)
 PREVIOUS = ("obligations", "0027_sitfis_reply_record")
-# AXRM-020 is the current leaf; this test still exercises the 0028 ledger upgrade.
-CURRENT = ("obligations", "0029_fiscal_register")
+# AXRM-022 22-05 i (0030, the held authorization evidence) is the current leaf;
+# this test still exercises the 0028 ledger upgrade.
+CURRENT = ("obligations", "0030_fiscal_authorization_hold")
 
 
 def test_the_call_ledger_round_trip_and_populated_reverse_guard() -> None:

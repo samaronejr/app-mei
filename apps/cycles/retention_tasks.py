@@ -33,14 +33,19 @@ from apps.cycles.models import (
     RequestInternal,
     Review,
 )
-from apps.cycles.retention import after_years, retention_decision
+from apps.cycles.retention import (
+    RetentionDecision,
+    after_years,
+    retention_decision,
+)
 from apps.cycles.retention_records import ContentPurgeClaim
 from apps.delivery.models import OutboundMessage
-from apps.obligations.models import Document
+from apps.obligations.models import Document, FiscalHoldMember
 from apps.tenants.account_state import export_available
 from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
+HOLDS = frozenset({"legal_hold", "fiscal_review"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +258,23 @@ def _redact_private(claim: ContentPurgeClaim, now: datetime) -> None:
             raise ValueError(message)
 
 
+def _decision(candidate: Candidate, now: datetime) -> RetentionDecision:
+    """Hold an original any open fiscal review case contains (ruling R4).
+
+    Read fresh under the client lock the register also takes before admitting a
+    member; resolving one case releases the original only if no other open case
+    holds it. Everything else follows the client's retention decision.
+    """
+    if (
+        candidate.kind == "document"
+        and FiscalHoldMember.objects.filter(
+            document_id=candidate.id, hold__resolution=""
+        ).exists()
+    ):
+        return RetentionDecision(eligible=False, reason="fiscal_review")
+    return retention_decision(candidate.client_id, candidate.expires_at, now=now)
+
+
 def purge_tenant(tid: UUID, *, dry_run: bool, now: datetime) -> dict[str, int]:
     """Honor holds committed before the deletion claim and retain retry evidence."""
     assert_no_transaction()
@@ -277,9 +299,9 @@ def purge_tenant(tid: UUID, *, dry_run: bool, now: datetime) -> dict[str, int]:
             if not fresh_rows:
                 continue
             fresh = fresh_rows[0]
-            decision = retention_decision(fresh.client_id, fresh.expires_at, now=now)
+            decision = _decision(fresh, now)
             if not decision.eligible:
-                counts["held" if decision.reason == "legal_hold" else "retained"] += 1
+                counts["held" if decision.reason in HOLDS else "retained"] += 1
                 continue
             counts["eligible"] += 1
             if dry_run:

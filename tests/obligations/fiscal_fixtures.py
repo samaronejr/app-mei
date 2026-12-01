@@ -13,17 +13,27 @@ def nfe(
     total: str = "1500.25",
     state: str = "100",
 ) -> bytes:
-    """An authorized NF-e wrapper with independent issuer and recipient."""
+    """An authorized NF-e (homologação) with independent issuer and recipient."""
     return (
         '<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">'
         f'<NFe><infNFe Id="NFe{KEY}" versao="4.00">'
-        "<ide><dhEmi>2026-09-15T12:30:00-03:00</dhEmi></ide>"
+        "<ide><tpAmb>2</tpAmb><dhEmi>2026-09-15T12:30:00-03:00</dhEmi></ide>"
         f"<emit><CNPJ>{issuer}</CNPJ><xNome>Synthetic issuer</xNome></emit>"
         f"<dest><CNPJ>{recipient}</CNPJ><xNome>Synthetic recipient</xNome></dest>"
         f"<total><ICMSTot><vNF>{total}</vNF></ICMSTot></total>"
         "</infNFe></NFe>"
-        f"<protNFe><infProt><cStat>{state}</cStat></infProt></protNFe></nfeProc>"
+        # The bound protocol proves the state for this key and environment; no
+        # receipt time, so no authorization day.
+        f"<protNFe><infProt><tpAmb>2</tpAmb><chNFe>{KEY}</chNFe><cStat>{state}</cStat>"
+        "</infProt></protNFe></nfeProc>"
     ).encode()
+
+
+def dated(received: str, raw: bytes | None = None) -> bytes:
+    """The invoice whose bound protocol records one receipt time."""
+    invoice = nfe() if raw is None else raw
+    stamp = f"<dhRecbto>{received}</dhRecbto></infProt>".encode()
+    return invoice.replace(b"</infProt>", stamp, 1)
 
 
 def summary(*, total: str = "1500.25", state: str = "1") -> dict[str, str]:

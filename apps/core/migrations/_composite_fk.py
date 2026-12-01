@@ -25,13 +25,22 @@ from django.db import migrations
 POSTGRES_IDENTIFIER_LIMIT = 63
 
 
-def add_tenant_composite_fk(
+def _on_delete(action: str) -> str:
+    """CASCADE by default; RESTRICT keeps retained evidence a parent cannot remove."""
+    if action not in {"CASCADE", "RESTRICT"}:
+        msg = f"unsupported ON DELETE action {action!r}"
+        raise ValueError(msg)
+    return action
+
+
+def add_tenant_composite_fk(  # noqa: PLR0913 - keyword-only constraint parts
     *,
     table: str,
     column: str,
     parent_table: str,
     constraint: str,
     tenant_column: str = "tenant_id",
+    on_delete: str = "CASCADE",
 ) -> migrations.RunSQL:
     """Return the operation pair that adds and drops one composite tenant FK.
 
@@ -51,19 +60,20 @@ def add_tenant_composite_fk(
             f'ALTER TABLE "{table}" ADD CONSTRAINT "{constraint}" '
             f'FOREIGN KEY ("{tenant_column}", "{column}") '
             f'REFERENCES "{parent_table}" ("{tenant_column}", "id") '
-            f"ON DELETE CASCADE"
+            f"ON DELETE {_on_delete(on_delete)}"
         ),
         reverse_sql=(f'ALTER TABLE "{table}" DROP CONSTRAINT IF EXISTS "{constraint}"'),
     )
 
 
-def add_client_composite_fk(
+def add_client_composite_fk(  # noqa: PLR0913 - keyword-only constraint parts
     *,
     table: str,
     column: str,
     parent_table: str,
     constraint: str,
     scope: tuple[str, str] = ("tenant_id", "client_id"),
+    on_delete: str = "CASCADE",
 ) -> migrations.RunSQL:
     """Return the operation pair that adds and drops one composite CLIENT FK.
 
@@ -96,7 +106,7 @@ def add_client_composite_fk(
             f'ALTER TABLE "{table}" ADD CONSTRAINT "{constraint}" '
             f'FOREIGN KEY ("{tenant_column}", "{client_column}", "{column}") '
             f'REFERENCES "{parent_table}" ("{tenant_column}", "{client_column}", "id") '
-            f"ON DELETE CASCADE"
+            f"ON DELETE {_on_delete(on_delete)}"
         ),
         reverse_sql=(f'ALTER TABLE "{table}" DROP CONSTRAINT IF EXISTS "{constraint}"'),
     )

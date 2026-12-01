@@ -186,3 +186,79 @@ class RevisionArtifact(TenantScopedModel):
                 fields=["tenant", "client", "revision"], name="revisionartifact_rev_idx"
             ),
         ]
+
+
+class FiscalAuthorizationHold(TenantScopedModel):
+    """One review case for a verified day its source version never recorded.
+
+    The day is held for staff review instead of dating the revision, whose day,
+    deadline and head stay unchanged. Every exact original offered for the day is
+    a `FiscalHoldMember`, never a `RevisionArtifact`; the case-level
+    resolution releases them together, once (ruling R4). A genuinely new source
+    version establishes the day normally.
+    """
+
+    client = models.ForeignKey("clients.ClientCompany", on_delete=models.PROTECT)
+    revision = models.ForeignKey(
+        FiscalRevision, on_delete=models.PROTECT, related_name="authorization_holds"
+    )
+    offered_on = models.DateField()
+    held_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    # Empty while open; set once, when staff resolve the case.
+    resolution = models.CharField(max_length=16, blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    version = models.PositiveIntegerField(default=1)
+
+    class Meta(TenantScopedModel.Meta):
+        """At most one open case per revision."""
+
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["tenant", "client", "id"],
+                name="fiscalauthorizationhold_scope_id_uniq",
+            ),
+            models.UniqueConstraint(
+                fields=["tenant", "client", "revision"],
+                condition=models.Q(resolution=""),
+                name="fiscalauthorizationhold_one_open",
+            ),
+        ]
+
+
+class FiscalHoldMember(TenantScopedModel):
+    """An exact original retained, unaccepted, by one review case (ruling R4).
+
+    Immutable: no runtime update or delete rebinds or releases it. While its case
+    is open, the original survives an otherwise eligible purge.
+    """
+
+    client = models.ForeignKey("clients.ClientCompany", on_delete=models.PROTECT)
+    hold = models.ForeignKey(
+        FiscalAuthorizationHold, on_delete=models.PROTECT, related_name="members"
+    )
+    document = models.ForeignKey(
+        "obligations.Document",
+        on_delete=models.PROTECT,
+        related_name="fiscal_authorization_holds",
+    )
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta(TenantScopedModel.Meta):
+        """One membership per exact original and case."""
+
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["tenant", "client", "id"],
+                name="fiscalholdmember_scope_id_uniq",
+            ),
+            models.UniqueConstraint(
+                fields=["tenant", "client", "hold", "document"],
+                name="fiscalholdmember_original_uniq",
+            ),
+        ]

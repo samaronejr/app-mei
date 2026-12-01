@@ -431,27 +431,146 @@ FISCAL_RECEIPT_SCOPE_LINES: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "apps/cycles/extraction/v2.py",
-        'info = root if root.tag == f"{NFE}infNFe" else root.find(f".//{NFE}infNFe")',
-        1,
-        "Locates the information element in received full XML." + FISCAL_RECEIPT_ONLY,
-    ),
-    (
-        "apps/cycles/extraction/v2.py",
-        "if info is not None and root.tag.startswith(NFE):",
-        1,
-        "Checks the namespace of received full XML." + FISCAL_RECEIPT_ONLY,
-    ),
-    (
-        "apps/cycles/extraction/v2.py",
         'if not identifier.startswith("NFe"):',
         1,
         "Validates the received identity prefix." + FISCAL_RECEIPT_ONLY,
     ),
     (
         "apps/cycles/extraction/v2.py",
-        '_text(root, f".//{NFE}infProt/{NFE}cStat"), "desconhecida"',
+        'for node in invoice.findall(f"{NFE}ide/{NFE}tpAmb")',
         1,
-        "Reads the protocol status already present in received XML."
+        "Collects every environment the received invoice declares."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        '+ [amb for protocol in protocols for amb in protocol.findall(f"{NFE}tpAmb")]',
+        1,
+        "Adds every direct protocol's environment to refuse a contradiction."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'if len(protocol.findall(f"{NFE}dhRecbto")) > 1:',
+        1,
+        "Treats a repeated receipt time of the bound protocol as no proof."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'nodes = invoice.findall(f"{NFE}{party}")',
+        1,
+        "Reads the received invoice's issuer or recipient nodes to refuse a duplicate."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'for node in found.findall(f"{NFE}CNPJ") + found.findall(f"{NFE}CPF")',
+        1,
+        "Reads each party's identifiers to refuse competing ones."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'return _single(invoice, f"{NFE}ide/{NFE}tpAmb") or ""',
+        1,
+        "Reads the one environment the received invoice was issued in."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'status = _single(protocol, f"{NFE}cStat")',
+        1,
+        "Reads the bound protocol's one status." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        '_single(protocol, f"{NFE}chNFe") != key',
+        1,
+        "Attributes the bound protocol to this key before it speaks."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'or _single(protocol, f"{NFE}tpAmb") != invoice_amb',
+        1,
+        "Requires the bound protocol's environment to agree with the invoice."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'instant = datetime.fromisoformat(_single(protocol, f"{NFE}dhRecbto") or "")',
+        1,
+        "Reads the bound protocol's one receipt time." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/obligations/fiscal_ingest.py",
+        'extraction.family == "nfe"',
+        1,
+        "Requires a received full invoice to prove a real target's environment."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        "if not root.tag.startswith(NFE):",
+        1,
+        "Recognizes a received invoice by its namespace." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'invoices = len(list(root.iter(f"{NFE}infNFe")))',
+        1,
+        "Counts the invoices in a received XML; one is required." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'if root.tag == f"{NFE}infNFe":',
+        1,
+        "Accepts a received bare information node." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'if root.tag == f"{NFE}NFe":',
+        1,
+        "Accepts a received bare invoice." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'info = root.find(f"{NFE}infNFe")',
+        1,
+        "Binds a bare received invoice's information node." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'elif root.tag == f"{NFE}nfeProc":',
+        1,
+        "Accepts a received processed invoice." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'info = root.find(f"{NFE}NFe/{NFE}infNFe")',
+        1,
+        "Binds the processed invoice's direct information node." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'protocols = root.findall(f"{NFE}protNFe/{NFE}infProt")',
+        1,
+        "Binds only the direct protocol of a received processed invoice."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'if name == "issue_date" and namespace == NFE:',
+        1,
+        "Sends a received invoice's issue dates through one cardinality check."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/extraction/v2.py",
+        'for node in info.findall("/".join(NFE + part for part in path.split("/")))',
+        1,
+        "Counts every direct issue declaration of a received invoice."
         + FISCAL_RECEIPT_ONLY,
     ),
     (

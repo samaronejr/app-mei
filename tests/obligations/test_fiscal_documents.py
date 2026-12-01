@@ -1,9 +1,10 @@
 """AXRM-020 acceptance through the real vault, scanner and PostgreSQL policies."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -38,6 +39,7 @@ from tests.obligations.fiscal_fixtures import (
     CLIENT,
     COUNTERPART,
     KEY,
+    dated,
     nfe,
     nfse,
     summary,
@@ -47,6 +49,8 @@ from tests.portal.request_fixtures import PortalSetup
 
 if TYPE_CHECKING:
     from apps.accounts.models import User
+    from apps.obligations.fiscal_ingest import PreparedFiscalDocument
+    from apps.obligations.models import FiscalAuthorizationHold
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -100,7 +104,7 @@ def ingest(setup: PortalSetup, **options: object) -> object:
             source_namespace=cast(
                 "str", options.get("source_namespace", "focus:nfe_recebidas")
             ),
-            environment="fake",
+            environment=cast("str", options.get("environment", "fake")),
             client_role=cast("str", options.get("client_role", "destinatario")),
             receipt_ref=f"fake-call-{version}",
             payload_bytes=cast("bytes | None", options.get("payload")),
@@ -123,6 +127,11 @@ def ingest(setup: PortalSetup, **options: object) -> object:
                 "datetime | None", options.get("source_effective_at")
             ),
         )
+
+
+def _identity(result: object) -> FiscalDocument:
+    """The registered identity, whether returned bare or inside a registration."""
+    return cast("FiscalDocument", getattr(result, "document", result))
 
 
 def document(setup: PortalSetup) -> FiscalDocument:
@@ -629,7 +638,7 @@ def test_unknown_layout_keeps_note_and_unconfirmed_role_for_review(
             actor=None,
         )
     assert result is not None
-    assert result.role_verification == "unconfirmed"
+    assert _identity(result).role_verification == "unconfirmed"
     with tenant_context(setup.graph.tenant.pk):
         note = ExtractedField.objects.get(name="layout_note")
         assert (note.value, note.extractor_version) == ("layout nao reconhecido", "2")
@@ -658,12 +667,12 @@ def test_national_ingest_projects_only_stated_iss_values(setup: PortalSetup) -> 
             actor=None,
         )
     assert result is not None
-    assert result.role_verification == "confirmed"
-    assert result.total == Decimal("800.00")
-    assert result.iss_stated == Decimal("12.34")
-    assert result.iss_withheld_flag is True
-    assert result.iss_withheld_amount == Decimal("12.34")
-    assert result.municipality_incidence == "3303302"
+    assert _identity(result).role_verification == "confirmed"
+    assert _identity(result).total == Decimal("800.00")
+    assert _identity(result).iss_stated == Decimal("12.34")
+    assert _identity(result).iss_withheld_flag is True
+    assert _identity(result).iss_withheld_amount == Decimal("12.34")
+    assert _identity(result).municipality_incidence == "3303302"
 
 
 def test_client_upload_keeps_visible_portal_row_separate_from_capture(
@@ -727,9 +736,9 @@ def test_versions_are_ordered_within_their_source_namespace(
             actor=setup.graph.actor,
         )
     assert imported is not None
-    assert imported.role_verification == "confirmed"
-    assert revision_of(imported).source_namespace == "staff:manual"
-    head = imported.current_revision_id
+    assert _identity(imported).role_verification == "confirmed"
+    assert revision_of(_identity(imported)).source_namespace == "staff:manual"
+    head = _identity(imported).current_revision_id
     ingest(setup, version=9, head_summary=summary(total="100.00"), binding=binding)
     current = document(setup)
     assert current.current_revision_id == head
@@ -906,3 +915,379 @@ def test_same_provider_version_cannot_change_lifecycle_semantics(
         assert CycleException.objects.filter(
             reason_code="incidente_consistencia_fiscal"
         ).exists()
+
+
+# 22-05 i (ruling R1): proved semantics keep the golden digest; a weak protocol is a
+# separate control; a real routing target needs the invoice's own environment.
+
+WEAK_PROTOCOL = b"<infProt><cStat>100</cStat></infProt>"
+
+
+def test_a_weak_protocol_is_a_separate_unproved_digest(
+    setup: PortalSetup, binding: ClientProviderLink
+) -> None:
+    raw = nfe()
+    start = raw.index(b"<infProt>")
+    end = raw.index(b"</infProt>") + len(b"</infProt>")
+    ingest(setup, payload=raw[:start] + WEAK_PROTOCOL + raw[end:], binding=binding)
+    current = document(setup)
+    assert current.fiscal_state == "desconhecida"
+    digest = revision_of(current).semantic_digest
+    assert (digest[:8], digest[-5:]) == ("aa5f7f6f", "c22c4"), digest
+
+
+@pytest.mark.parametrize(
+    ("routing", "accepted"), [("producao", False), ("homologacao", True)]
+)
+def test_the_shared_writer_requires_the_invoice_environment_of_a_real_target(
+    setup: PortalSetup, routing: str, accepted: bool
+) -> None:
+    from apps.cycles.parsing import UnsafeDocument  # noqa: PLC0415
+
+    outcome: object
+    try:
+        outcome = ingest(
+            setup,
+            payload=dated(DAY_16),
+            source="importacao_equipe",
+            provider="",
+            source_namespace="equipe:nfe_recebidas",
+            environment=routing,
+        )
+    except UnsafeDocument as error:
+        outcome = error
+    with tenant_context(setup.graph.tenant.pk):
+        stored = list(FiscalDocument.objects.all())
+    if accepted:
+        assert len(stored) == 1, outcome
+        assert revision_of(document(setup)).provenance.get("authorized_on") == (
+            "2026-09-16"
+        )
+    else:
+        assert isinstance(outcome, UnsafeDocument), outcome
+        assert str(outcome) == "environment_mismatch"
+        assert stored == []
+
+
+# 22-05 i, blocker 3 (ruling R2): offers at the same immutable source version.
+
+DAY_16 = "2026-09-16T08:00:00-03:00"
+DAY_20 = "2026-09-20T08:00:00-03:00"
+
+
+def _originals(setup: PortalSetup) -> list[tuple[str, object]]:
+    with tenant_context(setup.graph.tenant.pk):
+        return sorted(
+            RevisionArtifact.objects.values_list("role", "document_id"), key=str
+        )
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), [(DAY_16, DAY_20), (DAY_20, DAY_16)], ids=["16-20", "20-16"]
+)
+def test_two_verified_days_at_one_version_take_the_incident_path(
+    setup: PortalSetup, binding: ClientProviderLink, first: str, second: str
+) -> None:
+    ingest(setup, payload=dated(first), binding=binding)
+    stored = document(setup)
+    kept_revision = stored.current_revision_id
+    kept_day = revision_of(stored).provenance.get("authorized_on")
+    assert kept_day is not None
+    originals = _originals(setup)
+    ingest(setup, payload=dated(second), binding=binding)
+    after = document(setup)
+    assert after.current_revision_id == kept_revision
+    assert revision_of(after).provenance.get("authorized_on") == kept_day
+    assert _originals(setup) == originals
+    assert after.fiscal_state == "incerta"
+    with tenant_context(setup.graph.tenant.pk):
+        assert CycleException.objects.filter(
+            reason_code="incidente_consistencia_fiscal"
+        ).exists()
+
+
+def test_a_missing_day_never_erases_or_replaces_a_verified_one(
+    setup: PortalSetup, binding: ClientProviderLink
+) -> None:
+    ingest(setup, payload=dated(DAY_16), binding=binding)
+    originals = _originals(setup)
+    ingest(setup, payload=nfe(), binding=binding)
+    after = document(setup)
+    assert revision_of(after).provenance.get("authorized_on") == "2026-09-16"
+    assert _originals(setup) == originals
+    assert after.fiscal_state == "autorizada"
+
+
+def test_the_same_local_day_at_another_offset_is_compatible_evidence(
+    setup: PortalSetup, binding: ClientProviderLink
+) -> None:
+    ingest(setup, payload=dated(DAY_16), binding=binding)
+    ingest(setup, payload=dated("2026-09-16T11:00:00+00:00"), binding=binding)
+    after = document(setup)
+    assert revision_of(after).provenance.get("authorized_on") == "2026-09-16"
+    assert after.fiscal_state == "autorizada"
+    with tenant_context(setup.graph.tenant.pk):
+        assert not CycleException.objects.filter(
+            reason_code="incidente_consistencia_fiscal"
+        ).exists()
+
+
+# 22-05 i(b), rulings R3/R4: a day offered where none was recorded is held.
+
+STAFF = {
+    "source": "importacao_equipe",
+    "provider": "",
+    "source_namespace": "equipe:nfe_recebidas",
+    "version": 1,
+}
+
+
+def _staff(setup: PortalSetup, payload: bytes) -> object:
+    return ingest(setup, payload=payload, **STAFF)
+
+
+def _outcome(registration: object) -> str:
+    """The registration's outcome; an identity without one never reports held."""
+    assert hasattr(registration, "outcome"), registration
+    return str(registration.outcome)
+
+
+def _holds(setup: PortalSetup) -> list[Any]:
+    from apps.obligations import models as obligation_models  # noqa: PLC0415
+
+    assert hasattr(obligation_models, "FiscalAuthorizationHold")
+    with tenant_context(setup.graph.tenant.pk):
+        return list(
+            obligation_models.FiscalAuthorizationHold.objects.order_by("created_at")
+        )
+
+
+def _retained_events(setup: PortalSetup) -> int:
+    from apps.audit.models import Event  # noqa: PLC0415
+
+    with tenant_context(setup.graph.tenant.pk):
+        return Event.objects.filter(
+            action="fiscal.authorization_evidence_retained"
+        ).count()
+
+
+def test_a_verified_day_where_none_was_recorded_is_held_never_linked(
+    setup: PortalSetup,
+) -> None:
+    _staff(setup, nfe())
+    before = document(setup)
+    originals = _originals(setup)
+    registration = _staff(setup, dated(DAY_16))
+    assert _originals(setup) == originals
+    assert _outcome(registration) == "held"
+    after = document(setup)
+    assert after.current_revision_id == before.current_revision_id
+    assert "authorized_on" not in revision_of(after).provenance
+    assert after.fiscal_state == before.fiscal_state
+    assert _originals(setup) == originals
+    [hold] = _holds(setup)
+    assert (hold.revision_id, str(hold.offered_on), hold.resolution) == (
+        before.current_revision_id,
+        "2026-09-16",
+        "",
+    )
+    assert hold.held_by_id == setup.graph.actor.pk
+    with tenant_context(setup.graph.tenant.pk):
+        [original] = hold.members.values_list("document_id", flat=True)
+        assert not RevisionArtifact.objects.filter(document_id=original).exists()
+    assert _retained_events(setup) == 1
+
+
+def _prepared(setup: PortalSetup, payload: bytes) -> "PreparedFiscalDocument":
+    """Scan one staff original once; registering it again is an exact retry."""
+    from apps.obligations import fiscal_ingest  # noqa: PLC0415
+
+    context = fiscal_ingest.FiscalSource(
+        tenant_id=setup.graph.tenant.pk,
+        client_id=setup.graph.client.pk,
+        source="importacao_equipe",
+        provider="",
+        provider_version="1",
+        environment="fake",
+        client_role="destinatario",
+        source_namespace="equipe:nfe_recebidas",
+        receipt_ref="",
+        actor=setup.graph.actor,
+        capture_binding_id=None,
+    )
+    with patch(
+        "apps.obligations.fiscal_ingest.scanner_from_settings",
+        return_value=FakeScanner(),
+    ):
+        prepared = fiscal_ingest.prepare_fiscal_document(
+            context, payload_bytes=payload, summary=None
+        )
+    assert prepared is not None
+    return prepared
+
+
+def _register(setup: PortalSetup, prepared: "PreparedFiscalDocument") -> object:
+    with tenant_context(setup.graph.tenant.pk):
+        return prepared.register("")
+
+
+def test_each_held_original_is_indexed_once_against_one_open_hold(
+    setup: PortalSetup,
+) -> None:
+    """R4: A opens the case; B (same day) and its exact retry join it once."""
+    _staff(setup, nfe())
+    before = document(setup)
+    originals = _originals(setup)
+    _staff(setup, dated(DAY_16))
+    other = _prepared(setup, dated("2026-09-16T09:00:00-03:00"))
+    assert _outcome(_register(setup, other)) == "held"
+    assert _outcome(_register(setup, other)) == "held"
+    [hold] = _holds(setup)
+    with tenant_context(setup.graph.tenant.pk):
+        members = list(hold.members.values_list("document_id", flat=True))
+    assert len(members) == len(set(members)) == 2
+    assert other.original.pk in members
+    assert _retained_events(setup) == 2
+    assert _originals(setup) == originals
+    assert document(setup).current_revision_id == before.current_revision_id
+    with tenant_context(setup.graph.tenant.pk):
+        assert not RevisionArtifact.objects.filter(document=other.original).exists()
+
+
+def test_a_pending_day_then_another_day_is_an_incident_not_a_second_claim(
+    setup: PortalSetup,
+) -> None:
+    _staff(setup, nfe())
+    originals = _originals(setup)
+    _staff(setup, dated(DAY_16))
+    conflicting = _staff(setup, dated(DAY_20))
+    assert _outcome(conflicting) == "conflict"
+    assert [str(hold.offered_on) for hold in _holds(setup)] == ["2026-09-16"]
+    assert _originals(setup) == originals
+    assert document(setup).fiscal_state == "incerta"
+    assert _retained_events(setup) == 1
+
+
+def test_a_staff_head_move_keeps_the_identity_s_first_acquisition(
+    setup: PortalSetup,
+) -> None:
+    """22-05 REJECT finding 1: source/provider record the FIRST acquisition only."""
+    ingest(setup, payload=nfe(), version=12)
+    first = document(setup)
+    assert (first.source, first.provider) == ("captura", "focus")
+    ingest(
+        setup,
+        payload=nfe(total="1600.00"),
+        version=12,
+        source="importacao_equipe",
+        provider="",
+        source_namespace="staff:manual",
+    )
+    current = document(setup)
+    assert current.current_revision_id != first.current_revision_id
+    assert revision_of(current).source_namespace == "staff:manual"
+    assert (current.source, current.provider) == ("captura", "focus")
+
+
+# 22-05 i review :709 finding 1: a hold is retained evidence for the real roles.
+
+HOLD_TABLE = "obligations_fiscalauthorizationhold"
+MEMBER_TABLE = "obligations_fiscalholdmember"
+
+
+def _held(setup: PortalSetup) -> "FiscalAuthorizationHold":
+    _staff(setup, nfe())
+    _staff(setup, dated(DAY_16))
+    holds = _holds(setup)
+    assert len(holds) == 1, holds
+    return cast("FiscalAuthorizationHold", holds[0])
+
+
+def _refused(statement: Callable[[], object]) -> BaseException | None:
+    from django.db import DatabaseError, transaction  # noqa: PLC0415
+
+    try:
+        with transaction.atomic():
+            statement()
+    except DatabaseError as error:
+        return error
+    return None
+
+
+def test_the_runtime_role_can_resolve_a_hold_but_never_delete_or_rebind_it(
+    setup: PortalSetup,
+) -> None:
+    from django.db import connection  # noqa: PLC0415
+
+    hold = _held(setup)
+    model = type(hold)
+    with tenant_context(setup.graph.tenant.pk):
+        rows = model.objects.filter(pk=hold.pk)
+        assert _refused(rows.delete) is not None
+        assert _refused(lambda: rows.update(offered_on=hold.offered_on)) is not None
+        assert _refused(lambda: rows.update(resolution="revisada")) is None
+        assert rows.exists()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT has_table_privilege('app_runtime', %s, 'DELETE'),"
+            " has_table_privilege('app_runtime', %s, 'TRUNCATE'),"
+            " has_column_privilege('app_runtime', %s, 'offered_on', 'UPDATE'),"
+            " has_column_privilege('app_runtime', %s, 'revision_id', 'UPDATE'),"
+            " has_column_privilege('app_runtime', %s, 'resolution', 'UPDATE')",
+            [HOLD_TABLE] * 5,
+        )
+        assert cursor.fetchone() == (False, False, False, False, True)
+        cursor.execute(
+            "SELECT has_table_privilege('app_runtime', %s, 'UPDATE'),"
+            " has_table_privilege('app_runtime', %s, 'DELETE'),"
+            " has_table_privilege('app_runtime', %s, 'TRUNCATE')",
+            [MEMBER_TABLE] * 3,
+        )
+        assert cursor.fetchone() == (False, False, False)
+        cursor.execute(
+            "SELECT conname, confdeltype FROM pg_constraint"
+            " WHERE conrelid IN (%s::regclass, %s::regclass) AND contype = 'f'"
+            " AND (conname LIKE 'fiscalauthorizationhold%%'"
+            " OR conname LIKE 'fiscalholdmember%%')",
+            [HOLD_TABLE, MEMBER_TABLE],
+        )
+        assert dict(cursor.fetchall()) == {
+            "fiscalauthorizationhold_client_pair_fk": "r",
+            "fiscalauthorizationhold_revision_id_scope_fk": "r",
+            "fiscalholdmember_client_pair_fk": "r",
+            "fiscalholdmember_hold_id_scope_fk": "r",
+            "fiscalholdmember_document_id_scope_fk": "r",
+        }
+
+
+def test_a_held_original_survives_a_parent_cleanup_and_a_reverse_of_0030(
+    setup: PortalSetup,
+) -> None:
+    from django.db import connection  # noqa: PLC0415
+    from django.db.migrations.exceptions import IrreversibleError  # noqa: PLC0415
+    from django.db.migrations.executor import MigrationExecutor  # noqa: PLC0415
+    from django.db.migrations.recorder import MigrationRecorder  # noqa: PLC0415
+
+    from tests.integrations.test_migration_rollback import _as_migrator  # noqa: PLC0415
+
+    hold = _held(setup)
+    with tenant_context(setup.graph.tenant.pk):
+        held = hold.members.get().document_id
+    current = ("obligations", "0030_fiscal_authorization_hold")
+    with _as_migrator():
+        refused = _refused(
+            lambda: connection.cursor().execute(
+                "DELETE FROM obligations_document WHERE id = %s", [held]
+            )
+        )
+        assert refused is not None, "deleting a held original must be refused"
+        outcome: object
+        try:
+            outcome = MigrationExecutor(connection).migrate(
+                [("obligations", "0029_fiscal_register")]
+            )
+        except IrreversibleError as error:
+            outcome = error
+        assert isinstance(outcome, IrreversibleError), outcome
+        assert current in MigrationRecorder(connection).applied_migrations()
+    assert [row.pk for row in _holds(setup)] == [hold.pk]
