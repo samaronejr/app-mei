@@ -40,6 +40,8 @@ visibility boundary.
 """
 
 import hashlib
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Final
 from uuid import UUID
@@ -91,8 +93,21 @@ class UploadMissing(Exception):  # noqa: N818 - domain vocabulary
     """No file arrived with the request."""
 
 
+TYPE_REFUSED: Final = "tipo_nao_aceito"
+THREAT_REFUSED: Final = "ameaca"
+PURGED_REFUSED: Final = "removido"
+
+
 class UploadRejected(Exception):  # noqa: N818 - domain vocabulary
-    """The bytes are not an accepted type (or match a refused document); not linked."""
+    """The bytes are not an accepted type (or match a refused document); not linked.
+
+    `reason` says which: a refused type, a known threat, or bytes already purged.
+    """
+
+    def __init__(self, reason: str = TYPE_REFUSED) -> None:
+        """Keep why the bytes were refused for the caller's wording."""
+        super().__init__(reason)
+        self.reason = reason
 
 
 class UploadScannerOff(Exception):  # noqa: N818 - domain vocabulary
@@ -218,45 +233,63 @@ def document_for(  # noqa: PLR0913 - keyword-only: every value is verified conte
     payload: bytes,
     digest: str,
     obligation_id: UUID | str | None = None,
+    admit: Callable[[], object] | None = None,
 ) -> tuple[Document, bool]:
     """Return (document, relinked), or raise `UploadRejected` for refused bytes.
 
-    Bytes are reused only inside one client AND one visibility (AXRM-012): a client
-    upload of bytes the firm or a provider already holds privately is a separate,
-    visible row, never the hidden one.
+    Bytes are reused only inside one client AND one visibility (AXRM-012), and one
+    obligation: the same key as `document_tenant_client_sha256_uniq`, NULLs equal
+    (ruling R7). A client upload of bytes the firm or a provider already holds
+    privately is a separate, visible row, never the hidden one. A trusted `admit`
+    runs first inside the transaction that saves or reuses the original (ruling R2):
+    if it refuses, nothing is stored.
     """
     documents = Document.objects.filter(
         client=client, portal_visible=source.portal_visible
     )
-    document = documents.filter(sha256=digest).first()
-    if document is None:
-        try:
-            document, intake = _store(
-                tenant=tenant,
-                client=client,
-                source=source,
-                upload=upload,
-                payload=payload,
-                digest=digest,
-                obligation_id=obligation_id,
-            )
-        except IntegrityError as error:
-            if _constraint(error) != SHA256_CONSTRAINT:
-                raise
-            # The same bytes stored by a concurrent upload of this client: reuse it.
-            document = documents.get(sha256=digest)
-        else:
-            if intake.state == IntakeState.REJECTED_TYPE:
-                # Committed with the caller's transaction: the refused original and
-                # its intake are the record. No link, no submission event.
-                raise UploadRejected
-            return document, False
+    documents = (
+        documents.filter(obligation__isnull=True)
+        if obligation_id is None
+        else documents.filter(obligation_id=obligation_id)
+    )
+    stored: DocumentIntake | None = None
+    with transaction.atomic() if admit is not None else nullcontext():
+        if admit is not None:
+            admit()
+        document = documents.filter(sha256=digest).first()
+        if document is None:
+            try:
+                document, stored = _store(
+                    tenant=tenant,
+                    client=client,
+                    source=source,
+                    upload=upload,
+                    payload=payload,
+                    digest=digest,
+                    obligation_id=obligation_id,
+                )
+            except IntegrityError as error:
+                if _constraint(error) != SHA256_CONSTRAINT:
+                    raise
+                # The same bytes stored by a concurrent upload of this scope: reuse it.
+                document = documents.get(sha256=digest)
+    if stored is not None:
+        if stored.state == IntakeState.REJECTED_TYPE:
+            # Committed before reporting: the refused original and its intake are
+            # the record. No link, no submission event.
+            raise UploadRejected(TYPE_REFUSED)
+        return document, False
     if document.purged_at is not None:
-        raise UploadRejected
-    if DocumentIntake.objects.filter(
-        document=document, state__in=REJECTED_STATES
-    ).exists():
-        raise UploadRejected
+        raise UploadRejected(PURGED_REFUSED)
+    refused = (
+        DocumentIntake.objects.filter(document=document, state__in=REJECTED_STATES)
+        .values_list("state", flat=True)
+        .first()
+    )
+    if refused is not None:
+        raise UploadRejected(
+            THREAT_REFUSED if refused == IntakeState.REJECTED_MALWARE else TYPE_REFUSED
+        )
     return document, True
 
 
@@ -404,6 +437,7 @@ def staff_upload(  # noqa: PLR0913 - human context plus the two AXRM-012 source 
     client: ClientCompany,
     portal_visible: bool = False,
     acquisition_origin: str = AcquisitionOrigin.UPLOAD_STAFF,
+    admit: Callable[[], object] | None = None,
 ) -> tuple[Document, bool]:
     """Quarantine firm-side evidence under its human uploader, never as a submission.
 
@@ -412,7 +446,8 @@ def staff_upload(  # noqa: PLR0913 - human context plus the two AXRM-012 source 
     client only through an approved publication, so a caller must opt in to
     `portal_visible=True`. Only the staff origin is accepted here; portal uploads and
     provider acquisitions have their own entry points. The caller checks the
-    capability its own action requires.
+    capability its own action requires, or passes `admit` to decide it where the
+    original is saved.
     """
     visible_client = load_visible_client(actor, client.pk, tenant_id=tenant.pk)
     require_scanner(tenant)
@@ -433,4 +468,5 @@ def staff_upload(  # noqa: PLR0913 - human context plus the two AXRM-012 source 
         upload=upload,
         payload=payload,
         digest=digest,
+        admit=admit,
     )
