@@ -39,6 +39,7 @@ from apps.integrations.serpro.adapter import (
     build_request,
 )
 from apps.integrations.serpro.broker_handoff import store_procurador
+from apps.integrations.serpro.denials import DenialCause
 from apps.integrations.serpro.models import ACTIVE_STATES, FirmIntegrationIssue
 from apps.integrations.serpro.registration import (
     MANAGE,
@@ -198,7 +199,13 @@ def submit_termo(
     # A success without one is left `enviado` for the daily sweep to own.
     token = adapter.termo
     if result.state != CallState.SUCCESS or token is None:
-        if result.state in {CallState.DENIED, CallState.FAILED}:
+        # Only the termo's own 403 refuses it (A6). A platform 403 opens the firm
+        # issue through the firm-call hook; an unknown or provider one leaves the
+        # submission unsettled for the daily sweep. Neither displaces the head.
+        if (
+            result.state == CallState.FAILED
+            or result.denial_cause == DenialCause.TERMO_ESCRITORIO
+        ):
             with tenant_context(tenant_id):
                 FirmAuthorization.objects.create(
                     tenant_id=tenant_id,

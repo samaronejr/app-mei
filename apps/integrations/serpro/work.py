@@ -334,7 +334,7 @@ def own_firm_result(call: FirmProviderCall) -> None:
         reason = UNCERTAIN
     elif call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
         reason = AUTH_FAILED
-    elif call.provider_code == "AcessoNegado-ICGERENCIADOR-016":
+    elif call.provider_code in FIRM_DENIAL_CODES:
         reason = PROC_MISSING
     if not reason:
         return
