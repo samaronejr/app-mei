@@ -26,7 +26,8 @@ from apps.cycles.models import Exception as CycleException
 from apps.integrations.authority import head_record, revoke_authority
 from apps.integrations.call_contracts import Claim
 from apps.integrations.call_models import CallState
-from apps.integrations.models import IntegrationIssue
+from apps.integrations.models import IntegrationIssue, ProviderConnection
+from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
 from apps.integrations.serpro.models import ACTIVE_STATES, FirmIntegrationIssue
 from apps.obligations.models import (
     Document,
@@ -49,6 +50,7 @@ from tests.integrations.sitfis_support import (
     protocol_reply,
     report_reply,
     sitfis,
+    termo_reply,
     world,
 )
 
@@ -779,3 +781,51 @@ def test_a_firm_refusal_stays_the_firms_after_its_block_clears_and_authority_end
     with tenant_context(world.tenant_id):
         outcome = FederalConsultation.objects.get(pk=report.consultation_id).outcome
     assert (report.state, outcome) == ("falha", "falha")
+
+
+def _replace_termo(world: World) -> None:
+    """The firm sends a newer signed termo, and SERPRO accepts it."""
+    termo = world.termo
+    world.script(termo_reply())
+    with tenant_context(world.tenant_id):
+        version = ProviderConnection.objects.get(pk=termo.connection.pk).version
+    accepted = submit_termo(
+        termo.actor,
+        world.tenant_id,
+        TermoSubmission(
+            termo.connection.pk,
+            termo.document.pk,
+            version,
+            termo.parties,
+            world.gateway.origin,
+        ),
+    )
+    assert accepted.state == "sucesso"
+
+
+def test_a_403_applied_after_the_firm_replaced_its_termo_reopens_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given SERPRO refuses a report's protocol with a firm-termo code (054), and
+    # the firm replaces its termo after that refusal is finalized, before the
+    # report applies it (AXRM-045 core-b).
+    termo_054 = "AcessoNegado-ICGERENCIADOR-054"
+    real = import_module("apps.integrations.call_protocol").perform
+
+    def replaced_after(ticket: Claim, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        result = real(ticket, *args, **kwargs)
+        _replace_termo(world)
+        return result
+
+    monkeypatch.setattr(sitfis(), "perform", replaced_after)
+    world.script(denied_403(termo_054))
+    report = world.advance(world.request())
+    [call] = world.calls("SP-SIT-P")
+    assert (call.state, call.provider_code) == (CallState.DENIED, termo_054)
+    # Then the report ends as the firm's failure, and applying the refusal opens
+    # no firm work again: the replaced termo holds.
+    with tenant_context(world.tenant_id):
+        reopened = FirmIntegrationIssue.objects.filter(
+            reason="autorizacao_procurador_ausente", state__in=ACTIVE_STATES
+        ).exists()
+    assert (report.state, reopened) == ("falha", False)

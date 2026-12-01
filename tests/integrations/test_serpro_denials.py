@@ -4590,3 +4590,141 @@ def test_the_panel_reads_the_present_once_however_many_refusals_it_lists(
         history(world, rows[0])
     # Then it reads the present with the same queries, not once per row.
     assert len(more) == len(few)
+
+
+# 45-core-b: a SERPRO 403 is owned once, in the transaction that records its result
+# (review :139-140; ledger option A). The post-call hook, a redelivery and every
+# later settlement only read its cause, so a worker stopped right after finalizing
+# has already owned it, and nothing written afterwards undoes a staff repair.
+OWNED_403: Final = [
+    pytest.param(TERMO_020, id="firm-termo"),
+    pytest.param(C22, id="client-procuracao"),
+]
+REPAIRED: Final[tuple[str, str, list[list[str]]]] = ("ativa", "", [])
+
+
+def _owners(world: World) -> tuple[str, str, list[list[str]]]:
+    """The client's PAGTOWEB head (status, citing call) and open firm-issue refs."""
+    with tenant_context(world.termo.tenant.pk):
+        head = head_record(world.termo.client.pk, "pagtoweb")
+        assert head is not None
+        refs = FirmIntegrationIssue.objects.filter(
+            reason="autorizacao_procurador_ausente", state__in=ACTIVE_STATES
+        ).values_list("evidence_refs", flat=True)
+        return str(head.status), head.source_call_ref, list(refs)
+
+
+def _owned_by(code: str, call: ProviderCall) -> tuple[str, str, list[list[str]]]:
+    """What owning this 403 leaves: the firm issue citing it, or the client absent."""
+    if code == TERMO_020:
+        return "ativa", "", [[str(call.pk)]]
+    return "ausente_detectada", str(call.pk), []
+
+
+def _repair(world: World, code: str) -> None:
+    """Staff repair what the 403 named, as it reads now.
+
+    A newer accepted termo; or, once the client's 00004 reads absent, 00004
+    declared and verified again (one still in force needs no repair).
+    """
+    if code == TERMO_020:
+        _termo(world, support.termo_reply())
+    elif _owners(world)[0] == "ausente_detectada":
+        _declare(world)
+        _verify(world)
+
+
+def _das(world: World) -> FederalPayment:
+    """One DAS payment found by a successful consultation."""
+    world.script(page([support.item("DAS000000000045")]))
+    world.consult()
+    with tenant_context(world.termo.tenant.pk):
+        return FederalPayment.objects.get()
+
+
+@DB
+@pytest.mark.parametrize("code", OWNED_403)
+def test_a_receipt_403_is_owned_by_the_transaction_that_finalizes_it(
+    world: World, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # Given a DAS receipt SERPRO refuses with this code, whose worker stops right
+    # after the refusal is finalized, before its post-call hook runs.
+    das = _das(world)
+    work = import_module("apps.integrations.serpro.work")
+
+    def stop(*_args: object) -> None:
+        raise SystemExit
+
+    world.script(denied(code=code))
+    with monkeypatch.context() as patch:
+        patch.setattr(work, "own_client_result", stop)
+        with pytest.raises(SystemExit):
+            payments.emit_payment_receipt(
+                world.termo.tenant.pk, das.pk, world.termo.actor.pk
+            )
+    with tenant_context(world.termo.tenant.pk):
+        call = ProviderCall.objects.get(operation="SP-COMP")
+    assert (call.state, call.billed, call.provider_code) == ("negada", "sim", code)
+    # Then the 403 was owned with that finalization ...
+    assert _owners(world) == _owned_by(code, call)
+    # ... so the next consultation is refused before any byte.
+    sent = len(world.sent())
+    world.script(page([]))
+    world.consult(nonce="consulta-2")
+    assert len(world.sent()) == sent
+
+
+@DB
+@pytest.mark.parametrize("code", OWNED_403)
+def test_a_repair_before_the_post_call_hook_stays_repaired(
+    world: World, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # Given a DAS receipt SERPRO refuses with this code, and staff repair what it
+    # named after the refusal is finalized, before the worker's post-call hook.
+    das = _das(world)
+    tenant, actor = world.termo.tenant.pk, world.termo.actor
+    work = import_module("apps.integrations.serpro.work")
+    hook = work.own_client_result
+
+    def repaired_first(ticket: Any) -> None:  # noqa: ANN401
+        _repair(world, code)
+        hook(ticket)
+
+    world.script(denied(code=code))
+    with monkeypatch.context() as patch:
+        patch.setattr(work, "own_client_result", repaired_first)
+        call = payments.emit_payment_receipt(tenant, das.pk, actor.pk)
+    assert call is not None
+    assert (call.state, call.provider_code) == ("negada", code)
+    # Then the hook owns nothing again: the repair holds, and still holds once
+    # the same receipt is redelivered.
+    assert _owners(world) == REPAIRED
+    assert payments.emit_payment_receipt(tenant, das.pk, actor.pk) == call
+    assert _owners(world) == REPAIRED
+    assert len(world.sent("/Emitir")) == 1
+
+
+@DB
+@pytest.mark.parametrize("code", OWNED_403)
+def test_a_page_403_settled_after_its_owner_repaired_it_reopens_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # Given a consultation whose page SERPRO refuses with this code, and staff
+    # repair what it named after the page call is finalized, before the
+    # consultation settles it.
+    real = import_module("apps.integrations.call_protocol").perform
+
+    def repaired_after(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        result = real(*args, **kwargs)
+        _repair(world, code)
+        return result
+
+    world.script(denied(code=code))
+    with monkeypatch.context() as patch:
+        patch.setattr(payments, "perform", repaired_after)
+        query = world.consult()
+    # Then the consultation ends by the 403's own cause, and settling it owns
+    # nothing again: the repair holds.
+    ending = "sem_procuracao" if code == C22 else "falha"
+    assert (query.state, query.failure_code) == (ending, code)
+    assert _owners(world) == REPAIRED

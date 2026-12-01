@@ -86,14 +86,14 @@ from apps.integrations.models import (
 )
 from apps.integrations.serpro.adapter import SerproAdapter
 from apps.integrations.serpro.codec import build_request, parse_response
-from apps.integrations.serpro.denials import DenialCause
+from apps.integrations.serpro.denials import DenialCause, denial_cause
 from apps.integrations.serpro.parties import termo_parties
 from apps.integrations.serpro.sitfis_wire import (
     ReportWireBusyError,
     report_mutex,
     report_writer,
 )
-from apps.integrations.serpro.work import ADMISSION_REFUSED, own_denial, refusal_cause
+from apps.integrations.serpro.work import ADMISSION_REFUSED, refusal_cause
 from apps.integrations.transport import ProviderTransport
 from apps.integrations.transport_types import TransportFailure
 from apps.integrations.transport_wire import XML_LIMIT
@@ -1091,7 +1091,9 @@ def _apply(
     state = call.state
     denied: str = FiscalReportState.NEGADO
     if state == CallState.DENIED and call.http_status == 403:  # noqa: PLR2004
-        denied = DENIAL_ENDINGS.get(own_denial(call), FiscalReportState.FALHA)
+        denied = DENIAL_ENDINGS.get(
+            denial_cause(call.provider_code), FiscalReportState.FALHA
+        )
     # Refused before sending: the firm's block, or else the client's authority.
     refused = (
         FiscalReportState.FALHA

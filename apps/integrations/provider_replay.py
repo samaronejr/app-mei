@@ -35,7 +35,7 @@ from apps.integrations.journal_schema import (
     JournalRecord,
 )
 from apps.integrations.models import FirmAuthorization, ProviderConnection
-from apps.integrations.serpro.work import own_firm_result
+from apps.integrations.serpro.work import own_firm_result, own_recorded_denial
 from apps.tenants.models import Tenant
 
 
@@ -125,6 +125,7 @@ def _restore_attempt(call: ProviderCall, record: JournalRecord) -> int:
         meter(attempt_call, record.attempt_id, result, record.occurred_at)
         return int(created)
     if created:
+        own_recorded_denial(attempt_call, result)
         operation_for(record.operation).policy.settle(attempt_call, result)
     meter(attempt_call, record.attempt_id, result, record.occurred_at)
     return int(created)

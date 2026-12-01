@@ -129,7 +129,6 @@ from apps.integrations.serpro.work import (
     CLIENT_ABSENT,
     TERMO_NOT_IN_FORCE,
     firm_reason,
-    own_denial,
     refusal_cause,
 )
 from apps.integrations.services import IntegrationConflictError
@@ -935,7 +934,7 @@ def _refused_call(
     """End by a billed 403's cause."""
     return _finish(
         query,
-        DENIAL_ENDINGS.get(own_denial(call), PaymentQueryState.FALHA),
+        DENIAL_ENDINGS.get(denial_cause(call.provider_code), PaymentQueryState.FALHA),
         call.provider_code,
         receipt=receipt,
     )
@@ -1260,7 +1259,7 @@ def emit_payment_receipt(
     adapter = ReceiptAdapter(
         SerproAdapter(_transport(cast("Environment", environment)), parties, data)
     )
-    # A 403 is owned by the protocol's post-call hook (`work.own_denial`).
+    # A 403 is owned when its result is recorded (`work.own_recorded_denial`).
     try:
         perform(ticket, adapter)
     except AdmissionDeniedError:
