@@ -1,5 +1,6 @@
 """One request-local, portfolio-scoped read cut for the firm cycle detail."""
 
+import json
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, TypedDict
@@ -27,9 +28,11 @@ from apps.cycles.display_completion import display_valid_waivers
 from apps.cycles.display_index import display_source_digest
 from apps.cycles.display_recipients import RecipientPreview, display_recipients
 from apps.cycles.display_requests import display_requests
+from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.markers import marker_state_expression
+from apps.cycles.errors import ProposalIntegrityError
 from apps.cycles.fiscal_queries import PeriodDocumentRow, period_document_rows
 from apps.cycles.models import (
-    ActionExecution,
     ActionProposal,
     CycleState,
     DocumentIntake,
@@ -77,9 +80,9 @@ class CycleFacts(TypedDict):
 
 
 class ProposalFacts(TypedDict):
-    """Execution existence without a second proposal or receipt collection read."""
+    """The marker state, without a second proposal or receipt collection read."""
 
-    display_executed: bool
+    display_marker: str
 
 
 class LinkFacts(TypedDict):
@@ -212,11 +215,9 @@ def load_cycle_detail(actor: "User", cycle_id: UUID) -> CycleDetailReads:
     )
     requests = display_requests(cycle)
     proposals: QuerySet[WithAnnotations[ActionProposal, ProposalFacts]] = (
-        cycle.proposals.annotate(
-            display_executed=Exists(
-                ActionExecution.objects.filter(proposal_id=OuterRef("pk"))
-            )
-        ).order_by("-created_at", "-pk")
+        cycle.proposals.annotate(display_marker=marker_state_expression()).order_by(
+            "-created_at", "-pk"
+        )
     )
     links: QuerySet[WithAnnotations[EvidenceLink, LinkFacts]] = (
         EvidenceLink.objects.filter(request__cycle=cycle)
@@ -276,9 +277,29 @@ def load_cycle_detail(actor: "User", cycle_id: UUID) -> CycleDetailReads:
         unresolved_messages=tuple(cycle.display_messages),
         index_current=False,
     )
-    if cycle.display_index_digest is not None:
-        return replace(
-            reads,
-            index_current=cycle.display_index_digest == display_source_digest(reads),
-        )
-    return reads
+    if cycle.display_index_digest is None:
+        return reads
+    try:
+        current = cycle.display_index_digest == display_source_digest(reads)
+    except ProposalIntegrityError:
+        # A damaged stored selection: the sources cannot be established, so the
+        # retained index is shown as not verifiably current (never as fresh).
+        current = False
+    return replace(reads, index_current=current)
+
+
+def operation_label(proposal: ActionProposal) -> tuple[str, bool]:
+    """Label a stored row from its FROZEN operation.
+
+    Close versus reopen comes from the frozen payload the receipt binds, never from
+    the input blob; the flag says a completion's input contradicts it (the page then
+    shows a non-sensitive integrity warning). No query: the bytes are on the row.
+    """
+    payload = json.loads(bytes(proposal.manifest_bytes)).get("payload")
+    frozen = bool(payload.get("reopen")) if isinstance(payload, dict) else False
+    label = "Reabrir ciclo" if frozen else proposal.get_action_kind_display()
+    blob = proposal.input_spec
+    contradicts = proposal.action_kind == ActionKind.CYCLE_COMPLETION and (
+        not isinstance(blob, dict) or bool(blob.get("reopen")) != frozen
+    )
+    return label, contradicts

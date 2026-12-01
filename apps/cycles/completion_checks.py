@@ -1,12 +1,20 @@
 """One authoritative checklist shared by presentation and locked completion."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
+from uuid import UUID
+
+from django.db.models import Exists, OuterRef
 
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.markers import MarkerState, proving, with_marker_state
+from apps.cycles.effects.stored import stored_input
+from apps.cycles.errors import ProposalIntegrityError
 from apps.cycles.models import (
     ActionExecution,
     ActionProposal,
+    Approval,
     ApprovalDecision,
     CycleState,
     CycleTask,
@@ -32,36 +40,85 @@ class CompletionItem:
     href: str
 
 
-def valid_waiver(request: EvidenceRequest) -> bool:
-    """Require the exact executed approval that produced this waiver revision."""
-    internal = RequestInternal.objects.filter(request=request).first()
-    if internal is None or not internal.waiver_reason.strip():
-        return False
-    receipts = ActionExecution.objects.filter(
-        client_id=request.client_id,
-        cycle_id=request.cycle_id,
-        action_kind=ActionKind.REQUEST_WAIVER,
-        proposal__input_spec__evidence_requests__contains=[str(request.pk)],
-    ).select_related("proposal")
+def _frozen_waiver(manifest: object) -> tuple[list[tuple[UUID, int]], str] | None:
+    """Return the whole frozen evidence list and reason, or None (no partial credit)."""
+    if not isinstance(manifest, dict):
+        return None
+    evidence, payload = manifest.get("evidence"), manifest.get("payload")
+    reason = payload.get("reason") if isinstance(payload, dict) else None
+    if not isinstance(evidence, list) or not isinstance(reason, str):
+        return None
+    entries: list[tuple[UUID, int]] = []
+    for entry in evidence:
+        if not isinstance(entry, dict):
+            return None
+        request_id, revision = entry.get("request_id"), entry.get("revision")
+        if not isinstance(request_id, str) or type(revision) is not int:
+            return None
+        try:
+            entries.append((UUID(request_id), revision))
+        except ValueError:
+            return None
+    return entries, reason
+
+
+def waiver_proofs(
+    cycle: ServiceCycle, waived: Mapping[UUID, tuple[int, str]]
+) -> frozenset[UUID]:
+    """Which waived requests the exact executed approval of their revision proves.
+
+    `waived` maps each waived request to (current version, private waiver reason).
+    One query reads every proving waiver receipt with its approval; the match is in
+    memory: nonblank equal reason, the request selected (typed stored input) and
+    frozen at version - 1 (the whole frozen list well-formed), and an approval of the
+    same revision and digest decided by, and still valid at, its execution.
+    """
+    candidates = {pk: row for pk, row in waived.items() if row[1].strip()}
+    if not candidates:
+        return frozenset()
+    approvals = Approval.objects.filter(
+        proposal_id=OuterRef("proposal_id"),
+        decision=ApprovalDecision.APPROVE,
+        digest=OuterRef("digest"),
+        proposal_revision=OuterRef("proposal_revision"),
+        decided_at__lte=OuterRef("executed_at"),
+        expires_at__gt=OuterRef("executed_at"),
+    )
+    receipts = (
+        ActionExecution.objects.filter(
+            client_id=cycle.client_id,
+            cycle_id=cycle.pk,
+            action_kind=ActionKind.REQUEST_WAIVER,
+            proposal_id__in=proving(ActionKind.REQUEST_WAIVER)
+            .filter(cycle_id=cycle.pk)
+            .values("pk"),
+        )
+        .select_related("proposal")
+        .annotate(proof_approved=Exists(approvals))
+    )
+    valid: set[UUID] = set()
     for receipt in receipts:
+        if not receipt.proof_approved:
+            continue
         proposal = receipt.proposal
-        manifest = json.loads(bytes(proposal.manifest_bytes))
-        if (
-            manifest["payload"]["reason"] == internal.waiver_reason
-            and any(
-                item["request_id"] == str(request.pk)
-                and item["revision"] == request.version - 1
-                for item in manifest["evidence"]
-            )
-            and proposal.approvals.filter(
-                decision=ApprovalDecision.APPROVE,
-                digest=receipt.digest,
-                proposal_revision=receipt.proposal_revision,
-                expires_at__gt=receipt.executed_at,
-            ).exists()
-        ):
-            return True
-    return False
+        frozen = _frozen_waiver(json.loads(bytes(proposal.manifest_bytes)))
+        try:
+            selected = set(stored_input(proposal).evidence_request_ids)
+        except ProposalIntegrityError:
+            continue
+        if frozen is None:
+            continue
+        entries, reason = frozen
+        for key, revision in entries:
+            row = candidates.get(key)
+            if (
+                row is not None
+                and key in selected
+                and revision == row[0] - 1
+                and reason == row[1]
+            ):
+                valid.add(key)
+    return frozenset(valid)
 
 
 def completion_items(cycle: ServiceCycle) -> list[CompletionItem]:
@@ -81,12 +138,26 @@ def completion_items(cycle: ServiceCycle) -> list[CompletionItem]:
         .exclude(state__in=[TaskState.ACCEPTED, TaskState.WAIVED])
         .order_by("pk")
     )
-    for request in (
+    unmet = list(
         EvidenceRequest.objects.filter(cycle=cycle, required=True)
         .exclude(state=RequestState.ACCEPTED)
         .order_by("pk")
-    ):
-        if request.state == RequestState.WAIVED and valid_waiver(request):
+    )
+    reasons = dict(
+        RequestInternal.objects.filter(
+            request__cycle=cycle, request__state=RequestState.WAIVED
+        ).values_list("request_id", "waiver_reason")
+    )
+    proofs = waiver_proofs(
+        cycle,
+        {
+            row.pk: (row.version, reasons.get(row.pk, ""))
+            for row in unmet
+            if row.state == RequestState.WAIVED
+        },
+    )
+    for request in unmet:
+        if request.pk in proofs:
             continue
         items.append(
             CompletionItem(
@@ -116,9 +187,8 @@ def completion_items(cycle: ServiceCycle) -> list[CompletionItem]:
             "Efeito ainda não encerrado",
             f"/acoes/{proposal.pk}/",
         )
-        for proposal in ActionProposal.objects.filter(
-            cycle=cycle, executions__isnull=True
-        )
+        for proposal in with_marker_state(ActionProposal.objects.filter(cycle=cycle))
+        .exclude(marker_state=MarkerState.EXACT)
         .exclude(
             state__in=[
                 ProposalState.REJECTED,

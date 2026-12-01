@@ -6,6 +6,7 @@ from django.db import OperationalError
 from django.db.models import Exists, OuterRef, QuerySet
 from psycopg.errors import LockNotAvailable
 
+from apps.cycles.effects.stored import selected_observations
 from apps.cycles.errors import VersionConflict
 from apps.cycles.models import ActionProposal, EvidenceRequest, ServiceCycle
 from apps.obligations.models import (
@@ -29,7 +30,7 @@ def source_subjects(cycle: ServiceCycle, selected: tuple[UUID, ...] = ()) -> set
     for inputs in ActionProposal.objects.filter(cycle=cycle).values_list(
         "input_spec", flat=True
     ):
-        observations.update(UUID(value) for value in inputs["observations"])
+        observations.update(selected_observations(inputs))
     subjects = set(
         EvidenceRequest.objects.filter(
             cycle=cycle, obligation__isnull=False

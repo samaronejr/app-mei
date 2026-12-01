@@ -1,0 +1,506 @@
+"""One proposal-relative four-state marker classification, read by every surface.
+
+AXRM-022 22-05b1. Every marker is compared with the TARGET proposal: CONFLICT when any
+marker attached to it disagrees with it (this takes precedence, even beside an exact
+marker); EXACT when one agrees; OCCUPIED when none is attached but one holds its
+(tenant, client, business intent); otherwise ABSENT. Reviewer rulings 1-3 (2026-11-27)
+fix what each state permits; this part covers the readers, not the commands.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+from dataclasses import replace
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+import pytest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
+from django.utils import timezone
+
+from apps.clients.models import ClientAssignment
+from apps.core.tenancy import tenant_context
+from apps.cycles import bulk_views
+from apps.cycles import errors as cycle_errors
+from apps.cycles.bulk import BulkKind
+from apps.cycles.bulk_contracts import Selection
+from apps.cycles.completion_checks import completion_items
+from apps.cycles.display_completion import display_completion_items
+from apps.cycles.display_reads import load_cycle_detail
+from apps.cycles.effects import build
+from apps.cycles.effects.build import BuildError
+from apps.cycles.effects.executors import execute
+from apps.cycles.effects.guards import actions_terminal, effects_started
+from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
+from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.index_projection import collect_index
+from apps.cycles.models import (
+    ActionExecution,
+    ActionProposal,
+    Approval,
+    ClientPublication,
+    CycleState,
+    EvidenceRequest,
+    ProposalState,
+    PublicationState,
+    RequestState,
+    ServiceCycle,
+)
+from apps.cycles.services.approvals import approve, propose
+from apps.cycles.services.bulk import preview_bulk
+from apps.cycles.services.cycle import open_cycle, transition_cycle
+from apps.cycles.services.proposed_transitions import propose_waiver
+from apps.cycles.services.requests import RequestFields, create_request, waive_request
+from apps.tenants.models import Tenant
+from tests.cycles.approval_fixtures import approval_graph
+from tests.cycles.publication_fixtures import publication_graph
+from tests.cycles.test_approval_revocation import reviewable
+from tests.cycles.test_execution_marker_kind import (
+    OTHER_INTENT,
+    _session,
+    _withdrawal,
+    marker,
+    wrong_kind,
+)
+from tests.integrations.ciencia_storage_rows import (
+    fiscal_proposal,
+    legacy_proposal,
+    storage_world,
+)
+from tests.portal.request_fixtures import portal_setup
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+    from uuid import UUID
+
+    from pytest_django.fixtures import SettingsWrapper
+
+    from tests.cycles.approval_fixtures import ApprovalGraph
+    from tests.cycles.publication_fixtures import PublicationGraph
+    from tests.integrations.ciencia_storage_rows import StorageWorld
+
+pytestmark = pytest.mark.django_db(transaction=True)
+
+WRITES = ("INSERT", "UPDATE", "DELETE")
+
+
+def part_api(module: str, name: str) -> Any:  # noqa: ANN401 - whatever the part adds
+    """Return a name this part adds, asserting first that it exists.
+
+    The true parent has neither the classification module nor the typed integrity
+    refusal; a witness that reads them directly then fails on this assertion instead
+    of on an import error at collection.
+    """
+    found = importlib.util.find_spec(module) is not None
+    value = getattr(importlib.import_module(module), name, None) if found else None
+    assert value is not None, f"{module}.{name} is absent"
+    return value
+
+
+@pytest.fixture
+def world(
+    settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> StorageWorld:
+    return storage_world(settings, tmp_path, monkeypatch)
+
+
+def _attempt(tenant: UUID, call: Callable[[], object]) -> tuple[object, list[str]]:
+    """Capture the WHOLE call: its outcome and every statement it attempted."""
+    outcome: object
+    with tenant_context(tenant), CaptureQueriesContext(connection) as queries:
+        try:
+            outcome = call()
+        except Exception as error:  # noqa: BLE001 - the outcome is the assertion
+            outcome = error
+    return outcome, [query["sql"] for query in queries.captured_queries]
+
+
+def _no_dml(statements: list[str]) -> None:
+    """No attempted INSERT/UPDATE/DELETE, even one a savepoint later rolled back."""
+    written = [sql for sql in statements if sql.lstrip().upper().startswith(WRITES)]
+    assert written == [], written
+
+
+STATES = {
+    "absent": "absent",
+    "exact": "exact",
+    "lone-wrong": "conflict",
+    "exact-wrong-kind": "conflict",
+    "exact-same-kind": "conflict",
+    "occupied": "occupied",
+    "wrong-cycle": "conflict",
+    "other-client": "absent",
+}
+
+
+def _history(history: str, setup: ApprovalGraph, slug: str) -> None:
+    proposal = setup.proposal
+    if history == "exact":
+        marker(proposal)
+    elif history == "lone-wrong":
+        marker(proposal, action_kind=wrong_kind(proposal))
+    elif history == "exact-wrong-kind":
+        marker(proposal)
+        marker(
+            proposal,
+            action_kind=wrong_kind(proposal),
+            business_intent_key=OTHER_INTENT,
+        )
+    elif history == "exact-same-kind":
+        marker(proposal)
+        marker(proposal, business_intent_key=OTHER_INTENT)
+    elif history == "occupied":
+        # The superseded revision under the same natural intent holds the key.
+        with tenant_context(setup.graph.tenant.pk):
+            previous = ActionProposal.objects.get(pk=proposal.previous_id or uuid4())
+        marker(previous)
+    elif history == "wrong-cycle":
+        graph = setup.graph
+        with tenant_context(graph.tenant.pk):
+            other = open_cycle(
+                graph.actor,
+                graph.engagement.pk,
+                setup.cycle.period_start.replace(
+                    month=setup.cycle.period_start.month + 1
+                ),
+                graph.definition.pk,
+                idempotency_key=f"{slug}-next",
+            )
+        marker(proposal, cycle_id=other.id)
+    elif history == "other-client":
+        foreign = reviewable(f"{slug}-foreign")
+        marker(foreign.proposal, business_intent_key=proposal.business_intent_key)
+
+
+@pytest.mark.parametrize("history", list(STATES))
+def test_one_classification_decides_every_reader(history: str) -> None:
+    slug = f"state-{history}"
+    setup = reviewable(slug)
+    proposal = setup.proposal
+    tenant = setup.graph.tenant.pk
+    _history(history, setup, slug)
+    state = STATES[history]
+    key = f"actions:{proposal.pk}:{proposal.version}"
+    with tenant_context(tenant):
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        locked = key in {item.key for item in completion_items(cycle)}
+        reads = load_cycle_detail(setup.graph.actor, cycle.pk)
+        displayed = key in {item.key for item in display_completion_items(reads)}
+        terminal = actions_terminal(cycle)
+        raw = len(collect_index(cycle)["executions"])  # type: ignore[arg-type]
+        stored = ActionExecution.objects.filter(cycle=cycle).count()
+    assert (locked, displayed, terminal) == (
+        state != "exact",
+        state != "exact",
+        state == "exact",
+    )
+    assert raw == stored  # X1: the raw evidence index keeps every marker, unclassified
+    annotate = part_api("apps.cycles.effects.markers", "with_marker_state")
+    classify = part_api("apps.cycles.effects.markers", "marker_state")
+    with tenant_context(tenant):
+        single = classify(proposal)[0]
+        with CaptureQueriesContext(connection) as queries:
+            rows = dict(
+                annotate(
+                    ActionProposal.objects.filter(cycle_id=proposal.cycle_id)
+                ).values_list("pk", "marker_state")
+            )
+    assert len(queries.captured_queries) == 1
+    assert single == rows[proposal.pk] == state
+
+
+def test_bulk_marks_a_conflict_ineligible() -> None:
+    """The advisory preview names a conflicted proposal, with an operator label.
+
+    Rows M9 and R5. Refusing an older eligible preview when it is confirmed is the
+    stale-worker half of the commands' part.
+    """
+    setup = approval_graph("conflict-bulk")
+    graph = setup.graph
+    tenant = graph.tenant
+    tenant.features = [*tenant.features, "bulk_r1"]
+    tenant.save(update_fields=["features"])
+    proposal = setup.proposal
+    marker(proposal, action_kind=wrong_kind(proposal))
+    with tenant_context(tenant.pk):
+        operation = preview_bulk(
+            graph.actor, BulkKind.APPROVE_ITEMS, Selection((proposal.pk,))
+        )
+    item = operation.snapshot_json["items"][0]
+    assert (item["eligible"], item["reason"]) == (False, "execution_conflict")
+    assert bulk_views.REASONS.get(item["reason"])
+
+
+def _occupied(slug: str) -> tuple[ApprovalGraph, ActionProposal]:
+    """Run revision 1 for real, then revise: revision 2 is OCCUPIED (ruling 1)."""
+    setup = approval_graph(slug)
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        approve(graph.actor, setup.proposal.pk, expected_version=1)
+        first = execute(graph.actor, setup.proposal.pk, expected_version=2).proposal
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        second = propose(
+            graph.staff,
+            cycle.pk,
+            ProposalDraft(
+                replace(
+                    ProposalInput.from_data(first.input_spec),
+                    body="Outra cópia autorizada.",
+                ),
+                first.expires_at,
+                previous_id=first.pk,
+                previous_version=first.version,
+            ),
+            expected_version=cycle.version,
+        )
+    assert second.state == ProposalState.AWAITING
+    return setup, second
+
+
+def test_the_card_keeps_an_occupied_proposal_decidable_but_not_executable(
+    settings: SettingsWrapper,
+) -> None:
+    setup, proposal = _occupied("occupied-card")
+    response = _session(setup, settings).get(
+        reverse("approval-card", args=[proposal.pk])
+    )
+    assert response.status_code == 200
+    page = response.content.decode()
+    assert response.context["execution"] is None
+    assert response.context["may_execute"] is False
+    assert response.context["may_approve"] is True
+    assert response.context["awaiting"] is True
+    assert 'value="approve"' in page
+    assert 'value="execute"' not in page
+    assert "data-marker-occupied" in page
+    assert "data-marker-conflict" not in page
+
+
+def test_a_waiver_receipt_executed_after_its_approval_expired_proves_nothing(
+    world: StorageWorld,
+) -> None:
+    proposal = legacy_proposal(world)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        approved = approve(
+            graph.actor, proposal.pk, expected_version=proposal.version
+        ).proposal
+        request = EvidenceRequest.objects.get(pk=world.capture.setup.request.pk)
+        waive_request(
+            graph.staff,
+            request.pk,
+            reason="Synthetic reason",
+            expected_version=request.version,
+        )
+        expiry = Approval.objects.get(proposal=approved).expires_at
+    marker(approved, executed_at=expiry + timedelta(minutes=1))
+    with tenant_context(world.tenant_id):
+        request.refresh_from_db()
+        cycle = ServiceCycle.objects.get(pk=request.cycle_id)
+        blocked = {item.key for item in completion_items(cycle)}
+    assert request.state == RequestState.WAIVED
+    assert f"requests:{request.pk}:{request.version}" in blocked
+
+
+def _withdrawn(world: PublicationGraph) -> int:
+    """Withdraw the publication the approved withdrawal names; its prior version."""
+    with tenant_context(world.graph.tenant.pk):
+        target = ClientPublication.objects.get(pk=world.proposal.pk)
+        ClientPublication.objects.filter(pk=target.pk).update(
+            state=PublicationState.WITHDRAWN,
+            withdrawn_at=timezone.now(),
+            version=target.version + 1,
+        )
+    return target.version
+
+
+def _notice(world: PublicationGraph, step: str) -> ActionProposal:
+    """An email notice proposed in the withdrawal's cycle."""
+    graph = world.graph
+    with tenant_context(graph.tenant.pk):
+        cycle = ServiceCycle.objects.get(pk=world.cycle.pk)
+        return propose(
+            graph.staff,
+            cycle.pk,
+            ProposalDraft(
+                ProposalInput(
+                    action_kind=ActionKind.EMAIL_NOTICE,
+                    step_key=step,
+                    recipient_ids=(world.contact.pk,),
+                    subject="Aviso",
+                    body="Aviso aprovado.",
+                ),
+                timezone.now() + timedelta(days=1),
+            ),
+            expected_version=cycle.version,
+        )
+
+
+def _rebuild(
+    world: PublicationGraph, subject: ActionProposal, spec: ProposalInput
+) -> object:
+    """The build consumer (effects/build.py) on a withdrawal: payload or refusal."""
+    graph = world.graph
+    with tenant_context(graph.tenant.pk):
+        tenant = Tenant.objects.get(pk=graph.tenant.pk)
+        try:
+            return build._publication_payload(subject, spec, tenant, ())
+        except BuildError as error:
+            return error
+
+
+@pytest.mark.parametrize("history", ["mixed", "exact-email-proof", "exact"])
+def test_the_withdrawal_rebuild_needs_this_proposal_s_exact_publication_proof(
+    history: str,
+) -> None:
+    """[exact] is the positive control; mixed history and an email's receipt fail."""
+    world = publication_graph(f"withdrawal-rebuild-{history}")
+    proposal = _withdrawal(world)
+    version = _withdrawn(world)
+    spec = ProposalInput.from_data(proposal.input_spec)
+    subject = proposal
+    if history == "exact-email-proof":
+        subject = _notice(world, "withdrawal-email")
+    marker(subject)
+    if history == "mixed":
+        marker(subject, business_intent_key=OTHER_INTENT)
+    outcome = _rebuild(world, subject, spec)
+    if history == "exact":
+        assert isinstance(outcome, dict), outcome
+        assert outcome["withdrawal"]["version"] == version
+    else:
+        assert isinstance(outcome, BuildError), outcome
+        assert outcome.code == "publication_unavailable"
+
+
+def test_m3_proves_reads_the_stored_kind_not_the_instance() -> None:
+    """A detached instance claiming the publication kind proves nothing (row M3).
+
+    The withdrawal rebuild asks whether THIS stored row exactly executed a
+    publication. An email notice with its own exact receipt, handed to the build
+    consumer as an instance whose in-memory kind says publication, is still refused:
+    the proof reads the row's stored kind, never the instance's.
+    """
+    world = publication_graph("m3-detached-instance")
+    proposal = _withdrawal(world)
+    _withdrawn(world)
+    spec = ProposalInput.from_data(proposal.input_spec)
+    notice = _notice(world, "m3-detached-notice")
+    marker(notice)
+    with tenant_context(world.graph.tenant.pk):
+        detached = ActionProposal.objects.get(pk=notice.pk)
+    detached.action_kind = ActionKind.CLIENT_PUBLICATION  # in memory only
+    outcome = _rebuild(world, detached, spec)
+    assert isinstance(outcome, BuildError), outcome
+    assert outcome.code == "publication_unavailable"
+
+
+@pytest.mark.parametrize("history", ["mixed", "other-exact", "exact-email"])
+def test_cycle_cancellation_is_blocked_only_by_proved_history(
+    world: StorageWorld, history: str
+) -> None:
+    """A proved non-email effect blocks; mixed history or an unsent email does not."""
+    waiver = legacy_proposal(world)
+    if history == "mixed":
+        marker(waiver)
+        marker(waiver, business_intent_key=OTHER_INTENT)
+    elif history == "other-exact":
+        marker(waiver)
+        conflicted = fiscal_proposal(world, kind=ActionKind.EMAIL_NOTICE)
+        marker(conflicted, action_kind=ActionKind.REQUEST_WAIVER)
+    else:
+        marker(fiscal_proposal(world, kind=ActionKind.EMAIL_NOTICE))
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        cycle = ServiceCycle.objects.get(pk=waiver.cycle_id)
+        started = effects_started(cycle)
+        outcome: object
+        try:
+            outcome = transition_cycle(
+                graph.actor,
+                cycle.pk,
+                CycleState.CANCELLED,
+                expected_version=cycle.version,
+                reason="Cancelado pelo escritório.",
+            )
+        except cycle_errors.IllegalTransition as error:
+            outcome = error
+        after = ServiceCycle.objects.get(pk=cycle.pk).state
+    if history == "other-exact":
+        assert started is True
+        assert isinstance(outcome, cycle_errors.IllegalTransition), outcome
+    else:
+        assert started is False
+        assert after == CycleState.CANCELLED
+
+
+def _blocked(cycle: ServiceCycle) -> set[str]:
+    return {item.key for item in completion_items(cycle) if item.code == "requests"}
+
+
+def test_the_locked_waiver_proof_takes_the_same_queries_for_one_or_many() -> None:
+    counts: dict[int, int] = {}
+    for count in (1, 3):
+        world = portal_setup(f"waiver-scale-{count}")
+        graph = world.graph
+        with tenant_context(graph.tenant.pk):
+            ClientAssignment.objects.create(
+                tenant=graph.tenant, client=graph.client, user=graph.staff
+            )
+            proven: set[str] = set()
+            for index in range(count):
+                world.cycle.refresh_from_db()
+                request = create_request(
+                    graph.actor,
+                    world.cycle.pk,
+                    RequestFields(f"Waived request {index}"),
+                    expected_version=world.cycle.version,
+                )
+                proposal = propose_waiver(
+                    graph.staff,
+                    request.pk,
+                    reason=f"Not applicable: {index}.",
+                    expected_version=request.version,
+                )
+                proposal = approve(
+                    graph.actor, proposal.pk, expected_version=proposal.version
+                ).proposal
+                assert execute(
+                    graph.actor, proposal.pk, expected_version=proposal.version
+                ).executed
+                request.refresh_from_db()
+                proven.add(f"requests:{request.pk}:{request.version}")
+            world.cycle.refresh_from_db()
+            bare = create_request(
+                graph.actor,
+                world.cycle.pk,
+                RequestFields("Waived without an approval"),
+                expected_version=world.cycle.version,
+            )
+            waive_request(
+                graph.actor,
+                bare.pk,
+                reason="Sem aprovação.",
+                expected_version=bare.version,
+            )
+            bare.refresh_from_db()
+            assert bare.state == RequestState.WAIVED
+            cycle = ServiceCycle.objects.get(pk=world.cycle.pk)
+            blocked = _blocked(cycle)
+            assert f"requests:{bare.pk}:{bare.version}" in blocked
+            assert not proven & blocked
+            with CaptureQueriesContext(connection) as queries:
+                completion_items(cycle)
+            counts[count] = len(queries.captured_queries)
+            assert (
+                EvidenceRequest.objects.filter(
+                    cycle=cycle, state=RequestState.WAIVED
+                ).count()
+                == count + 1
+            )
+    assert counts[1] == counts[3], counts

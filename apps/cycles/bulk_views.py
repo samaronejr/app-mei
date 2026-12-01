@@ -59,6 +59,7 @@ REASONS = {
     "not_newer_version": "Selecione uma versão posterior à atual.",
     "proposal_not_awaiting": "A proposta já recebeu uma decisão.",
     "proposal_expired": "A proposta expirou.",
+    "execution_conflict": "Os registros de execução desta proposta são contraditórios.",
     "individual_self_approval": (
         "A autoaprovação exige confirmação no cartão individual."
     ),

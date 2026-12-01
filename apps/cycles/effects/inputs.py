@@ -1,5 +1,6 @@
 """Explicit selections and already-rendered copy behind a frozen proposal."""
 
+import decimal
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -12,6 +13,10 @@ CURRENCY_CODE_LENGTH = 3
 MAX_COMPLETION_ITEMS = 500
 MAX_REASON_LENGTH = 2000
 MAX_FISCAL_BATCH = 100
+# The decimal module's own rounding modes (each constant's value is its name).
+ROUNDING_RULES = frozenset(
+    getattr(decimal, name) for name in dir(decimal) if name.startswith("ROUND_")
+)
 
 
 def _text(value: JSONValue) -> str:
@@ -37,6 +42,19 @@ class MoneyBinding:
     currency: str = "BRL"
     scale: int = 2
     rounding_rule: str = "ROUND_HALF_UP"
+
+    def check(self) -> None:
+        """Require a non-negative integer scale and a decimal rounding mode.
+
+        No upper bound: a cap for new drafts is a separate policy decision.
+        """
+        if (
+            type(self.scale) is not int
+            or self.scale < 0
+            or self.rounding_rule not in ROUNDING_RULES
+        ):
+            msg = "A escala ou o arredondamento monetário é inválido."
+            raise ValidationError(msg)
 
     def as_data(self) -> dict[str, JSONValue]:
         """Persist the selected field and explicit numeric contract."""
@@ -64,13 +82,15 @@ class MoneyBinding:
         if type(scale) is not int:
             msg = "A escala monetária deve ser inteira."
             raise ValidationError(msg)
-        return cls(
+        binding = cls(
             UUID(_text(data["link_id"])),
             _text(data["field_name"]),
             _text(data["currency"]),
             scale,
             _text(data["rounding_rule"]),
         )
+        binding.check()
+        return binding
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -151,6 +171,11 @@ class ProposalInput:
         ):
             msg = "Selecione uma solicitação e registre o motivo da dispensa."
             raise ValidationError(msg)
+        self._validate_money()
+
+    def _validate_money(self) -> None:
+        for item in self.money:
+            item.check()
         if any(
             item.field_name not in {"valor_total", "valor_servico"}
             or len(item.currency) != CURRENCY_CODE_LENGTH
