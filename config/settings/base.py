@@ -393,6 +393,12 @@ CREDENTIAL_ROUTE_EXEMPTIONS = {
         "Authentication, tenant RLS and live portfolio scope protect the card; "
         "decision commands recheck capability and version under their locks."
     ),
+    "ciencia-xml-import": (
+        "AXRM-022. The cycle UUID and received key identify a private XML import. "
+        "Login, tenant RLS, live portfolio scope and cycles.operate protect it. "
+        "The scanned XML must match the key, recipient, period and selected "
+        "environment; scope repeats before registration. No provider call is made."
+    ),
     "proposal-create": (
         "AXR1-015. The UUID identifies a cycle loaded through the actor's portfolio. "
         "Creating a proposal requires the live action capability and locked version."

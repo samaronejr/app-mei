@@ -42,7 +42,7 @@ from apps.cycles.extraction.v2 import (
     FiscalExtraction,
     extract,
 )
-from apps.cycles.intake import staff_upload, vault_upload
+from apps.cycles.intake import UploadRejected, staff_upload, vault_upload
 from apps.cycles.parsing import UnsafeDocument
 from apps.cycles.retention_records import ContentPurgeClaim
 from apps.cycles.scanning import scan_intake, scanner_from_settings
@@ -325,12 +325,19 @@ def _original(context: FiscalSource, payload: bytes) -> Document:
         raise PermissionDenied
     with tenant_context(tenant.pk):
         upload = SimpleUploadedFile("documento-fiscal.xml", payload)
-        document, _ = (
-            staff_upload(context.actor, upload, tenant=tenant, client=client)
-            if context.source == "importacao_equipe"
-            else vault_upload(context.actor, upload, tenant=tenant, client=client)
-        )
-    return document
+        try:
+            document, _ = (
+                staff_upload(context.actor, upload, tenant=tenant, client=client)
+                if context.source == "importacao_equipe"
+                else vault_upload(context.actor, upload, tenant=tenant, client=client)
+            )
+        except UploadRejected as error:
+            # Commit the refused original/intake before reporting the refusal, as
+            # system_ingest does. Never orphan its held quarantine bytes.
+            refusal = error
+        else:
+            return document
+    raise refusal
 
 
 def _classify(
@@ -616,6 +623,7 @@ def _register(
         _incident(fiscal, client, original)
         return Registration(fiscal, Outcome.CONFLICT)
     settled = _settle(context, fiscal, revision, original, provenance)
+    replayed = revision is not None
     if settled is not None:
         return settled
     if revision is None:
@@ -652,7 +660,10 @@ def _register(
             document=fiscal, source_namespace=context.source_namespace
         ).values_list("provider_version", flat=True)
     )
-    if int(context.provider_version) < newest_source_version:
+    if int(context.provider_version) < newest_source_version or (
+        # A replayed revision is linked, never re-promoted over a later head.
+        replayed and fiscal.current_revision_id != revision.pk
+    ):
         return Registration(fiscal, Outcome.ACCEPTED)
     if fiscal.current_revision is not None and (
         fiscal.current_revision.fiscal_state in TERMINAL_STATES

@@ -39,6 +39,7 @@ from apps.authz.support import (
     resolve_support_grant,
 )
 from apps.core.flags import open_flag_cache, prime_flag_cache
+from apps.core.phased_response import PostCommitResponse
 from apps.core.tenancy import current_tenant_id
 from apps.cycles.archive_response import EvidenceArchiveResponse
 from apps.portal.hosts import portal_slug_from_host
@@ -278,6 +279,8 @@ class TenantMiddleware:
                         current_support.reset(binding)
                 self._reject_streaming(response, tenant, request)
                 self._render_inside_transaction(response)
+            if isinstance(response, PostCommitResponse):
+                response = response.finish()
             return response
         finally:
             current_tenant_id.reset(token)
