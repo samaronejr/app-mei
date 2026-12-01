@@ -18,6 +18,7 @@ from apps.integrations.call_contracts import (
 from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
 from apps.integrations.call_observations import meter, observe
 from apps.integrations.call_state import current_epoch, uncertain
+from apps.integrations.serpro.work import own_recorded_denial
 
 
 def _transmitted_without_result(call: ProviderCall, ticket: Claim) -> bool:
@@ -115,6 +116,7 @@ def finalize(
                 )
         created = observe(call, attempt, result)
         if created:
+            own_recorded_denial(call, result)
             operation_for(call.operation).policy.settle(call, result)
             meter(call, ticket.owner, result, attempt.occurred_at)
         call.state = result.state

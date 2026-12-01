@@ -19,7 +19,7 @@ from apps.integrations.authority import (
     raise_problem,
     record_authority_denial,
 )
-from apps.integrations.call_contracts import Claim
+from apps.integrations.call_contracts import CallResult, Claim
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
 from apps.integrations.models import (
     AUTHORITY_CATALOG,
@@ -79,17 +79,23 @@ REASONS: Final = {
 }
 
 
-def own_denial(call: ProviderCall) -> DenialCause:
-    """Route one billed SERPRO 403 to the owner its reason code names (A6).
+def own_recorded_denial(call: ProviderCall, result: CallResult) -> None:
+    """Route a billed SERPRO 403 to the owner its reason code names (A6), once.
 
-    Idempotent: the protocol's post-call hook and the consumer settling the call
-    both run it. Only the client-procuracao codes touch a client's authority (and
-    only for a service that needs one). A firm-termo or platform code opens the
-    firm issue, which already refuses that firm's calls at admission, so such a
-    billed call is not repeated. A provider failure or an unknown code changes
-    nothing here, and nothing re-sends a billed denial.
+    Finalization and journal restore call this in the transaction that records
+    the call's result, exactly when they settle a newly observed one, so the owner
+    record commits with the receipt or not at all: a worker stopped right after
+    finalizing has already owned it, and no post-call hook, redelivery or later
+    settlement writes it again, so none undoes a repair made since (AXRM-045).
+    It runs before the budget settles: the call, then the owner rows, then the
+    budget, as claim() takes them. Only the client-procuracao codes touch a
+    client's authority (and only for a service that needs one); a firm-termo or
+    platform code opens the firm issue, which already refuses that firm's calls
+    at admission; a provider failure or an unknown code changes nothing here.
     """
-    cause = denial_cause(call.provider_code)
+    if call.provider != "serpro" or result.state != CallState.DENIED:
+        return
+    cause = denial_cause(result.provider_code)
     service = OPERATION_REQUIREMENTS[call.operation].service
     if (
         cause == DenialCause.PROCURACAO_CLIENTE
@@ -101,7 +107,6 @@ def own_denial(call: ProviderCall) -> DenialCause:
         )
     elif cause == DenialCause.TERMO_ESCRITORIO or cause in PLATFORM_CAUSES:
         own_firm_condition(call.link.connection, PROC_MISSING, [str(call.pk)])
-    return cause
 
 
 def _cited(refs: list[str]) -> list[UUID]:
@@ -234,16 +239,17 @@ def refusal_cause(reason: str, connection: ProviderConnection) -> str:
 
 
 def own_client_result(ticket: Claim) -> None:
-    """Only finalized SERPRO conditions open work, never arbitrary provider prose."""
+    """Own a second SERPRO 401 as work, never arbitrary provider prose.
+
+    A 403 was owned when its result was recorded (`own_recorded_denial`).
+    """
     with tenant_context(ticket.tenant_id):
         call = ProviderCall.objects.select_related("client").get(
             pk=ticket.call_id, client_id=ticket.client_id
         )
         if call.provider != "serpro":
             return
-        if call.state == CallState.DENIED:
-            own_denial(call)
-        elif call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
+        if call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
             raise_problem(
                 call.client,
                 Problem(
