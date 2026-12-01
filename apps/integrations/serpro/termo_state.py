@@ -46,21 +46,24 @@ def termo_in_force(connection_id: UUID, today: date) -> bool:
     )
 
 
-def termo_renewal_pending(connection_id: UUID) -> bool:
-    """Whether a termo sent here after the settled head still awaits its outcome.
+def termo_sent_unsettled(connection_id: UUID) -> bool:
+    """Whether a termo dispatched here after the settled head has no recorded outcome.
 
-    A submission newer than the head has no outcome yet (the head is the newest
-    settled one); still `enviado`, it never puts a termo in force by itself.
+    Only a call that began dispatch (`attempts > 0`) counts: the firm's work owns an
+    unsettled submission by the same evidence, and one refused or abandoned before
+    its first byte was never sent. In flight, uncertain or final, a submission still
+    `enviado` has no outcome row, so it never puts a termo in force by itself.
     """
     head = termo_head(connection_id)
-    through_connection = FirmProviderCall.objects.filter(
+    dispatched_here = FirmProviderCall.objects.filter(
         connection_id=connection_id,
+        attempts__gt=0,
         authorization__signed_document_id=OuterRef("signed_document_id"),
         authorization__submitted_at=OuterRef("submitted_at"),
     )
-    pending = FirmAuthorization.objects.filter(
-        Exists(through_connection), status=FirmAuthorizationStatus.ENVIADO
+    unsettled = FirmAuthorization.objects.filter(
+        Exists(dispatched_here), status=FirmAuthorizationStatus.ENVIADO
     )
     if head is not None:
-        pending = pending.filter(submitted_at__gt=head.submitted_at)
-    return pending.exists()
+        unsettled = unsettled.filter(submitted_at__gt=head.submitted_at)
+    return unsettled.exists()

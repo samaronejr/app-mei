@@ -44,7 +44,7 @@ from apps.integrations.serpro.payments import (
     page_numbers,
     receipt_request_key,
 )
-from apps.integrations.serpro.termo_state import termo_in_force, termo_renewal_pending
+from apps.integrations.serpro.termo_state import termo_in_force, termo_sent_unsettled
 from apps.integrations.serpro.work import (
     ADMISSION_REFUSED,
     BLOCK_PREFIX,
@@ -423,9 +423,9 @@ def query_label(query: PaymentQuery) -> str:
 # decision. A refusal recorded with no identity for its blocker claims nothing.
 TERMO_NOW: Final = {
     "vigente": "Há agora um termo do escritório em vigor; consulte novamente.",
-    "pendente": (
-        "Um termo novo foi enviado e aguarda a resposta da Receita; até lá o termo "
-        "do escritório segue fora de vigor."
+    "sem_resultado": (
+        "O envio de um termo novo foi iniciado, mas não há resultado registrado; o "
+        "termo do escritório segue fora de vigor."
     ),
     "fora": "O termo do escritório segue fora de vigor; envie um termo novo.",
 }
@@ -466,7 +466,7 @@ def _condition(query: PaymentQuery) -> str:
 def _termo_now(connection_id: UUID) -> str:
     if termo_in_force(connection_id, timezone.localdate()):
         return "vigente"
-    return "pendente" if termo_renewal_pending(connection_id) else "fora"
+    return "sem_resultado" if termo_sent_unsettled(connection_id) else "fora"
 
 
 def read_present(queries: list[PaymentQuery]) -> Present:
