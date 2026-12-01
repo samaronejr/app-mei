@@ -103,7 +103,14 @@ def test_scanner_outage_keeps_the_page_unaccounted_and_reuses_the_retained_xml(
             "apps.obligations.fiscal_ingest.scanner_from_settings",
             return_value=FakeScanner(down=True),
         ):
-            api.synchronize(world.tenant_id, stream.pk)
+            # 22-05 ii(b): the stager's typed refusal stays capture's own read error.
+            try:
+                api.synchronize(world.tenant_id, stream.pk)
+            except Exception as error:  # noqa: BLE001 - an escape is asserted below
+                escaped = type(error).__name__
+            else:
+                escaped = ""
+        assert escaped == ""
         assert world.reload(stream).committed_cursor == "0"
         assert fiscal_rows(world) == []
         monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))

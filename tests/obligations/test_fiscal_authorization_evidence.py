@@ -2,7 +2,9 @@
 
 Rulings R3 and R4: one day decoder drives the register and the date projection;
 one review case holds every exact original offered for a pending day, and its
-open members and document purge claims fence each other.
+open members and document purge claims fence each other. 22-05 ii(b), ruling R6:
+the shared writer first requires the exact original to be available, so a resolved
+member replays UNCHANGED only while its original is unclaimed, through any caller.
 """
 
 from __future__ import annotations
@@ -28,23 +30,35 @@ from apps.cycles.evidence import DocumentIntake
 from apps.cycles.retention_records import ContentPurgeClaim
 from apps.cycles.retention_tasks import purge_tenant
 from apps.cycles.scanning import FakeScanner
-from apps.obligations.fiscal_ingest import FiscalSource, prepare_fiscal_document
+from apps.integrations.sync_models import CaptureAcquisition
+from apps.obligations.fiscal_ingest import (
+    FiscalSource,
+    ingest_fiscal_document,
+    prepare_fiscal_document,
+)
 from apps.obligations.models import (
     Document,
     FiscalRevision,
     Obligation,
     RevisionArtifact,
 )
+from tests.fakes.focus import FakeFocus
+from tests.fakes.provider import Reply
+from tests.integrations.capture_fixtures import capture_api, item, page, xml
+from tests.integrations.test_capture_sync import world
 from tests.obligations.fiscal_fixtures import dated, nfe
 from tests.obligations.test_fiscal_documents import document, revision_of, setup
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from pytest_django.fixtures import SettingsWrapper
+
     from apps.obligations.fiscal_ingest import PreparedFiscalDocument
+    from tests.integrations.capture_fixtures import CaptureWorld
     from tests.portal.request_fixtures import PortalSetup
 
-__all__ = ["setup"]
+__all__ = ["setup", "world"]
 
 pytestmark = pytest.mark.django_db(transaction=True)
 ISSUED = date(2026, 9, 15)
@@ -294,6 +308,24 @@ def _refused(statement: Callable[[], object]) -> str:
     return ""
 
 
+def _written() -> list[list[object]]:
+    """Every row a replay could add or touch: cases, members, revisions, artifacts,
+    acquisitions, retained events, intakes and purge claims, comparably ordered.
+    """
+    case, member = _membership()
+    rows: list[models.QuerySet[Any, Any]] = [
+        case._default_manager.values_list("pk", "resolution"),
+        member._default_manager.values_list("pk", "hold_id", "document_id"),
+        FiscalRevision.objects.values_list("pk", flat=True),
+        RevisionArtifact.objects.values_list("pk", flat=True),
+        CaptureAcquisition.objects.values_list("pk", flat=True),
+        Event.objects.filter(action=RETAINED).values_list("pk", flat=True),
+        DocumentIntake.objects.values_list("pk", "state", "version"),
+        ContentPurgeClaim.objects.values_list(),
+    ]
+    return [list(query.order_by("pk")) for query in rows]
+
+
 def test_every_open_member_survives_an_otherwise_eligible_purge(
     setup: PortalSetup,
 ) -> None:
@@ -373,6 +405,22 @@ def test_a_purge_claim_that_won_first_refuses_a_prepared_offer(
     assert outcome == "refused:retained_original_unavailable"
 
 
+def test_a_resolved_member_replays_unchanged_while_its_original_is_unclaimed(
+    setup: PortalSetup,
+) -> None:
+    register(setup, prepare(setup, nfe()))
+    prepared = prepare(setup, dated(DAY))
+    assert register(setup, prepared) == "held"
+    case, _ = _membership()
+    tid = setup.graph.tenant.pk
+    with tenant_context(tid):
+        assert case._default_manager.update(resolution="revisada") == 1
+        before = _written()
+    assert register(setup, prepared) == "unchanged"
+    with tenant_context(tid):
+        assert _written() == before
+
+
 def test_the_database_fences_claims_and_never_reopens_a_resolved_case(
     setup: PortalSetup,
 ) -> None:
@@ -389,10 +437,57 @@ def test_the_database_fences_claims_and_never_reopens_a_resolved_case(
         assert rows.update(resolution="revisada") == 1
         _claim(prepared.original)
         assert "resolution is final" in _refused(lambda: rows.update(resolution=""))
-    assert register(setup, prepared) == "unchanged"
+        before = _written()
+    # 22-05 ii(b) ruling R6: the shared writer refuses a claimed original before it
+    # classifies anything, so this replay of a resolved member is refused, not
+    # UNCHANGED. The case never reopens, the claim is untouched, and no member,
+    # event, revision, artifact or acquisition is added.
+    assert register(setup, prepared) == "refused:retained_original_unavailable"
     with tenant_context(tid):
         assert not case._default_manager.filter(resolution="").exists()
         assert Event.objects.filter(action=RETAINED).count() == 1
+        assert _written() == before
+
+
+def test_a_focus_page_offering_a_claimed_member_stays_unaccounted(
+    world: CaptureWorld, settings: SettingsWrapper
+) -> None:
+    # Capture registers inside its page transaction, so it inherits R6's refusal:
+    # the run fails as pagina_invalida and the page stays at its old cursor.
+    offer = dated(DAY, xml())
+    for payload in (xml(), offer):  # version 1 records no day, then holds this one
+        ingest_fiscal_document(
+            tenant_id=world.tenant_id,
+            client_id=world.link.client_id,
+            source="captura",
+            provider="focus",
+            provider_version="1",
+            payload_bytes=payload,
+            summary=None,
+            actor=None,
+            environment="fake",
+            client_role="destinatario",
+            source_namespace="focus:nfe_recebidas",
+            receipt_ref="synthetic-1",
+            capture_binding_id=world.link.pk,
+            fiscal_state="autorizada",
+        )
+    case, member = _membership()
+    with tenant_context(world.tenant_id):
+        [held] = member._default_manager.values_list("document_id", flat=True)
+        assert case._default_manager.update(resolution="revisada") == 1
+        _claim(Document.objects.get(pk=held))
+        before = _written()
+    stream = world.stream()
+    with FakeFocus((page([item(1, full=True)]), Reply(body=offer))) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        run = capture_api().synchronize(world.tenant_id, stream.pk)
+    assert run is not None
+    assert (run.state, run.last_error_code) == ("falhou", "pagina_invalida")
+    assert (run.pages_committed, run.documents_accounted) == (0, 0)
+    assert world.reload(stream).committed_cursor == "0"
+    with tenant_context(world.tenant_id):
+        assert _written() == before
 
 
 def test_the_database_admits_no_claimed_or_duplicate_original(
