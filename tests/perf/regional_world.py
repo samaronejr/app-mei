@@ -9,6 +9,7 @@ section's rows in `regional_world` and their rendered-row witness in
 """
 
 import datetime as dt
+import hashlib
 from dataclasses import dataclass
 from io import StringIO
 from typing import TYPE_CHECKING, Final
@@ -20,12 +21,15 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.accounts.models import User
+from apps.audit.services import ObjectRef, record_event
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import EvidenceRequest, ServiceCycle
 from apps.cycles.services.requests import RequestFields, create_request
 from apps.integrations.authority import declare_authority
+from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.models import ClientProviderLink, ProviderConnection
+from apps.integrations.serpro import pgmei
 from apps.integrations.workspace import CAPTURE_ROWS, FEDERAL_ROWS
 from apps.tenants.models import Membership, Tenant
 from ops.perf.results import QUERIES
@@ -42,6 +46,8 @@ POPULATED_REQUESTS: Final = QUERIES + 5
 # AXRM-008: the regional flags that draw "Autorizações e certificados".
 REGIONAL_FLAGS: Final = ("scan_required", "federal_checks", "document_capture")
 AUTHORITY_SERVICES: Final = FEDERAL_ROWS + CAPTURE_ROWS
+# AXRM-045: the bounded unknown 403 the cycle's guide attempt recorded.
+UNKNOWN_403: Final = "AcessoNegado-ICGERENCIADOR-099"
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +107,13 @@ class RegionalWorld:
                 marker = f'data-authority-service="{service}"'.encode()
                 assert marker in response.content, service
             assert b"data-provider-certificate=" in response.content
+        else:
+            # AXRM-045: the guide section states the cycle's newest attempt, read
+            # with the cycle row: no query of its own.
+            status = context["das_guide"]["status"]
+            assert context["das_guide"]["code"] == "guia_recusa_desconhecida"
+            assert UNKNOWN_403 in status
+            assert status.encode() in response.content
         # AXRM-015: the Receita Federal section loads from its own endpoint; the
         # read carries only its placeholder (bounded in test_pagtoweb_panel.py).
         assert b"data-federal-payments-placeholder" in response.content
@@ -140,6 +153,50 @@ def _populate_authority(owner: User, client: ClientCompany) -> None:
     )
 
 
+def _populate_guide_attempt(
+    owner: User, client: ClientCompany, cycle: ServiceCycle
+) -> None:
+    """AXRM-045: a guide call this cycle requested, refused by SERPRO's 403-099."""
+    connection = ProviderConnection.objects.create(
+        tenant_id=client.tenant_id, provider="serpro", environment="fake"
+    )
+    link = ClientProviderLink.objects.create(
+        tenant_id=client.tenant_id,
+        client=client,
+        connection=connection,
+        provider_company_ref="regional-guide",
+        status="ativa",
+    )
+    key = hashlib.sha256(b"regional-guide").hexdigest()
+    ProviderCall.objects.create(
+        tenant_id=client.tenant_id,
+        client=client,
+        link=link,
+        operation=pgmei.OPERATION,
+        operation_revision="regional",
+        operation_class="issuance",
+        provider="serpro",
+        environment="fake",
+        request_key=key,
+        business_effect_key=key,
+        request_digest=key,
+        state=CallState.DENIED,
+        attempts=1,
+        finalized_at=timezone.now(),
+        http_status=403,
+        provider_code=UNKNOWN_403,
+        billing_class="emissao",
+        billed="sim",
+    )
+    record_event(
+        action=pgmei.REQUESTED_EVENT,
+        actor=owner,
+        tenant_id=client.tenant_id,
+        obj=ObjectRef("ServiceCycle", str(cycle.pk)),
+        metadata={"request_key": key},
+    )
+
+
 def regional_world() -> RegionalWorld:
     """Seed the R1 synthetic firm, then populate its portal client's competence.
 
@@ -169,6 +226,7 @@ def regional_world() -> RegionalWorld:
                 RequestFields(f"Regional budget request {index}"),
                 expected_version=cycle.version,
             )
+        _populate_guide_attempt(owner, client, cycle)
         cycle.refresh_from_db()
         requests = frozenset(
             EvidenceRequest.objects.filter(cycle=cycle).values_list("pk", flat=True)

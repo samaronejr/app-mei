@@ -20,7 +20,8 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.evidence import EvidenceLink
 from apps.cycles.models import Exception as CycleException
 from apps.integrations.call_models import CallState, ProviderCall
-from apps.integrations.models import IntegrationIssue
+from apps.integrations.models import AuthorityRecord, IntegrationIssue
+from apps.integrations.serpro.models import ACTIVE_STATES, FirmIntegrationIssue
 from apps.obligations.models import AcquisitionOrigin, Document
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
@@ -144,25 +145,26 @@ def test_unusable_reply_is_decided_before_finality_and_owned(
 
 
 @pytest.mark.parametrize(
-    ("status", "state", "billed"),
+    ("status", "state", "billed", "code"),
     [
-        (400, CallState.FAILED, "nao"),
-        (403, CallState.DENIED, "sim"),
-        (404, CallState.FAILED, "nao"),
-        (429, CallState.FAILED, "nao"),
+        (400, CallState.FAILED, "nao", "guia_nao_obtida"),
+        # AXRM-045: a 403 without a catalogued code is an unknown cause.
+        (403, CallState.DENIED, "sim", "guia_recusa_desconhecida"),
+        (404, CallState.FAILED, "nao", "guia_nao_obtida"),
+        (429, CallState.FAILED, "nao", "guia_nao_obtida"),
     ],
 )
 def test_definitive_refusal_is_final_and_opens_owned_cycle_work(
-    guide_world: GuideWorld, status: int, state: str, billed: str
+    guide_world: GuideWorld, status: int, state: str, billed: str, code: str
 ) -> None:
     body = _wrapped(
         {"status": status, "mensagens": [{"codigo": "x", "texto": "y"}], "dados": ""}
     )
     with FakeSerpro((Reply(status=status, body=body), das_reply())) as peer:
         outcome = obtain(guide_world, peer.origin)
-        assert outcome.code == "guia_nao_obtida"
+        assert outcome.code == code
         rerun = obtain(guide_world, peer.origin)
-        assert rerun.code == "guia_nao_obtida"
+        assert rerun.code == code
         assert len(peer.requests) == 1
     call = the_call(guide_world)
     assert (call.state, call.billed) == (state, billed)
@@ -171,6 +173,45 @@ def test_definitive_refusal_is_final_and_opens_owned_cycle_work(
     assert problem.subject_ref == call.pk
     assert problem.owner_id is not None
     assert guide_documents(guide_world) == 0
+
+
+@pytest.mark.parametrize(
+    ("wire", "code", "firm_issue"),
+    [
+        ("AcessoNegado-ICGERENCIADOR-022", "guia_sem_procuracao", False),
+        ("AcessoNegado-ICGERENCIADOR-020", "guia_termo_recusado", True),
+        ("AcessoNegado-ICGERENCIADOR-016", "guia_credencial_plataforma", True),
+        ("AcessoNegado-ICGERENCIADOR-021", "guia_servico_nao_elegivel", True),
+        ("Erro-ICGERENCIADOR-031", "guia_falha_procuracoes", False),
+        ("AcessoNegado-ICGERENCIADOR-099", "guia_recusa_desconhecida", False),
+    ],
+    ids=["client", "termo", "platform", "service", "provider", "unknown"],
+)
+def test_a_denied_guide_names_its_cause_and_reaches_only_its_owner(
+    guide_world: GuideWorld, wire: str, code: str, *, firm_issue: bool
+) -> None:
+    # Given SERPRO refuses the billed guide with one reason code (A6, AXRM-045).
+    body = _wrapped({"status": 403, "mensagens": [{"codigo": f"[{wire}]"}]})
+    with FakeSerpro((Reply(status=403, body=body), das_reply())) as peer:
+        outcome = obtain(guide_world, peer.origin)
+        assert len(peer.requests) == 1
+    # Then the outcome names its cause and carries the bounded code, and "sem
+    # procuração" is said only for the client's own procuração.
+    assert outcome.code == code
+    assert outcome.provider_code == wire
+    label = pgmei.OUTCOME_LABELS[code]
+    assert label.startswith("Guia não obtida. ")
+    assert ("Sem procuração" in label) is (code == "guia_sem_procuracao")
+    call = the_call(guide_world)
+    assert (call.state, call.billed, call.provider_code) == ("negada", "sim", wire)
+    assert owned_exception(guide_world, pgmei.GUIDE_NOT_OBTAINED) is not None
+    # W2: SP-DAS needs no client procuração, so even its 022 demotes no authority.
+    with tenant_context(guide_world.tenant_id):
+        assert not AuthorityRecord.objects.filter(status="ausente_detectada")
+        assert not IntegrationIssue.objects.filter(reason="autorizacao_ausente")
+        assert not CycleException.objects.filter(reason_code="autorizacao_ausente")
+        opened = FirmIntegrationIssue.objects.filter(state__in=ACTIVE_STATES)
+        assert opened.exists() is firm_issue
 
 
 def test_worker_death_after_a_final_success_is_linked_by_the_daily_sweep(
