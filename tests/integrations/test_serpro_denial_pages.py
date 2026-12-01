@@ -266,20 +266,27 @@ def test_a_denied_sitfis_report_shows_the_403_of_the_call_that_ended_it(
 def test_a_report_ended_without_a_call_keeps_its_fixed_text_alone(
     world: World, settings: SettingsWrapper
 ) -> None:
-    # Given a pause mid-flight ends the report before its emission was sent,
-    # and its receipt records no call.
+    # Given this month's first report ended on a 403, so a denied call exists,
+    # and the next one ends on a pause before its emission is sent: its receipt
+    # records no call.
+    _ended(world, UNKNOWN_099)
     report = _protocol_received(world)
     settings.SERPRO_PAUSED = True
     world.clock.advance(seconds=30)
     ended = world.advance(report)
     with tenant_context(world.tenant_id):
         consultation = FederalConsultation.objects.get(pk=ended.consultation_id)
+        item = CycleException.objects.get(
+            reason_code=REPORT_FAILED, subject_ref=ended.pk
+        )
     assert (ended.state, consultation.provider_ref) == ("protocolo_expirado", "")
-    item = _item(world.tenant_id, REPORT_FAILED)
-    # Then both staff pages render the item with its fixed text and no 403.
+    # Then both staff pages render its item with the fixed text alone: the one
+    # recorded 403 shown is the first report's.
     for page in _pages(_staff(world.termo.tenant, world.termo.actor), item):
         assert "Nenhuma nova emissão é feita automaticamente" in page
-        assert DETAIL.findall(page) == []
+        assert DETAIL.findall(page) == [
+            f"Recusa registrada: {denial_text(UNKNOWN_099)}"
+        ]
 
 
 @pytest.mark.parametrize("code", [TERMO_054, UNKNOWN_099], ids=["termo", "unknown"])
