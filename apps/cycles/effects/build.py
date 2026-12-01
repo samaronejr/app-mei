@@ -80,10 +80,14 @@ class ManifestContext:
     now: datetime
 
 
-def initiation_capability(kind: ActionKind) -> str:
-    """Completion has its own capability; the other proposals are cycle work."""
+def initiation_capability(kind: str) -> str:
+    """Completion has its own capability; the other proposals are cycle work.
+
+    Compared by value: command authority reads the raw stored column, before the
+    row's kind or input is diagnosed.
+    """
     return (
-        "cycles.complete" if kind is ActionKind.CYCLE_COMPLETION else "cycles.operate"
+        "cycles.complete" if kind == ActionKind.CYCLE_COMPLETION else "cycles.operate"
     )
 
 

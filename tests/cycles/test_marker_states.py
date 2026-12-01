@@ -4,7 +4,7 @@ AXRM-022 22-05b1. Every marker is compared with the TARGET proposal: CONFLICT wh
 marker attached to it disagrees with it (this takes precedence, even beside an exact
 marker); EXACT when one agrees; OCCUPIED when none is attached but one holds its
 (tenant, client, business intent); otherwise ABSENT. Reviewer rulings 1-3 (2026-11-27)
-fix what each state permits; this part covers the readers, not the commands.
+fix what each state permits: 22-05b1 covers the readers, 22-05b2a the human commands.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from apps.clients.models import ClientAssignment
 from apps.core.tenancy import tenant_context
 from apps.cycles import bulk_views
 from apps.cycles import errors as cycle_errors
-from apps.cycles.bulk import BulkKind
+from apps.cycles.bulk import BulkItem, BulkItemState, BulkKind
 from apps.cycles.bulk_contracts import Selection
 from apps.cycles.completion_checks import completion_items
 from apps.cycles.display_completion import display_completion_items
@@ -43,6 +43,7 @@ from apps.cycles.models import (
     ActionProposal,
     Approval,
     ClientPublication,
+    CycleEvent,
     CycleState,
     EvidenceRequest,
     ProposalState,
@@ -50,13 +51,22 @@ from apps.cycles.models import (
     RequestState,
     ServiceCycle,
 )
-from apps.cycles.services.approvals import approve, propose
+from apps.cycles.models import Exception as CycleException
+from apps.cycles.services.approvals import approve, cancel, propose, reject
 from apps.cycles.services.bulk import preview_bulk
 from apps.cycles.services.cycle import open_cycle, transition_cycle
 from apps.cycles.services.proposed_transitions import propose_waiver
 from apps.cycles.services.requests import RequestFields, create_request, waive_request
+from apps.cycles.tasks import run_bulk_operation
+from apps.delivery.errors import IntentConflict
+from apps.delivery.models import OutboundMessage
 from apps.tenants.models import Tenant
+from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.cycles.approval_fixtures import approval_graph
+from tests.cycles.bulk_history import (
+    _as_eligible_before_this_part,
+    _queued_before_this_part,
+)
 from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
 from tests.cycles.test_execution_marker_kind import (
@@ -70,6 +80,7 @@ from tests.integrations.ciencia_storage_rows import (
     fiscal_proposal,
     legacy_proposal,
     storage_world,
+    waiver_inputs,
 )
 from tests.portal.request_fixtures import portal_setup
 
@@ -124,6 +135,42 @@ def _no_dml(statements: list[str]) -> None:
     """No attempted INSERT/UPDATE/DELETE, even one a savepoint later rolled back."""
     written = [sql for sql in statements if sql.lstrip().upper().startswith(WRITES)]
     assert written == [], written
+
+
+def _state(tenant: UUID, proposal: ActionProposal) -> tuple[object, ...]:
+    """The row and every table a refused command could have written."""
+    with tenant_context(tenant):
+        row = ActionProposal.objects.get(pk=proposal.pk)
+        return (
+            row.state,
+            row.version,
+            row.invalidation_reasons,
+            sorted(
+                ActionExecution.objects.values_list(
+                    "pk", "proposal_id", "business_intent_key", "action_kind"
+                )
+            ),
+            ActionProposal.objects.count(),
+            Approval.objects.count(),
+            CycleEvent.objects.count(),
+            OutboundMessage.objects.count(),
+            CycleException.objects.count(),
+        )
+
+
+def _email_blob(setup: ApprovalGraph) -> dict[str, object]:
+    """An email input that no longer decodes: its body is gone."""
+    data: dict[str, object] = dict(
+        ProposalInput(
+            action_kind=ActionKind.EMAIL_NOTICE,
+            step_key="notice-broken",
+            recipient_ids=(setup.contact.pk,),
+            subject="Aviso",
+            body="Corpo.",
+        ).as_data()
+    )
+    del data["body"]
+    return data
 
 
 STATES = {
@@ -214,12 +261,143 @@ def test_one_classification_decides_every_reader(history: str) -> None:
     assert single == rows[proposal.pk] == state
 
 
-def test_bulk_marks_a_conflict_ineligible() -> None:
-    """The advisory preview names a conflicted proposal, with an operator label.
+# A conflict is refused by every human command, under the locks, with no DML.
 
-    Rows M9 and R5. Refusing an older eligible preview when it is confirmed is the
-    stale-worker half of the commands' part.
-    """
+CONFLICTS = ["lone-wrong", "mixed", "email-other-key"]
+AWAITING_COMMANDS = ["approve", "reject", "cancel", "revalidate-actor"]
+SERVICE = "apps.cycles.services.approvals"
+
+
+def _conflict(history: str, proposal: ActionProposal) -> None:
+    if history == "lone-wrong":
+        marker(proposal, action_kind=wrong_kind(proposal))
+    elif history == "mixed":
+        marker(proposal)
+        marker(proposal, business_intent_key=OTHER_INTENT)
+    else:
+        marker(proposal, business_intent_key=OTHER_INTENT)
+
+
+@pytest.mark.parametrize("history", CONFLICTS)
+@pytest.mark.parametrize("command", AWAITING_COMMANDS)
+def test_a_conflicted_proposal_refuses_every_command_without_writing(
+    command: str, history: str
+) -> None:
+    setup = approval_graph(f"conflict-{command}-{history}")
+    proposal = setup.proposal
+    graph = setup.graph
+    tenant = graph.tenant.pk
+    _conflict(history, proposal)
+    before = _state(tenant, proposal)
+    version = proposal.version
+    calls: dict[str, Callable[[], object]] = {
+        "approve": lambda: approve(graph.actor, proposal.pk, expected_version=version),
+        "reject": lambda: reject(
+            graph.actor, proposal.pk, expected_version=version, reason="Não."
+        ),
+        "cancel": lambda: cancel(graph.staff, proposal.pk, expected_version=version),
+        "revalidate-actor": lambda: part_api(SERVICE, "revalidate_command")(
+            graph.actor, proposal.pk
+        ),
+    }
+    outcome, statements = _attempt(tenant, calls[command])
+    assert isinstance(outcome, IntentConflict), outcome
+    _no_dml(statements)
+    assert _state(tenant, proposal) == before
+
+
+def test_an_expired_conflicted_proposal_is_refused_before_its_expiry_is_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup = approval_graph("conflict-expired")
+    proposal = setup.proposal
+    tenant = setup.graph.tenant.pk
+    _conflict("lone-wrong", proposal)
+    before = _state(tenant, proposal)
+    later = timezone.now() + timedelta(days=3)
+    monkeypatch.setattr(timezone, "now", lambda: later)
+    outcome, statements = _attempt(
+        tenant,
+        lambda: approve(
+            setup.graph.actor, proposal.pk, expected_version=proposal.version
+        ),
+    )
+    monkeypatch.undo()
+    assert isinstance(outcome, IntentConflict), outcome
+    _no_dml(statements)
+    assert _state(tenant, proposal) == before
+
+
+@pytest.mark.parametrize("history", CONFLICTS)
+@pytest.mark.parametrize("command", ["cancel"])
+def test_an_approved_conflicted_proposal_is_neither_run_nor_withdrawn(
+    command: str, history: str
+) -> None:
+    setup = reviewable(f"conflict-approved-{command}-{history}")
+    proposal = setup.proposal
+    graph = setup.graph
+    _conflict(history, proposal)
+    before = _state(graph.tenant.pk, proposal)
+    calls: dict[str, Callable[[], object]] = {
+        "cancel": lambda: cancel(
+            graph.actor, proposal.pk, expected_version=proposal.version
+        ),
+    }
+    outcome, statements = _attempt(graph.tenant.pk, calls[command])
+    assert isinstance(outcome, IntentConflict), outcome
+    _no_dml(statements)
+    assert _state(graph.tenant.pk, proposal) == before
+
+
+@pytest.mark.parametrize(
+    "action", ["approve", "reject", "cancel", "revalidate", "execute"]
+)
+def test_a_forged_decision_on_a_conflicted_card_is_a_handled_refusal(
+    settings: SettingsWrapper, action: str
+) -> None:
+    setup = (
+        reviewable(f"conflict-card-{action}")
+        if action == "execute"
+        else approval_graph(f"conflict-card-{action}")
+    )
+    proposal = setup.proposal
+    tenant = setup.graph.tenant.pk
+    _conflict("lone-wrong", proposal)
+    before = _state(tenant, proposal)
+    response = _session(setup, settings).post(
+        reverse("approval-card", args=[proposal.pk]),
+        {"action": action, "expected_version": proposal.version, "reason": "Não."},
+    )
+    assert response.status_code == 422
+    assert _state(tenant, proposal) == before
+
+
+def test_a_forged_execute_by_a_visitor_without_the_right_keeps_today_s_answer(
+    settings: SettingsWrapper,
+) -> None:
+    """Control: the card's CONFLICT pre-check applies only behind the execute right."""
+    settings.ALLOWED_HOSTS = [".localhost", "localhost"]
+    setup = reviewable("conflict-card-visitor")
+    proposal = setup.proposal
+    graph = setup.graph
+    _conflict("lone-wrong", proposal)
+    staff = _staff(f"conflict-visitor-{uuid4().hex[:6]}@example.test")
+    _grant_for(graph.tenant, graph.actor, staff, client_ids=(graph.client.pk,))
+    session = _session_for(staff, f"{graph.tenant.slug}.localhost")
+    session.raise_request_exception = False
+    before = _state(graph.tenant.pk, proposal)
+    response = session.post(
+        reverse("approval-card", args=[proposal.pk]),
+        {"action": "execute", "expected_version": proposal.version},
+    )
+    assert response.status_code == 403
+    assert _state(graph.tenant.pk, proposal) == before
+
+
+def test_bulk_marks_a_conflict_ineligible_and_refuses_an_older_eligible_preview() -> (
+    None
+):
+    """The preview names a conflict (M9, R5); an older one is refused (A8)."""
     setup = approval_graph("conflict-bulk")
     graph = setup.graph
     tenant = graph.tenant
@@ -234,6 +412,15 @@ def test_bulk_marks_a_conflict_ineligible() -> None:
     item = operation.snapshot_json["items"][0]
     assert (item["eligible"], item["reason"]) == (False, "execution_conflict")
     assert bulk_views.REASONS.get(item["reason"])
+    stale = _as_eligible_before_this_part(operation, proposal.pk)
+    _queued_before_this_part(stale)
+    before = _state(tenant.pk, proposal)
+    run_bulk_operation(str(tenant.pk), str(stale.pk))
+    with tenant_context(tenant.pk):
+        refused = BulkItem.objects.get(operation=stale)
+    assert refused.state == BulkItemState.FAILED
+    assert refused.result_json.get("code") == "execution_refused"
+    assert _state(tenant.pk, proposal)[:6] == before[:6]
 
 
 def _occupied(slug: str) -> tuple[ApprovalGraph, ActionProposal]:
@@ -279,6 +466,25 @@ def test_the_card_keeps_an_occupied_proposal_decidable_but_not_executable(
     assert 'value="execute"' not in page
     assert "data-marker-occupied" in page
     assert "data-marker-conflict" not in page
+
+
+@pytest.mark.parametrize("command", ["approve", "reject", "cancel"])
+def test_an_occupied_proposal_keeps_its_decisions(command: str) -> None:
+    """Control: an intent held by another revision blocks execution, not decisions."""
+    setup, proposal = _occupied(f"occupied-{command}")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        if command == "approve":
+            result = approve(graph.actor, proposal.pk, expected_version=1).proposal
+            assert result.state == ProposalState.APPROVED
+        elif command == "reject":
+            result = reject(
+                graph.actor, proposal.pk, expected_version=1, reason="Não."
+            ).proposal
+            assert result.state == ProposalState.REJECTED
+        else:
+            result = cancel(graph.staff, proposal.pk, expected_version=1).proposal
+            assert result.state == ProposalState.CANCELLED
 
 
 def test_a_waiver_receipt_executed_after_its_approval_expired_proves_nothing(
@@ -504,3 +710,58 @@ def test_the_locked_waiver_proof_takes_the_same_queries_for_one_or_many() -> Non
                 == count + 1
             )
     assert counts[1] == counts[3], counts
+
+
+def _waiver_blob(world: StorageWorld, change: str) -> dict[str, object]:
+    data: dict[str, object] = dict(waiver_inputs(world).as_data())
+    if change == "incomplete-fiscal":
+        return {"action_kind": "fiscal_manifestation", "step_key": "ciencia"}
+    if change == "another-legacy-kind":
+        # A complete, decodable input of another known kind than the row's own.
+        return dict(
+            ProposalInput(
+                action_kind=ActionKind.EMAIL_NOTICE,
+                step_key="notice",
+                recipient_ids=(uuid4(),),
+                subject="Assunto",
+                body="Corpo.",
+            ).as_data()
+        )
+    if change == "unknown-discriminator":
+        data["action_kind"] = "retired_effect"
+    elif change == "missing-discriminator":
+        del data["action_kind"]
+    elif change == "non-text-discriminator":
+        data["action_kind"] = 7
+    elif change == "truncated-body":
+        del data["body"]
+    return data
+
+
+STORED_INPUTS = [
+    "incomplete-fiscal",
+    "another-legacy-kind",
+    "unknown-discriminator",
+    "missing-discriminator",
+    "non-text-discriminator",
+    "truncated-body",
+]
+
+
+@pytest.mark.parametrize("change", STORED_INPUTS)
+@pytest.mark.parametrize("command", ["approve"])
+def test_a_stored_input_that_contradicts_its_row_is_an_integrity_refusal(
+    world: StorageWorld, change: str, command: str
+) -> None:
+    row = fiscal_proposal(
+        world, blob=_waiver_blob(world, change), kind=ActionKind.REQUEST_WAIVER
+    )
+    graph = world.graph
+    before = _state(world.tenant_id, row)
+    calls: dict[str, Callable[[], object]] = {
+        "approve": lambda: approve(graph.actor, row.pk, expected_version=row.version),
+    }
+    outcome, statements = _attempt(world.tenant_id, calls[command])
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+    assert _state(world.tenant_id, row) == before
