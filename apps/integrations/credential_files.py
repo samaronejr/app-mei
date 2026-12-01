@@ -1,21 +1,23 @@
 """Certificate and key files the firm never stores (ADR 0008 custody; ruling R3).
 
 A submitted file is refused before storage when its basename has a certificate/key
-suffix, or its bytes are a standalone PEM certificate/key envelope or a DER X.509
-certificate, PKCS#12/PFX or PKCS#8 key container. Recognition is bounded and
+suffix, its bytes carry a PEM certificate/key boundary anywhere, or they are a DER (or
+BER) X.509 certificate, PKCS#12/PFX or PKCS#8 key container. Recognition is bounded and
 structural: a few DER elements are read, nothing is decoded, decrypted or logged, and a
-leading SEQUENCE tag alone never decides. An XML document that merely embeds a public
-certificate (a signed invoice) is none of these.
+leading SEQUENCE tag alone never decides. A signed invoice embeds its public
+certificate as bare base64, with no boundary, so it is none of these.
 """
 
 import re
 from typing import Final
 
 CERTIFICATE_SUFFIXES: Final = (".pfx", ".p12", ".pem", ".key", ".cer", ".crt", ".der")
+# Searched anywhere: RFC 7468 2 lets any text precede a boundary. A line anchor such
+# as (?m)^\s* would rescan the rest of the payload from every newline (quadratic).
 PEM: Final = re.compile(
-    rb"\A(?:\xef\xbb\xbf)?\s*-----BEGIN "
+    rb"-----BEGIN "
     rb"(?:(?:X509 |TRUSTED )?CERTIFICATE|(?:RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY"
-    rb"|PKCS7|PKCS12)-----"
+    rb"|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK|PKCS7|PKCS12)-----"
 )
 SEQUENCE: Final = 0x30
 INTEGER: Final = 0x02
@@ -25,6 +27,7 @@ OID: Final = 0x06
 EXPLICIT_0: Final = 0xA0
 LONG_FORM: Final = 0x80
 MAX_LENGTH_BYTES: Final = 4
+END_OF_CONTENTS: Final = b"\x00\x00"
 # RFC 7292 4: an authSafe is PKCS #7 data or signedData.
 AUTH_SAFE: Final = (
     bytes.fromhex("2a864886f70d010701"),
@@ -37,10 +40,14 @@ Element = tuple[int, int, int]  # tag, first value byte, end of value
 
 
 def _element(data: bytes, at: int, end: int) -> Element | None:
-    """One definite-length DER element starting at `at` and ending within `end`."""
+    """One DER or BER element starting at `at` and ending within `end`."""
     if at + 2 > end:
         return None
     tag, first = data[at], data[at + 1]
+    if first == LONG_FORM:
+        # BER's indefinite length (RFC 7292 allows BER; NSS writes it) runs to the
+        # enclosing element's end, which bounds every read beneath it.
+        return tag, at + 2, end
     if first < LONG_FORM:
         size, start = first, at + 2
     else:
@@ -73,7 +80,13 @@ def _value(data: bytes, element: Element) -> bytes:
 
 def _der_container(data: bytes) -> bool:
     outer = _element(data, 0, len(data))
-    if outer is None or outer[0] != SEQUENCE or outer[2] != len(data):
+    if (
+        outer is None
+        or outer[0] != SEQUENCE
+        or outer[2] != len(data)
+        # BER's indefinite outer element is standalone only if end-of-contents ends it.
+        or (data[1] == LONG_FORM and not data.endswith(END_OF_CONTENTS))
+    ):
         return False
     parts = _children(data, outer)
     tags = [element[0] for element in parts]
@@ -105,9 +118,10 @@ def _der_container(data: bytes) -> bool:
 
 
 def credential_file(name: str, payload: bytes) -> bool:
-    """Whether a submitted file is a standalone certificate or private key."""
+    """Whether a submitted file is, or carries, a certificate or private key."""
     return (
         name.lower().endswith(CERTIFICATE_SUFFIXES)
-        or PEM.match(payload) is not None
+        # UTF-16/32 text is the same boundary with NUL bytes between its characters.
+        or PEM.search(payload.replace(b"\x00", b"")) is not None
         or _der_container(payload)
     )
