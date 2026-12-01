@@ -398,6 +398,10 @@ def _provenance(
     provenance = (
         _binding(context, client) if extraction.summary_only else {"role_basis": "xml"}
     )
+    # Gap 2: the validated server-side producer; a provider only for provider capture.
+    provenance["source"] = context.source
+    if context.source == "captura":
+        provenance["provider"] = context.provider
     if context.fiscal_state is not None:
         provenance["status_basis"] = "provider_snapshot"
     if extraction.authorized_on is not None and environment_matches(

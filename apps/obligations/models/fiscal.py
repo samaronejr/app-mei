@@ -6,6 +6,8 @@ from django.db import models
 from django.utils import timezone
 
 from apps.core.models import TenantScopedModel
+from apps.obligations.fiscal_origin import LABELS as ORIGIN_LABELS
+from apps.obligations.fiscal_origin import current_origin
 
 
 class FiscalDocument(TenantScopedModel):
@@ -62,6 +64,26 @@ class FiscalDocument(TenantScopedModel):
     )
     version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(default=timezone.now)
+
+    @property
+    def current_origin(self) -> str:
+        """The producer recorded on the current head (`source` is the first one)."""
+        return self._current_producer[0]
+
+    @property
+    def current_origin_label(self) -> str:
+        """The pt-BR label of the current head's producer."""
+        return ORIGIN_LABELS[self.current_origin]
+
+    @property
+    def current_provider(self) -> str:
+        """The provider proved for the current head, or empty."""
+        return self._current_producer[1]
+
+    @property
+    def _current_producer(self) -> tuple[str, str]:
+        revision = self.current_revision
+        return current_origin(revision.provenance if revision else None)
 
     class Meta(TenantScopedModel.Meta):
         """Tenant-led identity and period lookup."""

@@ -7,7 +7,7 @@
     <p>{{ fiscal.client.legal_name }} · CNPJ {{ fiscal.client.cnpj|cnpj_mask }}</p>
     <h2 class="mt-2 font-semibold break-all">{{ fiscal.document_key }}</h2>
     <p class="mt-2">{{ fiscal.family }} · {% if fiscal.client_role == 'destinatario' or fiscal.client_role == 'tomador' %}Recebido{% else %}Emitido{% endif %} · {{ fiscal.fiscal_state }}</p>
-    <p class="text-sm">{% if fiscal.source == 'captura' %}Capturado do provedor{% elif fiscal.source == 'upload_cliente' %}Enviado pelo cliente{% else %}Importado pela equipe{% endif %} · {{ fiscal.provider }} · {{ fiscal.environment }} · versão {{ fiscal.current_revision.provider_version }}</p>
+    <p class="text-sm"><span data-current-origin="{{ fiscal.current_origin }}">{{ fiscal.current_origin_label }}</span>{% if fiscal.current_provider %} · <span data-current-provider="{{ fiscal.current_provider }}">{{ fiscal.current_provider }}</span>{% endif %} · {{ fiscal.environment }} · versão {{ fiscal.current_revision.provider_version }}</p>
     <p class="text-sm">Observado em {{ fiscal.current_revision.observed_at|data_hora }} · contraparte {{ fiscal.counterpart_name }} · {{ fiscal.counterpart_id }}</p>
     <p class="text-sm">Emissão {{ fiscal.issue_date|date:'d/m/Y'|default:'não informada' }} · competência {{ fiscal.competence|date:'m/Y'|default:'não informada' }} · total {{ fiscal.total|default_if_none:'não informado' }}</p>
     <a class="ui-link mt-3 inline-block" href="{% url 'document-queue' %}?fila=fiscais">Voltar para documentos fiscais</a>
