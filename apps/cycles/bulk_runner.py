@@ -234,6 +234,8 @@ def _execute_guide_claim(claim: BulkClaim) -> None:
                 else BulkItemState.FAILED
             )
             result = {"code": outcome.code, "call_id": str(outcome.call_id)}
+            if outcome.provider_code:
+                result["provider_code"] = outcome.provider_code
     with tenant_context(claim.tenant_id):
         operation, item = _claimed_item(claim)
         _finish_item(operation, item, state, result)

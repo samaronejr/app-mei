@@ -359,6 +359,7 @@ def _render_detail(
                 profile=reads.profile,
                 requests=reads.requests,
                 links=reads.links,
+                attempt=reads.guide_attempt,
             ),
             "unmet": unmet,
             "completion_checklist": checklist,

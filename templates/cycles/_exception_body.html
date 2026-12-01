@@ -2,6 +2,7 @@
     <p id="exception-state-{{ row.exception.pk }}" data-state="{{ row.exception.state }}">{{ row.exception.get_state_display }}</p>
     {% if row.error %}<div id="exception-error-{{ row.exception.pk }}" role="alert" tabindex="-1" data-dialog-focus class="ui-panel p-3">{{ row.error }}</div>{% endif %}
     <p class="text-sm">Próxima ação: {{ row.internal.next_action }}</p>
+    {% if row.detail %}<p class="break-words text-sm" data-exception-detail>Recusa registrada: {{ row.detail }}</p>{% endif %}
     {% if row.evidence %}
     <ul class="grid gap-2 text-sm" aria-label="Evidências da pendência">
       {% for evidence in row.evidence %}<li><a id="exception-evidence-{{ row.exception.pk }}-{{ forloop.counter }}" data-exception-evidence class="ui-link break-words" href="{{ evidence.url }}">{{ evidence.label }}</a></li>{% endfor %}

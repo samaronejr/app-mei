@@ -8,6 +8,7 @@ code (scan unavailable, divergent document). Codes are opted in here. A new
 registration is never waivable until this list names it.
 """
 
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import date
 from typing import Final
@@ -43,7 +44,9 @@ class ExceptionReason:
 
     `next_action` and `label` are firm-internal copy. Only `client_message`
     is ever rendered in the portal, and only when `client_visible` is set. Both
-    are fixed registry text, never user input.
+    are fixed registry text, never user input. `detail`, when a reason registers
+    one, reads what its items' subjects recorded, in one batch per page, for staff
+    to see next to `next_action`; it is rendered, never stored or shown to clients.
     """
 
     next_action: str
@@ -51,6 +54,7 @@ class ExceptionReason:
     client_visible: bool = False
     label: str = ""
     client_message: str = ""
+    detail: Callable[[Collection[UUID]], dict[UUID, str]] | None = None
 
     def __post_init__(self) -> None:
         """Refuse a client-visible reason without the sentence the client reads."""
