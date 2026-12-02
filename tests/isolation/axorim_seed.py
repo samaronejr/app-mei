@@ -118,6 +118,16 @@ class SeedContext:
     rows: dict[str, models.Model] = dc_field(default_factory=dict)
 
 
+# Platform rows without tenant data (SWEEP_EXEMPTIONS in test_model_inventory.py).
+PLATFORM_LABELS: Final = frozenset(
+    {
+        "integrations.ProviderExecutionEpoch",
+        "integrations.OperatorAlert",
+        "integrations.SerproPlatformHold",
+    }
+)
+
+
 def axorim_models() -> list[type[models.Model]]:
     """Every model the sweep covers, in dependency-friendly order."""
     selected: list[type[models.Model]] = []
@@ -125,7 +135,7 @@ def axorim_models() -> list[type[models.Model]]:
         selected.extend(
             model
             for model in django_apps.get_app_config(label).get_models()
-            if model._meta.label != "integrations.ProviderExecutionEpoch"
+            if model._meta.label not in PLATFORM_LABELS
         )
     selected.extend(
         django_apps.get_model("clients", name) for name in NEW_CLIENT_MODELS

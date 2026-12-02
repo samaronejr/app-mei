@@ -13,6 +13,7 @@ from xml.etree.ElementTree import Element
 
 import pytest
 from defusedxml import ElementTree
+from django.apps import apps as django_apps
 from django.core.exceptions import PermissionDenied
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
@@ -819,7 +820,7 @@ def test_daily_sweep_owns_unsettled_submissions_after_the_latest_settled_one(
     ["AcessoNegado-ICGERENCIADOR-016", "AcessoNegado-ICGERENCIADOR-021"],
     ids=["credential", "service"],
 )
-def test_a_platform_403_keeps_the_termo_in_force_while_the_firm_issue_opens(
+def test_a_platform_403_keeps_the_termo_in_force_and_holds_serpro(
     world: SyntheticTermo, code: str
 ) -> None:
     # Given an accepted termo in force, and a newer signed one that SERPRO answers
@@ -828,20 +829,23 @@ def test_a_platform_403_keeps_the_termo_in_force_while_the_firm_issue_opens(
         assert submit(world, peer.origin) == "sucesso"
         assert submit(world, peer.origin, version=2) == "negada"
         assert len(peer.requests) == 2
-    # Then the accepted termo still governs, and the interim firm issue opens,
-    # citing only the refused call.
+    # Then the accepted termo still governs and no firm work opens: SERPRO is held
+    # for every tenant with that code's cause (AXRM-045).
     with tenant_context(world.tenant.pk):
         head = termo_head(world.connection.pk)
         assert head is not None
         assert head.status == "aceito"
         assert termo_in_force(world.connection.pk, timezone.localdate())
-        refused = FirmProviderCall.objects.get(state="negada")
-        owned = list(
-            FirmIntegrationIssue.objects.filter(state__in=ACTIVE_STATES).values_list(
-                "reason", "evidence_refs"
-            )
-        )
-    assert owned == [(PROC_MISSING, [str(refused.pk)])]
+        assert FirmProviderCall.objects.get(state="negada").provider_code == code
+        assert not FirmIntegrationIssue.objects.filter(state__in=ACTIVE_STATES)
+    hold = [
+        row
+        for model in django_apps.get_app_config("integrations").get_models()
+        if model.__name__ == "SerproPlatformHold"
+        for row in model._default_manager.values("cause", "provider_code")
+    ]
+    cause = "credencial_plataforma" if code.endswith("016") else "servico_nao_elegivel"
+    assert hold == [{"cause": cause, "provider_code": code}]
 
 
 def test_a_termo_403_whose_worker_dies_before_settling_is_owned_by_its_call(

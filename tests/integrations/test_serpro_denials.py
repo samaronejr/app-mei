@@ -2,9 +2,10 @@
 
 Table-driven over every HTTP 403 code of the official message table (fixture read
 2026-11-22): cause, owner, effect on the client's authority, billing and copy.
-Only the client-procuracao group demotes an authority; a firm-termo or platform
-code opens the firm issue, which refuses that firm's next calls; a provider
-failure demotes nothing; an unknown code is `incerto`. No 403 is ever re-sent.
+Only the client-procuracao group demotes an authority; a firm-termo code opens
+the firm issue, which refuses that firm's next calls; a platform code holds SERPRO
+for every tenant and raises one operator alert; a provider failure demotes
+nothing; an unknown code is `incerto`. No 403 is ever re-sent.
 """
 
 import hashlib
@@ -15,13 +16,17 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from importlib import import_module
 from importlib.util import find_spec
+from io import StringIO
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Final
 from uuid import UUID, uuid4
 
 import pytest
-from django.db import connection
+import sentry_sdk
+from django.apps import apps as django_apps
+from django.core.management import call_command, get_commands
+from django.db import IntegrityError, connection, transaction
 from django.db.models import F
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -61,6 +66,7 @@ from apps.integrations.serpro.models import (
 from apps.integrations.serpro.parties import termo_parties
 from apps.integrations.serpro.payments_panel import federal_payments_panel as panel
 from apps.integrations.serpro.payments_panel import page_calls, query_detail
+from apps.integrations.serpro.qualification import synthetic_termo
 from apps.integrations.serpro.reauthentication import COMPLETE_401
 from apps.integrations.serpro.work import ADMISSION_REFUSED, CLIENT_ABSENT, TERMO_PREFIX
 from apps.integrations.transport_types import ProviderResponse
@@ -74,6 +80,7 @@ from tests.integrations.pagtoweb_support import World, denied, page, world
 from tests.integrations.serpro_support import serpro_module
 from tests.integrations.test_pagtoweb import receipts, runner, settled
 from tests.integrations.test_pagtoweb_ownership import lease_runs_out
+from tests.integrations.test_transport_privacy import captured_events
 
 __all__ = ["world"]
 # Only the flows touch the database; the table and code checks are pure.
@@ -148,9 +155,10 @@ CAUSE_OF: Final = {
     number: cause for cause, numbers in EXPECTED.items() for number in numbers
 }
 DENIALS: Final = [row for row in TABLE["messages"] if row["http_status"] == 403]
-# Every other cause ends `falha`; these three also stop the firm's next calls.
+# Every other cause ends `falha`.
 ENDING: Final = {CLIENT: "sem_procuracao", UNKNOWN: "incerto"}
-FIRM_STOPS: Final = frozenset({TERMO, "credencial_plataforma", "servico_nao_elegivel"})
+PLATFORM: Final = frozenset({"credencial_plataforma", "servico_nao_elegivel"})
+PLATFORM_016: Final = "AcessoNegado-ICGERENCIADOR-016"
 C22: Final = "AcessoNegado-ICGERENCIADOR-022"
 TERMO_020: Final = "AcessoNegado-ICGERENCIADOR-020"
 A07: Final = "Aviso-ICGERENCIADOR-007"
@@ -171,6 +179,43 @@ def denials_api() -> ModuleType:
     """Assert the classification exists before importing, so the red is an assert."""
     assert find_spec("apps.integrations.serpro.denials") is not None
     return import_module("apps.integrations.serpro.denials")
+
+
+def alerts_api() -> ModuleType:
+    """Assert the operator-alert function exists before importing it."""
+    assert find_spec("apps.integrations.operator_alerts") is not None
+    return import_module("apps.integrations.operator_alerts")
+
+
+def platform_rows(name: str, **filters: object) -> list[dict[str, Any]]:
+    """Rows of a platform table, read through the registry (none before 45-hold)."""
+    return [
+        row
+        for model in django_apps.get_app_config("integrations").get_models()
+        if model.__name__ == name
+        for row in model._default_manager.filter(**filters).values()
+    ]
+
+
+def held() -> bool:
+    return bool(platform_rows("SerproPlatformHold", held_since__isnull=False))
+
+
+def active_alerts() -> list[tuple[str, str]]:
+    rows = platform_rows("OperatorAlert", cleared_at__isnull=True)
+    return sorted((row["code"], row["detail_code"]) for row in rows)
+
+
+@pytest.fixture
+def sentry_events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    """Every Sentry message the code under test captures, in order."""
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def capture(message: str, **kwargs: Any) -> None:  # noqa: ANN401
+        events.append((message, kwargs))
+
+    monkeypatch.setattr(sentry_sdk, "capture_message", capture)
+    return events
 
 
 def body_403(*codes: str, text: str = "synthetic") -> bytes:
@@ -298,7 +343,7 @@ def test_a_403_keeps_a_catalogued_code_first_and_never_text(
 @DB
 @pytest.mark.parametrize("row", DENIALS, ids=_code)
 def test_every_documented_403_reaches_only_its_own_owner(
-    world: World, row: dict[str, Any]
+    world: World, row: dict[str, Any], sentry_events: list[Any]
 ) -> None:
     code = _code(row)
     cause = CAUSE_OF[_number(code)]
@@ -321,7 +366,14 @@ def test_every_documented_403_reaches_only_its_own_owner(
         [ending],
         "ausente_detectada" if cause == CLIENT else "ativa",
         ["pagtoweb"] if cause == CLIENT else [],
-        [[str(call.pk)]] if cause in FIRM_STOPS else [],
+        [[str(call.pk)]] if cause == TERMO else [],
+    )
+    # A platform cause holds SERPRO for every tenant, with one alert and event.
+    platform = cause in PLATFORM
+    assert (held(), active_alerts(), len(sentry_events)) == (
+        platform,
+        [(f"serpro_{cause}", code)] if platform else [],
+        int(platform),
     )
     # And the copy says "Sem procuracao" for the client's own procuracao only.
     detail = history(world, query)
@@ -667,26 +719,63 @@ def test_a_missing_tariff_refuses_with_its_own_code(
 
 
 @DB
-def test_a_platform_403_names_the_platform_on_the_firms_next_refusal(
-    world: World,
+def test_a_platform_403_holds_every_tenant_with_one_alert_until_cleared(
+    world: World, sentry_events: list[tuple[str, dict[str, Any]]]
 ) -> None:
-    # Given an accepted termo in force, and SERPRO refusing the platform's
-    # contratante certificate (016) on this firm's consultation.
-    platform = "AcessoNegado-ICGERENCIADOR-016"
-    world.script(denied(code=platform))
-    world.consult()
-    # When the firm's next consultation is refused before any byte.
-    refused = world.consult(nonce="consulta-2")
-    assert len(world.sent()) == 1
-    # Then it names the platform's 016, never a refused or missing termo.
-    assert (refused.state, refused.failure_code) == (
+    # Given a second firm admitted on the same SERPRO deployment, and a third
+    # whose termo is not sent yet.
+    second = support.admit(world.gateway)
+    third = synthetic_termo("fake")
+    world.script(denied(code=PLATFORM_016))
+    # When SERPRO refuses the first firm's consultation for the platform's
+    # contratante certificate (016).
+    first = world.consult()
+    assert (first.state, first.failure_code) == ("falha", PLATFORM_016)
+    # Then no firm sends another call: not this one, not the second one, which
+    # admission refuses at reservation as it refuses a pause ...
+    world.consult(nonce="consulta-2")
+    refused_b = second.consult(nonce="consulta-b")
+    assert (len(world.sent()), second.calls()) == (1, [])
+    assert (refused_b.state, refused_b.failure_code) == (
         "falha",
-        first_issue(world, platform),
+        "integracao_bloqueada",
     )
-    detail = history(world, refused)
-    assert "bloqueio do escritório" in detail
-    assert platform in detail
-    assert "termo" not in detail
+    # ... and not even a third firm's free termo submission.
+    with tenant_context(third.tenant.pk):
+        version = ProviderConnection.objects.get(pk=third.connection.pk).version
+    submission = TermoSubmission(
+        third.connection.pk,
+        third.document.pk,
+        version,
+        third.parties,
+        world.gateway.origin,
+    )
+    with pytest.raises(AdmissionDeniedError) as refused:
+        submit_termo(third.actor, third.tenant.pk, submission)
+    assert (str(refused.value), world.sent("/Apoiar")) == ("pausada", [])
+    # And the platform raised one alert and one Sentry event; no firm or client
+    # work opened and no authority changed.
+    assert active_alerts() == [("serpro_credencial_plataforma", PLATFORM_016)]
+    assert [message for message, _ in sentry_events] == [
+        "operator_alert:serpro_credencial_plataforma"
+    ]
+    assert (effects(world)[1:], effects(second)[1:]) == (
+        ("ativa", [], []),
+        ("ativa", [], []),
+    )
+    # When the operator lifts the hold after fixing the credential.
+    out = StringIO()
+    call_command("serpro_platform_hold", stdout=out)
+    status = out.getvalue().splitlines()[0]
+    assert status.startswith("serpro_hold=held since=")
+    assert status.endswith(f"cause=credencial_plataforma code={PLATFORM_016}")
+    out = StringIO()
+    call_command("serpro_platform_hold", "--clear", stdout=out)
+    assert out.getvalue().strip() == "serpro_hold=lifted; alerts_cleared=1"
+    # Then calls go again and the alert is gone.
+    world.script(page([]))
+    assert second.consult(nonce="consulta-c").state == "nada_localizado"
+    assert (held(), active_alerts(), len(world.sent())) == (False, [], 2)
 
 
 def _revoke(world: World) -> None:
@@ -822,12 +911,11 @@ def test_a_cleared_termo_refusal_reads_cleared_though_another_block_opened(
     query = _stopped_at_settlement(world, monkeypatch, lambda: lapsed.update(now=True))
     [call] = world.calls()
     assert call.provider_code.startswith("termo_nao_vigente-v")
-    # When the termo is in force again, and another client's 016 then opens a
-    # different block (the platform's) on the same connection.
+    # When the termo is in force again, and another client's 020 then opens a
+    # different block (the firm issue) on the same connection.
     lapsed["now"] = False
-    platform = "AcessoNegado-ICGERENCIADOR-016"
     other = _second_client(world)
-    world.script(denied(code=platform))
+    world.script(denied(code=TERMO_020))
     payments.consult_payments(other, support.WINDOW, actor=None, nonce="consulta-b")
     assert effects(world)[3] != []
     # Then this client's redelivered refusal reads as its own cleared block.
@@ -839,7 +927,7 @@ def test_a_cleared_termo_refusal_reads_cleared_though_another_block_opened(
     )
     detail = history(world, settled)
     assert f"registro {call.provider_code}" in detail
-    assert platform not in detail
+    assert TERMO_020 not in detail
 
 
 def first_issue(world: World, code: str = "") -> str:
@@ -888,9 +976,9 @@ def test_a_resolved_issue_stays_cleared_though_a_replacement_opened(
     assert call.provider_code == first
     with tenant_context(world.termo.tenant.pk):
         FirmIntegrationIssue.objects.update(state="resolvida")
-    # When another client's 016 opens a replacement issue before this settles.
+    # When another client's 020 opens a replacement issue before this settles.
     other = _second_client(world)
-    world.script(denied(code="AcessoNegado-ICGERENCIADOR-016"))
+    world.script(denied(code=TERMO_020))
     payments.consult_payments(other, support.WINDOW, actor=None, nonce="consulta-b")
     with tenant_context(world.termo.tenant.pk):
         assert FirmIntegrationIssue.objects.filter(
@@ -1031,10 +1119,10 @@ def test_a_termo_gone_on_redelivery_after_a_billed_page_states_that_page(
 def test_the_block_an_sp_termo_403_opens_freezes_that_firm_calls_code(
     world: World,
 ) -> None:
-    # Given the firm's SP-TERMO call answers 403/016: the issue it opens cites
+    # Given the firm's SP-TERMO call answers 403/020: the issue it opens cites
     # only that firm call, never a client page.
-    termo, platform = world.termo, "AcessoNegado-ICGERENCIADOR-016"
-    world.script(denied(code=platform))
+    termo = world.termo
+    world.script(denied(code=TERMO_020))
     with tenant_context(termo.tenant.pk):
         version = ProviderConnection.objects.get(pk=termo.connection.pk).version
     submit_termo(
@@ -1048,11 +1136,11 @@ def test_the_block_an_sp_termo_403_opens_freezes_that_firm_calls_code(
             world.gateway.origin,
         ),
     )
-    # Then the block a refusal would record now freezes that call's 016.
+    # Then the block a refusal would record now freezes that call's 020.
     work = import_module("apps.integrations.serpro.work")
     with tenant_context(termo.tenant.pk):
         connection = ProviderConnection.objects.get(pk=termo.connection.pk)
-        assert work.firm_block(connection) == first_issue(world, platform)
+        assert work.firm_block(connection) == first_issue(world, TERMO_020)
 
 
 @DB
@@ -1189,15 +1277,15 @@ def test_a_saved_quota_refusal_wins_over_a_gone_termo_on_redelivery(
 def test_a_firm_termo_call_403_after_the_claim_is_frozen_in_the_refusal(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Given this page claimed, then the firm's SP-TERMO call answers 403/016
+    # Given this page claimed, then the firm's SP-TERMO call answers 403/020
     # before the page dispatches (the connection version moves): that firm call
     # opens the issue, and admission names it at dispatch, never a bare refusal.
-    termo, platform = world.termo, "AcessoNegado-ICGERENCIADOR-016"
+    termo = world.termo
     real = import_module("apps.integrations.call_protocol").claim
 
     def claim_then_termo_403(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         ticket = real(*args, **kwargs)
-        world.script(denied(code=platform))
+        world.script(denied(code=TERMO_020))
         with tenant_context(termo.tenant.pk):
             version = ProviderConnection.objects.get(pk=termo.connection.pk).version
         submit_termo(
@@ -1216,12 +1304,12 @@ def test_a_firm_termo_call_403_after_the_claim_is_frozen_in_the_refusal(
     monkeypatch.setattr(payments, "claim", claim_then_termo_403)
     refused = world.consult()
     assert world.sent() == []
-    # Then the refusal froze the 016 that firm call recorded, and history names it.
+    # Then the refusal froze the 020 that firm call recorded, and history names it.
     assert (refused.state, refused.failure_code) == (
         "falha",
-        first_issue(world, platform),
+        first_issue(world, TERMO_020),
     )
-    assert platform in history(world, refused)
+    assert TERMO_020 in history(world, refused)
 
 
 # The definitive 401 a retry claim follows (`serpro/reauthentication.py:27-50`).
@@ -4727,3 +4815,117 @@ def test_a_page_403_settled_after_its_owner_repaired_it_reopens_nothing(
     ending = "sem_procuracao" if code == C22 else "falha"
     assert (query.state, query.failure_code) == (ending, code)
     assert _owners(world) == REPAIRED
+
+
+@pytest.mark.django_db
+def test_the_hold_keeps_its_first_cause_and_each_cause_raises_one_alert(
+    sentry_events: list[tuple[str, dict[str, Any]]],
+    django_capture_on_commit_callbacks: Any,  # noqa: ANN401
+) -> None:
+    alerts = alerts_api()
+    service = "AcessoNegado-ICGERENCIADOR-021"
+    # Before any platform denial there is no hold to show.
+    out = StringIO()
+    call_command("serpro_platform_hold", stdout=out)
+    assert out.getvalue().splitlines() == ["serpro_hold=none"]
+    with django_capture_on_commit_callbacks(execute=True):
+        alerts.hold_serpro("credencial_plataforma", PLATFORM_016)
+        alerts.hold_serpro("servico_nao_elegivel", service)
+        alerts.hold_serpro("credencial_plataforma", "AcessoNegado-ICGERENCIADOR-045")
+    # One error-level event per new alert, each with its fixed fingerprint.
+    assert [(m, kw["level"], kw["fingerprint"]) for m, kw in sentry_events] == [
+        (f"operator_alert:serpro_{c}", "error", ["operator-alert", f"serpro_{c}"])
+        for c in ("credencial_plataforma", "servico_nao_elegivel")
+    ]
+    hold = platform_rows("SerproPlatformHold")
+    assert [(row["cause"], row["provider_code"]) for row in hold] == [
+        ("credencial_plataforma", PLATFORM_016)
+    ]
+    assert active_alerts() == [
+        ("serpro_credencial_plataforma", PLATFORM_016),
+        ("serpro_servico_nao_elegivel", service),
+    ]
+    # Another platform alert keeps its own row, and lifting the hold leaves it.
+    other = alerts.raise_operator_alert("provedor_indisponivel")
+    assert alerts.active_alerts()[-1] == (other, alerts.DEFAULT_ALERT_LABEL)
+    assert alerts.clear_serpro_hold() == 2
+    assert (active_alerts(), alerts.serpro_held()) == (
+        [("provedor_indisponivel", "")],
+        False,
+    )
+    out = StringIO()
+    call_command("serpro_platform_hold", stdout=out)
+    assert out.getvalue().splitlines() == [
+        "serpro_hold=none",
+        f"alert=provedor_indisponivel code= since={other.raised_at.isoformat()}",
+    ]
+    # And a lifted hold is set again by the next platform denial.
+    alerts.hold_serpro("servico_nao_elegivel", service)
+    assert alerts.serpro_held()
+    # An alert row carries codes only, never provider text.
+    with pytest.raises(IntegrityError), transaction.atomic():
+        alerts.OperatorAlert.objects.create(code="serpro_x", detail_code="texto livre")
+
+
+@pytest.mark.django_db
+def test_an_alert_reaches_sentry_through_production_scrubbing_once(
+    django_capture_on_commit_callbacks: Any,  # noqa: ANN401
+) -> None:
+    # Given the production before_send hook and a capturing transport.
+    alerts = alerts_api()
+    code = "serpro_credencial_plataforma"
+
+    def emit() -> None:
+        with django_capture_on_commit_callbacks(execute=True):
+            alerts.raise_operator_alert(code, PLATFORM_016)
+            alerts.raise_operator_alert(code, PLATFORM_016)
+
+    # When the same alert is raised twice.
+    events = captured_events(emit)
+    # Then one error-level event arrives, with its fixed fingerprint and codes only.
+    assert [
+        (event["message"], event["level"], event["fingerprint"], event["tags"])
+        for event in events
+    ] == [
+        (
+            f"operator_alert:{code}",
+            "error",
+            ["operator-alert", code],
+            {"alert_code": code, "provider_code": PLATFORM_016},
+        )
+    ]
+
+
+@DB
+def test_the_listing_command_names_each_demoted_authority_and_writes_nothing(
+    world: World,
+) -> None:
+    assert "serpro_denied_authorities" in get_commands()
+    # Given a client 403 that demoted the client's PAGTOWEB authority.
+    world.script(denied(code="Erro-ICGERENCIADOR-032"))
+    world.consult()
+    [call] = world.calls()
+
+    def counts() -> tuple[int, ...]:
+        with tenant_context(world.termo.tenant.pk):
+            return tuple(
+                model.objects.count()
+                for model in (ProviderCall, IntegrationIssue, FirmIntegrationIssue)
+            )
+
+    before = counts()
+    out = StringIO()
+    call_command("serpro_denied_authorities", stdout=out)
+    # Then it lists that revision with the stored code, and changes nothing.
+    line = (
+        f"tenant={world.termo.tenant.pk} client={world.termo.client.pk} "
+        f"service=pagtoweb call={call.pk} code=Erro-ICGERENCIADOR-032 "
+        "cause=procuracao_cliente current="
+    )
+    assert out.getvalue().splitlines() == [f"{line}sim", "authorities_listed=1"]
+    assert counts() == before
+    # When staff declare and verify it again, the demotion is history only.
+    support.declare_and_verify(world.termo)
+    out = StringIO()
+    call_command("serpro_denied_authorities", stdout=out)
+    assert out.getvalue().splitlines() == [f"{line}nao", "authorities_listed=1"]

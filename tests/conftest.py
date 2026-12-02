@@ -91,6 +91,9 @@ PORTAL_DENIED_TABLES = (
     "integrations_providercallattempt",
     "integrations_providereffectbarrier",
     "integrations_providerexecutionepoch",
+    # AXRM-045: platform operator alerts and the SERPRO hold, codes only.
+    "integrations_operatoralert",
+    "integrations_serproplatformhold",
     # AXRM-009: the client-less SP-TERMO submission and its attempt receipts.
     "integrations_firmprovidercall",
     "integrations_firmprovidercallattempt",
