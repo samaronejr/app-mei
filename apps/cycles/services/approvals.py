@@ -284,9 +284,9 @@ def _fenced_proposal(
 ) -> LockedProposal:
     """Authorize, lock, classify the LOCKED row, then decode its stored input.
 
-    The human commands' fence: a CONFLICT is refused before any decode, decision,
-    invalidation or cancellation. The executor and the outbox keep `_locked_proposal`
-    until their own parts move them here.
+    The commands' and the executor's fence: a CONFLICT is refused before any decode,
+    decision, invalidation, cancellation or execution. The outbox keeps
+    `_locked_proposal` until its own part moves it here.
     """
     require_enabled()
     candidate = ActionProposal.objects.filter(pk=proposal_id).first()
@@ -855,18 +855,14 @@ def revalidate(
     return result
 
 
-@transaction.atomic
-def revalidate_command(
-    actor: User, proposal_id: UUID, *, expected_version: int | None = None
-) -> DecisionResult:
-    """Revalidate for the card: fenced, carrying the locked marker state in its result.
+def _live_result(locked: LockedProposal) -> DecisionResult:
+    """Write-capable revalidation of a fenced row, carrying its locked marker state.
 
-    Transitional twin of `revalidate`, which keeps serving the executor and the outbox
-    until their own parts move them onto the fence; its quorum tail is copied here.
+    It may persist an invalidation for drift, expiry or a missing quorum, so a caller
+    makes every structural refusal first. The legacy `revalidate` keeps its own copy of
+    the quorum tail for the outbox until that part moves onto the fence.
     """
-    scope, proposal, spec, decisions, state, _receipt = _fenced_proposal(
-        actor, proposal_id, expected_version, _may_revalidate
-    )
+    scope, proposal, spec, decisions, state, _receipt = locked
     result = replace(_revalidate(scope, proposal, spec, decisions), state=state)
     if result.live:
         approved = [
@@ -888,6 +884,19 @@ def revalidate_command(
             _invalidate(scope, proposal, reasons, now=timezone.now())
             return DecisionResult(proposal, reasons, state)
     return result
+
+
+@transaction.atomic
+def revalidate_command(
+    actor: User, proposal_id: UUID, *, expected_version: int | None = None
+) -> DecisionResult:
+    """Revalidate for the card: fenced, carrying the locked marker state in its result.
+
+    The outbox keeps the legacy `revalidate` until its own part moves it onto the fence.
+    """
+    return _live_result(
+        _fenced_proposal(actor, proposal_id, expected_version, _may_revalidate)
+    )
 
 
 @transaction.atomic

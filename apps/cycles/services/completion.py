@@ -1,7 +1,9 @@
 """Justified closure and exact-effect amendment commands."""
 
 import hashlib
+import json
 from datetime import timedelta
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -13,7 +15,9 @@ from apps.cycles.completion_checks import completion_items, require_open_complet
 from apps.cycles.completion_records import CompletionGeneration, CompletionJustification
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
-from apps.cycles.errors import IllegalTransition
+from apps.cycles.effects.markers import MarkerState, with_marker_state
+from apps.cycles.effects.stored import INTEGRITY_MESSAGE, KNOWN_KINDS
+from apps.cycles.errors import IllegalTransition, ProposalIntegrityError
 from apps.cycles.evidence_index import freeze_index
 from apps.cycles.index_projection import digest_data
 from apps.cycles.models import (
@@ -28,6 +32,34 @@ from apps.cycles.models import (
     ServiceCycle,
 )
 from apps.cycles.services.cycle import check_version, emit, load_cycle, require_actor
+
+if TYPE_CHECKING:
+    from django.db.models import QuerySet
+
+
+def bind_operation(proposal: ActionProposal, spec: ProposalInput) -> None:
+    """Require the stored input to name exactly the operation its frozen bytes bind.
+
+    The receipt digest binds the manifest, not the input blob: close or reopen, the
+    state, the reasons, the generation and the scope are read from the frozen payload,
+    and an input that contradicts it is an integrity refusal, never live drift.
+    """
+    frozen = json.loads(bytes(proposal.manifest_bytes))["payload"]
+    declared = {
+        "reason": spec.reason,
+        "completion_state": spec.completion_state,
+        "completion_reasons": dict(spec.completion_reasons),
+        "reopen": (
+            {
+                "generation_id": str(spec.generation_id),
+                "affected_scope": [str(value) for value in spec.affected_scope],
+            }
+            if spec.reopen
+            else None
+        ),
+    }
+    if {key: frozen.get(key) for key in declared} != declared:
+        raise ProposalIntegrityError(INTEGRITY_MESSAGE)
 
 
 def apply_completion(actor: User, proposal: ActionProposal) -> None:
@@ -166,9 +198,36 @@ def propose_reopen(
     )
 
 
-def _reopen(
-    actor: User, proposal: ActionProposal, cycle: ServiceCycle, spec: ProposalInput
-) -> None:
+def _pending(cycle: ServiceCycle) -> "QuerySet[ActionProposal]":
+    """Undecided siblings without an exact receipt (conflicted ones included)."""
+    return with_marker_state(
+        ActionProposal.objects.filter(
+            cycle=cycle, state__in=[ProposalState.AWAITING, ProposalState.APPROVED]
+        )
+    ).exclude(marker_state=MarkerState.EXACT)
+
+
+def refuse_unavailable_siblings(cycle: ServiceCycle, *, exclude: UUID) -> None:
+    """Read-only: a pending sibling of unknown stored kind stops the reopening.
+
+    An unknown kind has no registered effect, so the reopening may neither invalidate
+    it as a legacy sibling nor skip it: an integrity refusal, before any write.
+    """
+    kinds = set(
+        _pending(cycle).exclude(pk=exclude).values_list("action_kind", flat=True)
+    )
+    if not kinds <= KNOWN_KINDS:
+        raise ProposalIntegrityError(INTEGRITY_MESSAGE)
+
+
+def reopen_preflight(
+    proposal: ActionProposal, cycle: ServiceCycle, spec: ProposalInput
+) -> tuple[CompletionGeneration, Approval]:
+    """Check a reopening's cycle, generation and independent decision; write nothing.
+
+    The executor runs it, with the sibling refusal, before the execution marker
+    exists; `_reopen` repeats both.
+    """
     if cycle.state not in {CycleState.COMPLETED, CycleState.WITH_PENDING}:
         msg = "Somente uma conclusão pode receber uma emenda."
         raise IllegalTransition(msg)
@@ -176,9 +235,12 @@ def _reopen(
     if generation_id is None:
         msg = "A emenda precisa identificar a conclusão anterior."
         raise IllegalTransition(msg)
-    generation = CompletionGeneration.objects.get(
+    generation = CompletionGeneration.objects.filter(
         pk=generation_id, cycle=cycle, amendment=cycle.amendment
-    )
+    ).first()
+    if generation is None:
+        msg = "A emenda não corresponde à conclusão atual deste ciclo."
+        raise IllegalTransition(msg)
     decision = (
         Approval.objects.filter(
             proposal=proposal, digest=proposal.digest, decision=ApprovalDecision.APPROVE
@@ -188,6 +250,14 @@ def _reopen(
     )
     if decision is None:
         raise PermissionDenied
+    return generation, decision
+
+
+def _reopen(
+    actor: User, proposal: ActionProposal, cycle: ServiceCycle, spec: ProposalInput
+) -> None:
+    generation, decision = reopen_preflight(proposal, cycle, spec)
+    refuse_unavailable_siblings(cycle, exclude=proposal.pk)
     cycle.amendment += 1
     CycleAmendment.objects.create(
         tenant_id=cycle.tenant_id,
