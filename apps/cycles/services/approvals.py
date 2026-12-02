@@ -37,6 +37,7 @@ from apps.cycles.effects.build import (
     initiation_capability,
     lock_sources,
 )
+from apps.cycles.effects.guards import dispatch_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.invalidation import (
     Impact,
@@ -49,7 +50,6 @@ from apps.cycles.effects.markers import MarkerState, Receipt, marker_state
 from apps.cycles.effects.stored import stored_input
 from apps.cycles.errors import IllegalTransition, MarkerConflict, VersionConflict
 from apps.cycles.models import (
-    ActionExecution,
     ActionProposal,
     Approval,
     ApprovalDecision,
@@ -64,7 +64,6 @@ from apps.cycles.services.cycle import (
     tenant_id,
 )
 from apps.cycles.services.exceptions import open_exception
-from apps.delivery.models import OutboundMessage
 from apps.delivery.policy import BusinessIntent
 from apps.obligations.models import SourceObservation
 from apps.tenants.models import Tenant
@@ -486,16 +485,21 @@ def _intent(cycle: ServiceCycle, spec: ProposalInput) -> str:
 
 
 def _unstarted(proposal: ActionProposal) -> None:
-    """Read under proposal/authority fences, never invert message -> cycle locks."""
+    """Read under proposal/authority fences, never invert message -> cycle locks.
+
+    By marker state: a conflict is never withdrawn or superseded, and a proved
+    non-email effect or a started send cannot be undone. An exact queued email may
+    still be withdrawn before its send starts.
+    """
+    state, _receipt = marker_state(proposal)
+    if state is MarkerState.CONFLICT:
+        raise MarkerConflict(CONFLICT_MESSAGE)
     internal_effect = (
-        ActionExecution.objects.filter(proposal=proposal)
-        .exclude(action_kind=ActionKind.EMAIL_NOTICE)
-        .exists()
+        state is MarkerState.EXACT and proposal.action_kind != ActionKind.EMAIL_NOTICE
     )
-    dispatch_started = OutboundMessage.objects.filter(
-        proposal_id=proposal.pk, send_started_at__isnull=False
-    ).exists()
-    if internal_effect or dispatch_started:
+    if internal_effect or dispatch_started(
+        cycle_id=proposal.cycle_id, proposal_id=proposal.pk
+    ):
         msg = "Este efeito já foi iniciado. Cancelar a proposta não desfaz a execução."
         raise IllegalTransition(msg)
 
@@ -616,15 +620,20 @@ def propose(
         .first()
     )
     if previous is not None:
-        if draft.previous_id != previous.pk or draft.previous_version is None:
-            msg = "Revise a proposta existente antes de criar outra versão."
-            raise VersionConflict(msg)
-        check_version(previous.version, draft.previous_version)
-        _unstarted(previous)
+        # Authorized first: nothing about the predecessor is disclosed to someone
+        # who may not revise it.
         if previous.initiator_id != actor.pk and not is_policy_owner(
             scope.authorities[actor.pk]
         ):
             raise PermissionDenied
+        if draft.previous_id != previous.pk or draft.previous_version is None:
+            msg = "Revise a proposta existente antes de criar outra versão."
+            raise VersionConflict(msg)
+        check_version(previous.version, draft.previous_version)
+        # Superseded only when its LOCKED row has no conflict, proved effect or
+        # started send, and its own stored input decodes.
+        _unstarted(previous)
+        stored_input(previous)
     elif draft.previous_id is not None:
         raise Http404
     spec = _completion_inputs(scope, spec, previous)

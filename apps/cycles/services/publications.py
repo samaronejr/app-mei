@@ -9,11 +9,13 @@ from django.utils import timezone
 
 from apps.accounts.models import User
 from apps.clients.maintenance import load_client
+from apps.cycles.effects.build import initiation_capability
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.stored import stored_input
 from apps.cycles.models import ActionProposal, ClientPublication
 from apps.cycles.services.approvals import propose
-from apps.cycles.services.cycle import check_version, tenant_id
+from apps.cycles.services.cycle import check_version, require_actor, tenant_id
 
 
 @transaction.atomic
@@ -25,11 +27,13 @@ def propose_withdrawal(
     if publication is None:
         raise Http404
     load_client(actor, tenant_id(), publication.client_id)
+    # The initiation right before any stored-input diagnostic of the original.
+    require_actor(actor, initiation_capability(ActionKind.CLIENT_PUBLICATION))
     # Fail stale forms before even constructing a proposal; the same version is
     # checked again after propose has acquired the target lock.
     check_version(publication.version, expected_version)
     original = publication.proposal
-    selected = ProposalInput.from_data(original.input_spec)
+    selected = stored_input(original)
     proposal = propose(
         actor,
         publication.cycle_id,

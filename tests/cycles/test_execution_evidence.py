@@ -1,4 +1,5 @@
-"""Execution-evidence integrity at the readers (22-05b1) and commands (22-05b2a).
+"""Execution-evidence integrity at the readers (22-05b1), the commands (22-05b2a) and
+the predecessors, routes and send history of propose (22-05b2b).
 
 Each witness names its inventory row (`.evidence/AXRM-022-p05b-inventory-v2.md`, sha256
 8dbd6145...): typed stored selections and money, the whole-evidence waiver proof, the
@@ -25,10 +26,11 @@ from django.http import Http404
 from django.template.loader import render_to_string
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from django.utils import timezone
 
 from apps.accounts.models import User
 from apps.authz.support import SupportContext, current_support
-from apps.clients.models import ClientAssignment
+from apps.clients.models import ClientAssignment, ClientContact
 from apps.core.identifiers import uuid7
 from apps.core.tenancy import tenant_context
 from apps.cycles import bulk_views
@@ -40,27 +42,34 @@ from apps.cycles.completion_sources import source_subjects
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail
 from apps.cycles.effects.build import initiation_capability
+from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import effects_started
-from apps.cycles.effects.inputs import MoneyBinding, ProposalInput
+from apps.cycles.effects.inputs import MoneyBinding, ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind, canonicalize
 from apps.cycles.evidence_index import capture_index
 from apps.cycles.models import (
     ActionProposal,
     Approval,
+    ClientPublication,
+    CycleEvent,
     CycleState,
     EvidenceRequest,
     ProposalState,
     ServiceCycle,
 )
-from apps.cycles.services.approvals import approve, cancel, reject
+from apps.cycles.services.approvals import _intent, approve, cancel, propose, reject
 from apps.cycles.services.bulk import preview_bulk
 from apps.cycles.services.completion import propose_reopen
 from apps.cycles.services.cycle import open_cycle, transition_cycle
+from apps.cycles.services.publications import propose_withdrawal
 from apps.cycles.services.requests import waive_request
 from apps.cycles.tasks import run_bulk_operation
+from apps.delivery.contracts import Reply
 from apps.delivery.errors import IntentConflict
+from apps.delivery.models import MessageState, OutboundMessage
+from apps.delivery.services import authorize_and_prepare, claim_batch, finalize
 from apps.tenants.models import Membership, TenantRole
-from tests.authz.test_support_grant import _grant_for, _staff
+from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.briefing.provider_fixtures import second_client
 from tests.cycles.approval_fixtures import approval_graph
 from tests.cycles.bulk_history import (
@@ -73,6 +82,7 @@ from tests.cycles.completion_fixtures import (
     completion_setup,
 )
 from tests.cycles.cycle_fixtures import PERIOD
+from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
 from tests.cycles.test_execution_marker_kind import OTHER_INTENT, _session, marker
 from tests.cycles.test_marker_states import (
@@ -81,13 +91,16 @@ from tests.cycles.test_marker_states import (
     _no_dml,
     _occupied,
     _state,
+    _waiver_blob,
     part_api,
 )
 from tests.integrations.ciencia_storage_rows import (
     RowShape,
+    fiscal_proposal,
     legacy_proposal,
     storage_world,
     stored_row,
+    waiver_inputs,
 )
 from tests.isolation.axorim_seed import make_seed_context, seed_model
 from tests.ui.refusal_contract import assert_readable_refusal
@@ -98,6 +111,7 @@ if TYPE_CHECKING:
 
     from pytest_django.fixtures import SettingsWrapper
 
+    from apps.delivery.contracts import Claim
     from tests.cycles.approval_fixtures import ApprovalGraph
     from tests.cycles.cycle_fixtures import CycleSetup
     from tests.integrations.ciencia_storage_rows import StorageWorld
@@ -121,6 +135,7 @@ def copy_row(
     blob: dict[str, object] | None = None,
     evidence: list[object] | None = None,
     kind: str | None = None,
+    intent: str | None = None,
 ) -> ActionProposal:
     """A new frozen row with the source's exact manifest (re-keyed), any input blob.
 
@@ -129,7 +144,7 @@ def copy_row(
     """
     with tenant_context(source.tenant_id):
         pk = uuid7()
-        key = hashlib.sha256(f"copy:{pk}".encode()).hexdigest()
+        key = intent or hashlib.sha256(f"copy:{pk}".encode()).hexdigest()
         data = json.loads(bytes(source.manifest_bytes))
         data["proposal_id"] = str(pk)
         data["business_intent_key"] = key
@@ -535,14 +550,23 @@ def test_m2_the_card_shows_no_receipt_beside_a_contradictory_attachment(
     assert "Efeito registrado em" not in response.content.decode()
 
 
-@pytest.mark.parametrize("other", ["exact-non-email"])
+@pytest.mark.parametrize("other", ["exact-non-email", "started-send"])
 def test_m12_mixed_history_with_independent_evidence_blocks_cancellation(
     other: str,
 ) -> None:
-    """Control: mixed history never hides real evidence ([exact-non-email])."""
+    """Control: mixed history never hides a real receipt or a started send."""
     setup = reviewable(f"m12-{other}")
     graph = setup.graph
-    for name in ("m12-mixed", "m12-exact"):
+    if other == "started-send":
+        with tenant_context(graph.tenant.pk):
+            execute(
+                graph.actor, setup.proposal.pk, expected_version=setup.proposal.version
+            )
+            OutboundMessage.objects.filter(proposal_id=setup.proposal.pk).update(
+                send_started_at=timezone.now()
+            )
+    names = ("m12-mixed", "m12-exact") if other == "exact-non-email" else ("m12-mixed",)
+    for name in names:
         waiver = stored_row(
             graph,
             setup.cycle,
@@ -865,3 +889,428 @@ def test_r1_a_forged_card_post_on_mixed_history_is_a_handled_refusal(
         )
     assert response.status_code == 422
     _no_domain_dml([query["sql"] for query in queries.captured_queries])
+
+
+# 22-05b2b. A predecessor is authorized first, then classified and decoded on its locked
+# row before anything replaces it; a send start outlives its latch through the durable
+# event; every route that reaches propose answers its refusals.
+
+D2_PREDECESSORS = ["unknown-kind", "malformed", "contradictory"]
+
+
+def _waiver_predecessor(world: StorageWorld, shape: str) -> ActionProposal:
+    """A stored row under the world's waiver intent whose kind or input is broken."""
+    spec = waiver_inputs(world)
+    with tenant_context(world.tenant_id):
+        cycle = ServiceCycle.objects.get(pk=world.capture.setup.cycle.pk)
+    key = _intent(cycle, spec)
+    if shape == "unknown-kind":
+        waiver = fiscal_proposal(world, blob=spec.as_data(), kind=spec.action_kind)
+        return copy_row(waiver, kind="retired_effect", intent=key)
+    blob = (
+        _waiver_blob(world, "truncated-body")
+        if shape == "malformed"
+        else {**_waiver_blob(world, "genuine"), "action_kind": "email_notice"}
+    )
+    return fiscal_proposal(world, blob=blob, kind=spec.action_kind, intent=key)
+
+
+def _revise(
+    actor: User, row: ActionProposal, spec: ProposalInput
+) -> Callable[[], object]:
+    def call() -> object:
+        cycle = ServiceCycle.objects.get(pk=row.cycle_id)
+        return propose(
+            actor,
+            cycle.pk,
+            ProposalDraft(
+                spec,
+                timezone.now() + timedelta(hours=72),
+                previous_id=row.pk,
+                previous_version=row.version,
+            ),
+            expected_version=cycle.version,
+        )
+
+    return call
+
+
+@pytest.mark.parametrize("predecessor", D2_PREDECESSORS)
+def test_d2_propose_refuses_a_broken_predecessor_on_its_own(
+    world: StorageWorld, predecessor: str
+) -> None:
+    row = _waiver_predecessor(world, predecessor)
+    before = _state(world.tenant_id, row)
+    outcome, statements = _attempt(
+        world.tenant_id, _revise(world.graph.staff, row, waiver_inputs(world))
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+    assert _state(world.tenant_id, row) == before
+
+
+def test_a3_a_non_reviser_learns_nothing_about_an_unknown_kind_predecessor(
+    world: StorageWorld,
+) -> None:
+    """Control: the owner check precedes every diagnostic of the predecessor."""
+    row = _waiver_predecessor(world, "unknown-kind")
+    other = _assigned_staff(world.graph, "a3")
+    outcome, statements = _attempt(
+        world.tenant_id, _revise(other, row, waiver_inputs(world))
+    )
+    assert isinstance(outcome, PermissionDenied), outcome
+    _no_dml(statements)
+
+
+def _claim(tenant: UUID, message: OutboundMessage) -> Claim:
+    claims = [row for row in claim_batch(tenant) if row.message_id == message.pk]
+    assert len(claims) == 1, claims
+    return claims[0]
+
+
+def _started_then_reclaimed(
+    settings: SettingsWrapper, slug: str, *, refused: bool
+) -> tuple[ApprovalGraph, ActionProposal]:
+    """Real first start -> temporary reply -> real later claim (latch null again)."""
+    settings.DELIVERY_PAUSED = False
+    setup = reviewable(slug)
+    graph = setup.graph
+    tenant = graph.tenant.pk
+    with tenant_context(tenant):
+        executed = execute(
+            graph.actor, setup.proposal.pk, expected_version=setup.proposal.version
+        ).proposal
+        message = OutboundMessage.objects.get(proposal_id=executed.pk)
+    first = _claim(tenant, message)
+    authorize_and_prepare(first)
+    finalize(first, Reply(MessageState.TEMPORARY, "smtp_451"))
+    with tenant_context(tenant):
+        OutboundMessage.objects.filter(pk=message.pk).update(
+            next_attempt_at=timezone.now()
+        )
+    later = _claim(tenant, message)
+    if refused:
+        with tenant_context(tenant):
+            ClientContact.objects.filter(pk=setup.contact.pk).update(
+                email="changed-recipient@example.test"
+            )
+        authorize_and_prepare(later)
+    with tenant_context(tenant):
+        message.refresh_from_db()
+        executed.refresh_from_db()
+        events = CycleEvent.objects.filter(
+            type="proposal.dispatch_started", aggregate_id=executed.pk
+        ).count()
+    assert message.send_started_at is None
+    assert events == 1
+    return setup, executed
+
+
+@pytest.mark.parametrize("phase", ["between-claims", "after-refusal"])
+@pytest.mark.parametrize("command", ["cancel", "supersede", "cycle-cancel"])
+def test_s1_a_prior_start_survives_the_retry_reclaim(
+    settings: SettingsWrapper, command: str, phase: str
+) -> None:
+    setup, executed = _started_then_reclaimed(
+        settings, f"s1-{command}-{phase}", refused=phase == "after-refusal"
+    )
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+    calls: dict[str, Callable[[], object]] = {
+        "cancel": lambda: cancel(
+            graph.actor, executed.pk, expected_version=executed.version
+        ),
+        "supersede": lambda: propose(
+            graph.actor,
+            cycle.pk,
+            ProposalDraft(
+                ProposalInput.from_data(executed.input_spec),
+                executed.expires_at,
+                previous_id=executed.pk,
+                previous_version=executed.version,
+            ),
+            expected_version=cycle.version,
+        ),
+        "cycle-cancel": lambda: transition_cycle(
+            graph.actor,
+            cycle.pk,
+            CycleState.CANCELLED,
+            expected_version=cycle.version,
+            reason="Cancelado pelo escritório.",
+        ),
+    }
+    outcome, statements = _attempt(graph.tenant.pk, calls[command])
+    assert isinstance(outcome, cycle_errors.IllegalTransition), outcome
+    _no_dml(statements)
+
+
+def test_s1_a_claimed_but_never_started_email_stays_cancellable(
+    settings: SettingsWrapper,
+) -> None:
+    """Control."""
+    settings.DELIVERY_PAUSED = False
+    setup = reviewable("s1-claimed-only")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        executed = execute(
+            graph.actor, setup.proposal.pk, expected_version=setup.proposal.version
+        ).proposal
+        message = OutboundMessage.objects.get(proposal_id=executed.pk)
+    _claim(graph.tenant.pk, message)
+    with tenant_context(graph.tenant.pk):
+        result = cancel(graph.actor, executed.pk, expected_version=executed.version)
+    assert result.proposal.state == ProposalState.CANCELLED
+
+
+def _second_notice(setup: ApprovalGraph) -> ActionProposal:
+    """Another notice of the same cycle, approved and queued."""
+    graph = setup.graph
+    cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+    contact = ClientContact.objects.create(
+        tenant=graph.tenant,
+        client=graph.client,
+        name="Second recipient",
+        email="second@example.test",
+    )
+    second = propose(
+        graph.staff,
+        cycle.pk,
+        ProposalDraft(
+            ProposalInput(
+                action_kind=ActionKind.EMAIL_NOTICE,
+                step_key="notice-two",
+                recipient_ids=(contact.pk,),
+                subject="Segundo aviso",
+                body="Segundo aviso aprovado.",
+            ),
+            timezone.now() + timedelta(days=1),
+        ),
+        expected_version=cycle.version,
+    )
+    second = approve(graph.actor, second.pk, expected_version=second.version).proposal
+    return execute(graph.actor, second.pk, expected_version=second.version).proposal
+
+
+def test_s1_another_proposal_s_start_does_not_block_this_one(
+    settings: SettingsWrapper,
+) -> None:
+    """Control: the event is scoped to its own proposal."""
+    settings.DELIVERY_PAUSED = False
+    setup = reviewable("s1-other-proposal")
+    graph = setup.graph
+    tenant = graph.tenant.pk
+    with tenant_context(tenant):
+        executed = execute(
+            graph.actor, setup.proposal.pk, expected_version=setup.proposal.version
+        ).proposal
+        message = OutboundMessage.objects.get(proposal_id=executed.pk)
+        other = _second_notice(setup)
+    authorize_and_prepare(_claim(tenant, message))
+    with tenant_context(tenant):
+        other = ActionProposal.objects.get(pk=other.pk)
+    outcome, _statements = _attempt(
+        tenant, lambda: cancel(graph.actor, other.pk, expected_version=other.version)
+    )
+    assert not isinstance(outcome, Exception), outcome
+    assert outcome.proposal.state == ProposalState.CANCELLED  # type: ignore[attr-defined]
+
+
+A5_KINDS = ["email", "publication", "completion", "waiver", "unknown"]
+
+
+def _predecessor(
+    kind: str, request: pytest.FixtureRequest
+) -> tuple[CycleSetup, ActionProposal, tuple[str, ...]]:
+    """A legacy (or unknown-kind) predecessor and the private tokens it carries."""
+    if kind == "email":
+        setup = approval_graph("a5-email")
+        tokens = ("Documentos de setembro", "Confira os documentos selecionados.")
+        return setup.graph, setup.proposal, (*tokens, "recipient@example.test")
+    if kind == "publication":
+        pub = publication_graph("a5-publication")
+        return pub.graph, pub.proposal, (pub.portal_user.email, "Pessoa do cliente")
+    if kind == "completion":
+        completion = completion_setup("a5-completion")
+        with tenant_context(completion.graph.tenant.pk):
+            return completion.graph, approved_completion(completion), ()
+    world: StorageWorld = request.getfixturevalue("world")
+    row = legacy_proposal(world)
+    if kind == "unknown":
+        row = copy_row(row, kind="retired_effect")
+    return world.graph, row, ("Synthetic reason",)
+
+
+@pytest.mark.parametrize("route", ["get-query", "post-query", "post-only-id"])
+@pytest.mark.parametrize("visitor", ["non-owner", "support"])
+@pytest.mark.parametrize("kind", A5_KINDS)
+def test_a5_the_revision_route_discloses_nothing_to_a_non_reviser(
+    settings: SettingsWrapper,
+    request: pytest.FixtureRequest,
+    kind: str,
+    visitor: str,
+    route: str,
+) -> None:
+    settings.ALLOWED_HOSTS = [".localhost", "localhost"]
+    graph, row, tokens = _predecessor(kind, request)
+    tenant = graph.tenant
+    host = f"{tenant.slug}.localhost"
+    if visitor == "non-owner":
+        session = _session_for(_assigned_staff(graph, "a5"), host)
+    else:
+        staff = _staff(f"support-{uuid4().hex[:6]}@example.test")
+        _grant_for(tenant, graph.actor, staff, client_ids=(row.client_id,))
+        session = _session_for(staff, host)
+    session.raise_request_exception = False
+    with tenant_context(tenant.pk):
+        cycle = ServiceCycle.objects.get(pk=row.cycle_id)
+    url = reverse("proposal-create", args=[cycle.pk])
+    before = _state(tenant.pk, row)
+    if route == "get-query":
+        response = session.get(f"{url}?revisao_de={row.pk}")
+    elif route == "post-query":
+        response = session.post(
+            f"{url}?revisao_de={row.pk}", {"expected_version": cycle.version}
+        )
+    else:
+        response = session.post(
+            url,
+            {
+                "expected_version": cycle.version,
+                "previous_id": row.pk,
+                "previous_version": row.version,
+            },
+        )
+    page = response.content.decode()
+    assert response.status_code == 403, response.status_code
+    for token in tokens:
+        assert token not in page, token
+    assert _state(tenant.pk, row) == before
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_a5_a_view_only_visitor_gets_no_blank_create_form(
+    settings: SettingsWrapper, method: str
+) -> None:
+    """No predecessor at all: visibility alone never yields a contact-listing form."""
+    settings.ALLOWED_HOSTS = [".localhost", "localhost"]
+    setup = approval_graph(f"a5-blank-{method}")
+    tenant = setup.graph.tenant
+    staff = _staff(f"a5-blank-{uuid4().hex[:6]}@example.test")
+    _grant_for(tenant, setup.graph.actor, staff, client_ids=(setup.graph.client.pk,))
+    session = _session_for(staff, f"{tenant.slug}.localhost")
+    session.raise_request_exception = False
+    url = reverse("proposal-create", args=[setup.cycle.pk])
+    response = (
+        session.get(url)
+        if method == "get"
+        else session.post(url, {"expected_version": setup.cycle.version})
+    )
+    assert response.status_code == 403, response.status_code
+    assert setup.contact.email not in response.content.decode()
+
+
+def _published(original: ActionProposal) -> ClientPublication:
+    """Bind a publication row to `original`, as its execution would have."""
+    frozen = json.loads(bytes(original.manifest_bytes))
+    with tenant_context(original.tenant_id):
+        return ClientPublication.objects.create(
+            id=original.pk,
+            tenant_id=original.tenant_id,
+            client_id=original.client_id,
+            cycle_id=original.cycle_id,
+            proposal=original,
+            proposal_revision=original.revision,
+            title=frozen["payload"]["subject"],
+            body_ptbr=frozen["payload"]["body"],
+            documents=frozen["documents"],
+            publication_digest=original.digest,
+            business_intent_key=original.business_intent_key,
+        )
+
+
+def test_a6_a_withdrawal_by_a_visitor_without_initiation_learns_nothing() -> None:
+    pub = publication_graph("a6-withdrawal")
+    graph = pub.graph
+    blob = dict(pub.proposal.input_spec)
+    del blob["body"]
+    publication = _published(copy_row(pub.proposal, blob=blob))
+    staff = _staff(f"a6-support-{uuid4().hex[:6]}@example.test")
+    grant = _grant_for(graph.tenant, graph.actor, staff, client_ids=(graph.client.pk,))
+    token = current_support.set(
+        SupportContext(
+            grant.pk,
+            graph.tenant.pk,
+            grant.scope,
+            frozenset({str(graph.client.pk)}),
+            grant.expires_at,
+        )
+    )
+    try:
+        outcome, statements = _attempt(
+            graph.tenant.pk,
+            lambda: propose_withdrawal(
+                staff,
+                publication.pk,
+                expected_version=publication.version,
+                reason="Retirar.",
+            ),
+        )
+    finally:
+        current_support.reset(token)
+    assert isinstance(outcome, PermissionDenied), outcome
+    _no_dml(statements)
+
+
+@pytest.mark.parametrize("case", ["conflicted-predecessor", "stale-version"])
+def test_a7_the_reopen_route_handles_a_conflicted_predecessor(
+    settings: SettingsWrapper, case: str
+) -> None:
+    setup, cycle = _closed(f"a7-{case}")
+    graph = setup.graph  # type: ignore[attr-defined]
+    with tenant_context(graph.tenant.pk):
+        first = _propose_reopen(graph.actor, cycle)()
+        cycle.refresh_from_db()
+    if case == "conflicted-predecessor":
+        # An email receipt attached to the reopening contradicts it.
+        marker(first, action_kind=ActionKind.EMAIL_NOTICE)  # type: ignore[arg-type]
+    session = _session(setup, settings)  # type: ignore[arg-type]
+    session.raise_request_exception = False
+    with tenant_context(graph.tenant.pk):
+        count = ActionProposal.objects.count()
+    version = cycle.version if case == "conflicted-predecessor" else cycle.version - 1
+    response = session.post(
+        reverse("cycle-reopen", args=[cycle.pk]),
+        {"expected_version": version, "reason": "Outra emenda."},
+    )
+    expected = 422 if case == "conflicted-predecessor" else 409
+    assert response.status_code == expected, response.status_code
+    with tenant_context(graph.tenant.pk):
+        assert ActionProposal.objects.count() == count
+
+
+@pytest.mark.parametrize("case", ["contradictory-original", "stale-version"])
+def test_a7_the_withdrawal_route_handles_a_broken_original(
+    settings: SettingsWrapper, case: str
+) -> None:
+    """The route names no previous_id, so propose's predecessor veto never reaches it;
+    it does receive D5's refusal of the original. A stale version stays 409."""
+    settings.ALLOWED_HOSTS = [".localhost", "localhost"]
+    pub = publication_graph(f"a7-withdrawal-{case}")
+    stale = case == "stale-version"
+    blob = dict(pub.proposal.input_spec)
+    if not stale:
+        blob["action_kind"] = ActionKind.EMAIL_NOTICE
+    publication = _published(copy_row(pub.proposal, blob=blob))
+    graph = pub.graph
+    with tenant_context(graph.tenant.pk):
+        count = ActionProposal.objects.count()
+    session = pub.session(portal=False)
+    session.raise_request_exception = False
+    response = session.post(
+        reverse("publication-withdraw", args=[publication.pk]),
+        {"expected_version": publication.version + stale, "reason": "Retirar."},
+    )
+    assert response.status_code == (409 if stale else 422), response.status_code
+    with tenant_context(graph.tenant.pk):
+        assert ActionProposal.objects.count() == count

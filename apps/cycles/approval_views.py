@@ -34,16 +34,16 @@ from apps.cycles.approval_forms import (
 from apps.cycles.display_reads import operation_label
 from apps.cycles.effects.build import BuildError, initiation_capability
 from apps.cycles.effects.executors import ExecutionResult, execute
-from apps.cycles.effects.inputs import ProposalInput
+from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.effects.markers import MarkerState, marker_state
-from apps.cycles.effects.stored import known_kind
+from apps.cycles.effects.stored import known_kind, stored_input
 from apps.cycles.errors import (
     IllegalTransition,
     MarkerConflict,
     ProposalIntegrityError,
     VersionConflict,
 )
-from apps.cycles.models import ActionProposal, ProposalState
+from apps.cycles.models import ActionProposal, ProposalState, ServiceCycle
 from apps.cycles.services.approvals import (
     CONFLICT_MESSAGE,
     DecisionResult,
@@ -398,42 +398,76 @@ def approval_card(request: AuthenticatedRequest, pk: UUID) -> HttpResponse:
         return response
 
 
+def _revision_initial(
+    request: AuthenticatedRequest, cycle: ServiceCycle, cancel_others: bool
+) -> dict[str, object]:
+    """Authorize a revision, then prefill it from its decoded predecessor.
+
+    The predecessor is named by `?revisao_de=` or by the POST form's `previous_id`.
+    Its initiator or the policy owner is required before its kind, input or markers
+    are read, copied or refused.
+    """
+    previous_id = request.GET.get("revisao_de") or (
+        request.POST.get("previous_id") if request.method == "POST" else None
+    )
+    if not previous_id:
+        return {}
+    try:
+        previous_key = UUID(previous_id)
+    except ValueError as error:
+        msg = "Identificador de versão inválido."
+        raise ValidationError(msg) from error
+    previous = get_object_or_404(ActionProposal.objects, pk=previous_key, cycle=cycle)
+    if previous.initiator_id != request.user.pk and not cancel_others:
+        raise PermissionDenied
+    # Nothing of a contradicting or conflicted predecessor is copied.
+    selected = stored_input(previous)
+    if marker_state(previous)[0] is MarkerState.CONFLICT:
+        raise MarkerConflict(CONFLICT_MESSAGE)
+    return {
+        **selected.as_data(),
+        "previous_id": previous.pk,
+        "previous_version": previous.version,
+        "money": [f"{item.link_id}:{item.field_name}" for item in selected.money],
+    }
+
+
 @require_http_methods(["GET", "POST"])
 @login_required
 @require_tenant
 @require_can("clients.view_assigned")
 def proposal_create(request: AuthenticatedRequest, pk: UUID) -> HttpResponse:
-    """Choose sources, freeze them, then navigate to the real approval card."""
+    """Choose sources, freeze them, then navigate to the real approval card.
+
+    Visibility is not revision authority: the initiation right, and for a
+    predecessor its initiator or the policy owner, come before any predecessor data
+    is read, copied or refused, on GET and POST, named by query or by the form.
+    """
     cycle = load_cycle(request.user, pk)
+    controls = proposal_controls(
+        request.user, tenant_id(), initiation_capability(ActionKind.EMAIL_NOTICE)
+    )
+    if not controls.propose:
+        raise PermissionDenied
     initial: dict[str, object] = {
         "expected_version": cycle.version,
         "expires_at": timezone.localtime(timezone.now() + timedelta(days=1)).strftime(
             "%Y-%m-%dT%H:%M"
         ),
     }
-    previous_id = request.GET.get("revisao_de")
-    if previous_id:
-        try:
-            previous_key = UUID(previous_id)
-        except ValueError:
-            return HttpResponse(
-                "Identificador de versão inválido.",
-                status=HTTPStatus.UNPROCESSABLE_CONTENT,
-            )
-        previous = get_object_or_404(
-            ActionProposal.objects, pk=previous_key, cycle=cycle
+    try:
+        initial.update(_revision_initial(request, cycle, controls.cancel_others))
+    except (ValidationError, IllegalTransition) as error:
+        # Render first: after set_rollback no query may run.
+        response = refusal_page(
+            request,
+            HTTPStatus.UNPROCESSABLE_CONTENT,
+            heading="Não foi possível revisar esta proposta",
+            reason=sentences(error),
+            back=WayBack(reverse("cycle-detail", args=[cycle.pk]), "Voltar ao ciclo"),
         )
-        initial.update(previous.input_spec)
-        initial.update(
-            {
-                "previous_id": previous.pk,
-                "previous_version": previous.version,
-                "money": [
-                    f"{item.link_id}:{item.field_name}"
-                    for item in ProposalInput.from_data(previous.input_spec).money
-                ],
-            }
-        )
+        transaction.set_rollback(True)
+        return response
     form = ProposalForm(
         request.POST if request.method == "POST" else None, initial=initial
     )
