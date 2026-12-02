@@ -39,6 +39,10 @@ NON_TENANT_TABLES: frozenset[str] = frozenset(
         "automation_evalrun",
         # AXRM-009: platform singleton without tenant data; no portal grant.
         "integrations_providerexecutionepoch",
+        # AXRM-045: platform operator alerts and the SERPRO platform hold; codes
+        # only, no tenant data; no portal grant.
+        "integrations_operatoralert",
+        "integrations_serproplatformhold",
         # The standard onboarding checklist. What a MEI must have in order is a
         # property of Brazilian tax practice, not of any one firm, so a
         # per-tenant copy would let one firm's list drift from another's. The

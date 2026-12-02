@@ -184,6 +184,46 @@ def declare_and_verify(termo: SyntheticTermo) -> None:
         )
 
 
+def admit(gateway: FakeSerpro) -> World:
+    """Admit one fresh synthetic firm on `gateway`; a second one shares the origin."""
+    termo = synthetic_termo("fake")
+    gateway.replies.append(termo_reply())
+    with tenant_context(termo.tenant.pk):
+        version = ProviderConnection.objects.get(pk=termo.connection.pk).version
+    accepted = submit_termo(
+        termo.actor,
+        termo.tenant.pk,
+        TermoSubmission(
+            termo.connection.pk,
+            termo.document.pk,
+            version,
+            termo.parties,
+            gateway.origin,
+        ),
+    )
+    assert accepted.state == "sucesso"
+    with tenant_context(termo.tenant.pk):
+        ProviderBudget.objects.update(cap_microbrl=2_000_000)
+        link = ClientProviderLink.objects.create(
+            tenant=termo.tenant,
+            client=termo.client,
+            connection_id=termo.connection.pk,
+            provider_company_ref="synthetic-pagtoweb",
+            status="ativa",
+        )
+        obligation = Obligation.objects.create(
+            tenant=termo.tenant,
+            client=termo.client,
+            obligation_type_id="DAS",
+            competence_month=COMPETENCE,
+            nominal_due_date=date(2026, 10, 20),
+            resolved_due_date=date(2026, 10, 20),
+        )
+    declare_and_verify(termo)
+    gateway.requests.clear()
+    return World(termo, link, obligation, gateway)
+
+
 @pytest.fixture
 def world(settings: SettingsWrapper, tmp_path: Path) -> Iterator[World]:
     settings.MEDIA_ROOT = tmp_path
@@ -197,40 +237,6 @@ def world(settings: SettingsWrapper, tmp_path: Path) -> Iterator[World]:
         "serpro_emissao": "0.32",
     }
     settings.PROVIDER_GLOBAL_MONTHLY_CAP_BRL = {"serpro": "10.00"}
-    termo = synthetic_termo("fake")
-    with FakeSerpro((termo_reply(),)) as gateway:
+    with FakeSerpro(()) as gateway:
         settings.SERPRO_FAKE_ORIGIN = gateway.origin
-        with tenant_context(termo.tenant.pk):
-            version = ProviderConnection.objects.get(pk=termo.connection.pk).version
-        accepted = submit_termo(
-            termo.actor,
-            termo.tenant.pk,
-            TermoSubmission(
-                termo.connection.pk,
-                termo.document.pk,
-                version,
-                termo.parties,
-                gateway.origin,
-            ),
-        )
-        assert accepted.state == "sucesso"
-        with tenant_context(termo.tenant.pk):
-            ProviderBudget.objects.update(cap_microbrl=2_000_000)
-            link = ClientProviderLink.objects.create(
-                tenant=termo.tenant,
-                client=termo.client,
-                connection_id=termo.connection.pk,
-                provider_company_ref="synthetic-pagtoweb",
-                status="ativa",
-            )
-            obligation = Obligation.objects.create(
-                tenant=termo.tenant,
-                client=termo.client,
-                obligation_type_id="DAS",
-                competence_month=COMPETENCE,
-                nominal_due_date=date(2026, 10, 20),
-                resolved_due_date=date(2026, 10, 20),
-            )
-        declare_and_verify(termo)
-        gateway.requests.clear()
-        yield World(termo, link, obligation, gateway)
+        yield admit(gateway)

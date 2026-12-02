@@ -1,8 +1,9 @@
 """AXRM-018: each federal health code shows its own message on the automations page.
 
 The page's message chain has one branch per code and no fallback branch; every row then
-prints its code. A federal row whose code is `pausado`, `ambiente_nao_aprovado`,
-`federal_sweep_failed` or `federal_sweep_running` must render its own branch: with the
+prints its code. A federal row whose code is `pausado`, `suspenso_plataforma`,
+`ambiente_nao_aprovado`, `federal_sweep_failed` or `federal_sweep_running` must
+render its own branch: with the
 code masked, its message is branch text followed by exactly what an unregistered code
 renders (the code line alone), and no two codes share a branch. Wording is not pinned.
 """
@@ -28,6 +29,8 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 CODES = (
     "pausado",
+    # AXRM-045: a platform denial held SERPRO; no operator paused it.
+    "suspenso_plataforma",
     "ambiente_nao_aprovado",
     "federal_sweep_failed",
     "federal_sweep_running",

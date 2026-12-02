@@ -26,6 +26,7 @@ from apps.integrations.models import (
     IssueReason,
     ProviderConnection,
 )
+from apps.integrations.operator_alerts import serpro_held
 from apps.tenants.models import Tenant
 
 
@@ -57,6 +58,7 @@ def admit(call: ProviderCall, tenant: Tenant, operation: Operation) -> None:
     if (
         settings.PROVIDERS_PAUSED
         or getattr(settings, f"{call.provider.upper()}_PAUSED")
+        or (call.provider == "serpro" and serpro_held())
         or not tenant.is_active
         or not tenant_row_has(tenant, operation.feature)
         or provider.status != "ativa"

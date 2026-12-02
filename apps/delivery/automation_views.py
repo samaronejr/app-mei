@@ -21,6 +21,7 @@ from apps.delivery.errors import VersionConflict
 from apps.delivery.jobs import registered_jobs
 from apps.delivery.models import AutomationPause, MessageState, OutboundMessage
 from apps.delivery.services import AUTOMATIONS_MANAGE, set_pause
+from apps.integrations.operator_alerts import active_alerts
 
 
 class AutomationForm(forms.Form):
@@ -100,6 +101,7 @@ def automations(request: AuthenticatedRequest) -> HttpResponse:
             "page": page,
             "control": AutomationPause.objects.filter(tenant_id=tenant_id()).first(),
             "global_paused": settings.DELIVERY_PAUSED,
+            "operator_alerts": active_alerts(),
             "error": error,
         },
         status=status,

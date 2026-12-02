@@ -2,10 +2,14 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+from importlib.util import find_spec
+from io import StringIO
 from threading import Barrier
 
 import pytest
 from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.http import Http404
 
 from apps.audit.models import Event
@@ -277,3 +281,26 @@ def test_revoked_member_cannot_use_rendered_controls(
     assert response.status_code in {403, 404}
     with tenant_context(delivery.graph.tenant.pk):
         assert not AutomationPause.objects.exists()
+
+
+def test_a_platform_alert_shows_until_the_operator_lifts_the_hold(
+    delivery: DeliverySetup,
+) -> None:
+    # Given SERPRO held for every firm after a platform 403 (AXRM-045, A11).
+    assert find_spec("apps.integrations.operator_alerts") is not None
+    alerts = import_module("apps.integrations.operator_alerts")
+    code = "AcessoNegado-ICGERENCIADOR-021"
+    alerts.hold_serpro("servico_nao_elegivel", code)
+    web = _web(delivery, delivery.graph.actor)
+    # Then this firm's automations page shows the alert, its copy and its code.
+    response = web.get(URL)
+    assert response.status_code == 200
+    shown = response.content.decode()
+    assert 'data-alert-code="serpro_servico_nao_elegivel"' in shown
+    assert alerts.ALERT_LABELS["serpro_servico_nao_elegivel"] in shown
+    assert f"Código: {code}" in shown
+    # When the operator lifts the hold, the alert leaves the page.
+    call_command("serpro_platform_hold", "--clear", stdout=StringIO())
+    cleared = web.get(URL)
+    assert cleared.status_code == 200
+    assert "data-operator-alerts" not in cleared.content.decode()

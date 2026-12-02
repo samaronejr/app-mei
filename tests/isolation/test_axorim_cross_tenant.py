@@ -139,7 +139,12 @@ def test_the_enumeration_covers_every_axorim_model_and_nothing_else() -> None:
         m._meta.label
         for app in ("cycles", "delivery", "briefing", "automation", "integrations")
         for m in django_apps.get_app_config(app).get_models()
-        if m._meta.label != "integrations.ProviderExecutionEpoch"
+        if m._meta.label
+        not in {
+            "integrations.ProviderExecutionEpoch",
+            "integrations.OperatorAlert",
+            "integrations.SerproPlatformHold",
+        }
     }
     expected |= {
         "clients.ClientContact",

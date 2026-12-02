@@ -135,6 +135,12 @@ SWEEP_EXEMPTIONS: Final[dict[str, str]] = {
     "integrations.ProviderExecutionEpoch": (
         "platform singleton without tenant data; no portal grant"
     ),
+    "integrations.OperatorAlert": (
+        "AXRM-045 platform operator alert, codes only; no tenant data, no portal grant"
+    ),
+    "integrations.SerproPlatformHold": (
+        "AXRM-045 platform singleton without tenant data; no portal grant"
+    ),
     "obligations.FiscalParameter": "Shared national fiscal reference data.",
     "obligations.Holiday": "Shared statutory holiday reference data.",
     "obligations.ObligationType": "Shared statutory obligation reference data.",

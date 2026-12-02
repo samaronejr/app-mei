@@ -13,6 +13,7 @@ from threading import Barrier
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from django.apps import apps as django_apps
 from django.db import connection, connections
 from django.utils import timezone
 
@@ -180,8 +181,9 @@ def test_definitive_refusal_is_final_and_opens_owned_cycle_work(
     [
         ("AcessoNegado-ICGERENCIADOR-022", "guia_sem_procuracao", False),
         ("AcessoNegado-ICGERENCIADOR-020", "guia_termo_recusado", True),
-        ("AcessoNegado-ICGERENCIADOR-016", "guia_credencial_plataforma", True),
-        ("AcessoNegado-ICGERENCIADOR-021", "guia_servico_nao_elegivel", True),
+        # A platform code holds SERPRO for every tenant instead (AXRM-045).
+        ("AcessoNegado-ICGERENCIADOR-016", "guia_credencial_plataforma", False),
+        ("AcessoNegado-ICGERENCIADOR-021", "guia_servico_nao_elegivel", False),
         ("Erro-ICGERENCIADOR-031", "guia_falha_procuracoes", False),
         ("AcessoNegado-ICGERENCIADOR-099", "guia_recusa_desconhecida", False),
     ],
@@ -212,6 +214,14 @@ def test_a_denied_guide_names_its_cause_and_reaches_only_its_owner(
         assert not CycleException.objects.filter(reason_code="autorizacao_ausente")
         opened = FirmIntegrationIssue.objects.filter(state__in=ACTIVE_STATES)
         assert opened.exists() is firm_issue
+    # Read through the registry, so the cases that keep the earlier behaviour
+    # hold on the parent too.
+    held = any(
+        model._default_manager.filter(held_since__isnull=False).exists()
+        for model in django_apps.get_app_config("integrations").get_models()
+        if model.__name__ == "SerproPlatformHold"
+    )
+    assert held is code.endswith(("plataforma", "elegivel"))
 
 
 def test_worker_death_after_a_final_success_is_linked_by_the_daily_sweep(

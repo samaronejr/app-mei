@@ -26,6 +26,8 @@ NONE_TABLES = (
     "integrations_providercallattempt",
     "integrations_providereffectbarrier",
     "integrations_providerexecutionepoch",
+    "integrations_operatoralert",
+    "integrations_serproplatformhold",
     "integrations_firmprovidercall",
     "integrations_firmprovidercallattempt",
     "obligations_federalconsultation",

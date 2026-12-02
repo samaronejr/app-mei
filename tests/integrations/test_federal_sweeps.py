@@ -278,6 +278,24 @@ def test_a_pause_runs_nothing_and_shows_as_paused(
     assert row.last_error_code == "pausado"
 
 
+def test_a_platform_hold_runs_nothing_and_shows_as_held(
+    world: World, fire: Fire
+) -> None:
+    # Given SERPRO held for every firm after a platform 403 (AXRM-045).
+    assert importlib.util.find_spec("apps.integrations.operator_alerts") is not None
+    alerts = importlib.import_module("apps.integrations.operator_alerts")
+    alerts.hold_serpro("credencial_plataforma", "AcessoNegado-ICGERENCIADOR-016")
+    world.script(page([]))
+    # Then the sweep opens nothing and names the hold, never an operator pause.
+    assert fire(DAY) == 0
+    assert paid(world) == 0
+    assert states(world) == []
+    beat = stamp()
+    assert beat is not None
+    assert beat.last_success_at is None
+    assert beat.last_error_code == "suspenso_plataforma"
+
+
 def test_the_flag_off_runs_nothing(world: World, fire: Fire) -> None:
     Tenant.objects.filter(pk=world.termo.tenant.pk).update(features=["cycles_r1"])
     world.script(page([]))
