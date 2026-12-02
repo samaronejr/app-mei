@@ -3,6 +3,7 @@
 from collections import defaultdict
 from copy import copy
 from dataclasses import replace
+from typing import Final
 from uuid import UUID
 
 from django.conf import settings
@@ -37,6 +38,11 @@ from apps.integrations.journal_schema import (
 from apps.integrations.models import FirmAuthorization, ProviderConnection
 from apps.integrations.serpro.work import own_firm_result, own_recorded_denial
 from apps.tenants.models import Tenant
+
+# Finished at the journal's latest attempt, a call keeps what was recorded after
+# that receipt: its retry's refusal, or the outcome finalized from it (I3, AXRM-045).
+REFUSALS: Final = {CallState.QUOTA, CallState.AUTHORITY, CallState.PAUSED}
+OUTCOMES: Final = {CallState.SUCCESS, CallState.FAILED, CallState.DENIED}
 
 
 def _attempts[Receipt: (JournalRecord, FirmJournalRecord)](
@@ -186,10 +192,13 @@ def _restore(records: list[JournalRecord]) -> int:
             raise JournalError
         count += _restore_attempt(call, record)
     latest = attempts[-1]
-    # Human decisions and later DB attempts are never undone by older receipts.
+    # Human decisions, later DB attempts and finished outcomes outlive older receipts.
     if (
         call.attempts > latest.attempt_number
         or call.state in {CallState.RECONCILED, CallState.CANCELLED}
+        or (
+            call.attempts == latest.attempt_number and call.state in REFUSALS | OUTCOMES
+        )
         or (
             call.fence > latest.fence
             and any(is_unopened(row.operation, row.result) for row in attempts)
@@ -306,6 +315,8 @@ def _restore_firm(records: list[FirmJournalRecord]) -> int:
         CallState.RECONCILED,
         CallState.CANCELLED,
     }:
+        return count
+    if call.attempts == latest.attempt_number and call.state in REFUSALS | OUTCOMES:
         return count
     result = latest.result or CallResult(
         CallState.UNCERTAIN, None, "journal_start_only", "desconhecido"
