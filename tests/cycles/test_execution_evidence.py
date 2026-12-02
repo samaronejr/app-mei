@@ -1,5 +1,6 @@
 """Execution-evidence integrity at the readers (22-05b1), the commands (22-05b2a), the
-predecessors, routes and send history of propose (22-05b2b) and the executor (22-05b3a).
+predecessors, routes and send history of propose (22-05b2b), the executor (22-05b3a),
+and completion's receipt with the reopening's predecessor and siblings (22-05b3b).
 
 Each witness names its inventory row (`.evidence/AXRM-022-p05b-inventory-v2.md`, sha256
 8dbd6145...): typed stored selections and money, the whole-evidence waiver proof, the
@@ -22,7 +23,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import connection, transaction
+from django.db import connection
 from django.http import Http404
 from django.template.loader import render_to_string
 from django.test.utils import CaptureQueriesContext
@@ -62,7 +63,7 @@ from apps.cycles.models import (
 from apps.cycles.services import approvals as approval_service
 from apps.cycles.services.approvals import _intent, approve, cancel, propose, reject
 from apps.cycles.services.bulk import preview_bulk
-from apps.cycles.services.completion import apply_completion, propose_reopen
+from apps.cycles.services.completion import propose_reopen
 from apps.cycles.services.cycle import open_cycle, transition_cycle
 from apps.cycles.services.publications import propose_withdrawal
 from apps.cycles.services.requests import waive_request
@@ -90,14 +91,18 @@ from tests.cycles.test_approval_revocation import reviewable
 from tests.cycles.test_execution_marker_kind import (
     OTHER_INTENT,
     _attempt,
+    _consume,
+    _markers,
     _no_dml,
+    _reopening,
     _session,
+    _sibling,
     marker,
 )
 from tests.cycles.test_marker_states import (
+    _bound_notice,
     _email_blob,
     _occupied,
-    _reopening,
     _state,
     _waiver_blob,
     part_api,
@@ -1452,13 +1457,8 @@ def _unknown_sibling(setup: CompletionSetup, cycle: ServiceCycle) -> ActionPropo
 
 
 def _apply_directly(reviewer: User, row: ActionProposal) -> object:
-    """The domain operation called past the executor, on the stored row: its outcome."""
-
-    def call() -> None:
-        with transaction.atomic():
-            apply_completion(reviewer, ActionProposal.objects.get(pk=row.pk))
-
-    return _attempt(row.tenant_id, call)[0]
+    """The domain operation called past the executor: its outcome."""
+    return _attempt(row.tenant_id, _consume(reviewer, "apply", row))[0]
 
 
 def test_m14_an_unknown_kind_sibling_stops_the_reopening_without_writing() -> None:
@@ -1559,3 +1559,192 @@ def test_r1_a_forged_execute_on_an_occupied_card_is_a_handled_refusal(
     assert response.status_code == 422
     _no_domain_dml([query["sql"] for query in queries.captured_queries])
     assert _state(tenant, proposal) == before
+
+
+# 22-05b3b. Completion consumes only its stored row's own exact receipt, and a reopening
+# names its predecessor by business intent and invalidates every sibling without one.
+
+
+def _reopen_spec(cycle: ServiceCycle) -> ProposalInput:
+    """The reopening input propose_reopen derives for the cycle's current amendment."""
+    return ProposalInput(
+        action_kind=ActionKind.CYCLE_COMPLETION,
+        step_key=f"reopen:{cycle.amendment}",
+        reason="Conferir uma evidência nova.",
+        reopen=True,
+        generation_id=uuid4(),
+        affected_scope=(cycle.pk,),
+    )
+
+
+def test_d10_a_damaged_same_intent_predecessor_is_refused() -> None:
+    setup, cycle = _closed("d10-same-intent")
+    graph = setup.graph  # type: ignore[attr-defined]
+    row = stored_row(
+        graph,
+        cycle,
+        RowShape(
+            kind=ActionKind.CYCLE_COMPLETION,
+            blob={"step_key": "damaged"},
+            intent=_intent(cycle, _reopen_spec(cycle)),
+        ),
+    )
+    before = _state(graph.tenant.pk, row)
+    outcome, statements = _attempt(graph.tenant.pk, _propose_reopen(graph.actor, cycle))
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+    assert _state(graph.tenant.pk, row) == before
+
+
+def test_d10_a_different_intent_with_the_same_json_step_is_not_the_predecessor() -> (
+    None
+):
+    setup, cycle = _closed("d10-other-intent")
+    graph = setup.graph  # type: ignore[attr-defined]
+    spec = _reopen_spec(cycle)
+    shape = RowShape(
+        kind=ActionKind.CYCLE_COMPLETION, blob=spec.as_data(), intent=OTHER_INTENT
+    )
+    stored_row(graph, cycle, shape)
+    proposal, _statements = _attempt(
+        graph.tenant.pk, _propose_reopen(graph.actor, cycle)
+    )
+    assert isinstance(proposal, ActionProposal), proposal
+    assert proposal.previous_id is None
+    assert proposal.business_intent_key == _intent(cycle, spec)
+
+
+def test_d10_a_genuine_reopening_revision_supersedes_its_predecessor() -> None:
+    """Control: the genuine predecessor is still found and superseded."""
+    setup, cycle = _closed("d10-genuine")
+    graph = setup.graph  # type: ignore[attr-defined]
+    with tenant_context(graph.tenant.pk):
+        first = _propose_reopen(graph.actor, cycle)()
+        cycle.refresh_from_db()
+        second = _propose_reopen(graph.actor, cycle)()
+        assert isinstance(first, ActionProposal), first
+        assert isinstance(second, ActionProposal), second
+        first.refresh_from_db()
+    assert (second.previous_id, first.state) == (first.pk, ProposalState.CANCELLED)
+
+
+def test_d10_reopen_authority_comes_before_generation_diagnostics() -> None:
+    setup = completion_setup("d10-authority")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+    # graph.staff may complete but not reopen; the open cycle has no generation yet.
+    outcome, statements = _attempt(graph.tenant.pk, _propose_reopen(graph.staff, cycle))
+    assert isinstance(outcome, PermissionDenied), outcome
+    _no_dml(statements)
+
+
+@pytest.mark.parametrize("operation", ["apply", "freeze"])
+def test_m13_a_detached_instance_cannot_borrow_another_operation_s_receipt(
+    operation: str,
+) -> None:
+    """M3's completion witness: the receipt proves its own stored row, not a claim."""
+    setup, notice = _bound_notice(f"m13-detached-{operation}")
+    with tenant_context(notice.tenant_id):
+        claim = ActionProposal.objects.get(pk=notice.pk)
+    claim.action_kind = ActionKind.CYCLE_COMPLETION
+    claim.input_spec = ProposalInput(
+        action_kind=ActionKind.CYCLE_COMPLETION, step_key="completion"
+    ).as_data()
+    outcome, statements = _attempt(
+        notice.tenant_id, _consume(setup.graph.actor, operation, claim)
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+
+
+@pytest.mark.parametrize("operation", ["apply", "freeze"])
+def test_m13_a_stale_instance_cannot_redirect_to_another_cycle(operation: str) -> None:
+    setup = completion_setup(f"m13-stale-{operation}")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        proposal = approved_completion(setup)
+        other = open_cycle(
+            graph.actor,
+            graph.engagement.pk,
+            PERIOD.replace(month=PERIOD.month + 1),
+            graph.definition.pk,
+            idempotency_key=f"m13-stale-{operation}-next",
+        )
+    marker(proposal)
+    proposal.cycle_id = other.id
+    outcome, statements = _attempt(
+        graph.tenant.pk, _consume(graph.actor, operation, proposal)
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+
+
+@pytest.mark.parametrize("operation", ["apply", "freeze"])
+def test_m13_a_stored_input_contradicting_its_frozen_operation_is_refused(
+    operation: str,
+) -> None:
+    setup = completion_setup(f"m13-contradicting-{operation}")
+    with tenant_context(setup.graph.tenant.pk):
+        source = approved_completion(setup)
+    row = copy_row(source, blob=_valid_contradiction(source))
+    marker(row)
+    outcome, statements = _attempt(
+        row.tenant_id, _consume(setup.graph.actor, operation, row)
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+
+
+@pytest.mark.parametrize("history", ["missing", "conflicting"])
+def test_m13_freeze_needs_the_genuine_completion_s_exact_receipt(history: str) -> None:
+    setup = completion_setup(f"m13-freeze-{history}")
+    with tenant_context(setup.graph.tenant.pk):
+        proposal = approved_completion(setup)
+    if history == "conflicting":
+        marker(proposal, business_intent_key=OTHER_INTENT)
+    outcome, statements = _attempt(
+        proposal.tenant_id, _consume(setup.graph.actor, "freeze", proposal)
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+
+
+@pytest.mark.parametrize("operation", ["apply", "freeze"])
+def test_m13_an_unauthorized_caller_is_refused_before_the_identity_is_compared(
+    operation: str,
+) -> None:
+    setup = completion_setup(f"m13-order-{operation}")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        proposal = approved_completion(setup)
+        outsider = User.objects.create_user(email=f"m13-out-{operation}@example.test")
+        Membership.objects.create(
+            tenant=graph.tenant, user=outsider, role=TenantRole.STAFF_ACCOUNTANT
+        )
+    marker(proposal)
+    proposal.digest = "0" * 64
+    outcome, statements = _attempt(
+        graph.tenant.pk, _consume(outsider, operation, proposal)
+    )
+    assert isinstance(outcome, Http404), outcome
+    _no_dml(statements)
+
+
+def test_m14_a_valid_reopening_invalidates_a_mixed_supported_sibling() -> None:
+    setup, reviewer, decided, cycle = _reopening("m14-mixed-sibling")
+    sibling = _sibling(setup, cycle)
+    marker(sibling)
+    marker(sibling, business_intent_key=OTHER_INTENT)
+    markers = _markers(sibling)
+    with tenant_context(cycle.tenant_id):
+        assert execute(reviewer, decided.pk, expected_version=decided.version).executed
+        sibling.refresh_from_db()
+    assert sibling.state == ProposalState.INVALIDATED
+    assert _markers(sibling) == markers
+    outcome, statements = _attempt(
+        cycle.tenant_id,
+        lambda: execute(reviewer, sibling.pk, expected_version=sibling.version),
+    )
+    assert isinstance(outcome, cycle_errors.MarkerConflict), outcome
+    _no_dml(statements)

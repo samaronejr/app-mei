@@ -15,13 +15,12 @@ from apps.cycles.completion_checks import completion_items, require_open_complet
 from apps.cycles.completion_records import CompletionGeneration, CompletionJustification
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
-from apps.cycles.effects.markers import MarkerState, with_marker_state
-from apps.cycles.effects.stored import INTEGRITY_MESSAGE, KNOWN_KINDS
+from apps.cycles.effects.markers import MarkerState, proves, with_marker_state
+from apps.cycles.effects.stored import INTEGRITY_MESSAGE, KNOWN_KINDS, stored_input
 from apps.cycles.errors import IllegalTransition, ProposalIntegrityError
 from apps.cycles.evidence_index import freeze_index
 from apps.cycles.index_projection import digest_data
 from apps.cycles.models import (
-    ActionExecution,
     ActionProposal,
     Approval,
     ApprovalDecision,
@@ -62,16 +61,41 @@ def bind_operation(proposal: ActionProposal, spec: ProposalInput) -> None:
         raise ProposalIntegrityError(INTEGRITY_MESSAGE)
 
 
-def apply_completion(actor: User, proposal: ActionProposal) -> None:
-    """Executor-only domain operation; its exact durable receipt is mandatory."""
-    spec = ProposalInput.from_data(proposal.input_spec)
-    cycle = load_cycle(actor, proposal.cycle_id, lock=True)
+def _bound(
+    actor: User, proposal: ActionProposal, spec: ProposalInput | None
+) -> tuple[ServiceCycle, ProposalInput, ActionProposal]:
+    """Bind to the STORED completion row, its own cycle and its frozen operation.
+
+    The caller's instance only names a key: the stored row's cycle is authorized and
+    locked before the row, a detached or stale identity is refused, and only the
+    row's own exact receipt proves the effect. Every refusal precedes any write.
+    """
+    stored = ActionProposal.objects.filter(pk=proposal.pk).first()
+    if stored is None:
+        raise ProposalIntegrityError(INTEGRITY_MESSAGE)
+    cycle = load_cycle(actor, stored.cycle_id, lock=True)
+    stored = ActionProposal.objects.select_for_update(no_key=True).get(pk=stored.pk)
+    claimed = (proposal.cycle_id, proposal.action_kind, proposal.digest)
+    if claimed != (stored.cycle_id, stored.action_kind, stored.digest):
+        raise ProposalIntegrityError(INTEGRITY_MESSAGE)
+    if stored.action_kind != ActionKind.CYCLE_COMPLETION:
+        raise ProposalIntegrityError(INTEGRITY_MESSAGE)
+    spec = stored_input(stored) if spec is None else spec
+    bind_operation(stored, spec)
     require_actor(actor, "cycles.reopen" if spec.reopen else "cycles.complete")
-    if not ActionExecution.objects.filter(
-        proposal=proposal, digest=proposal.digest, proposal_revision=proposal.revision
-    ).exists():
-        msg = "Execute a proposta aprovada para alterar o encerramento."
-        raise IllegalTransition(msg)
+    if not proves(stored.pk, ActionKind.CYCLE_COMPLETION):
+        raise ProposalIntegrityError(INTEGRITY_MESSAGE)
+    return cycle, spec, stored
+
+
+def apply_completion(
+    actor: User, proposal: ActionProposal, spec: ProposalInput | None = None
+) -> None:
+    """Executor-only domain operation; its exact durable receipt is mandatory.
+
+    `spec` is the executor fence's decoded input; otherwise the stored row's own.
+    """
+    cycle, spec, proposal = _bound(actor, proposal, spec)
     if spec.reopen:
         _reopen(actor, proposal, cycle, spec)
         return
@@ -116,12 +140,13 @@ def apply_completion(actor: User, proposal: ActionProposal) -> None:
     )
 
 
-def freeze_completion(actor: User, proposal: ActionProposal) -> None:
+def freeze_completion(
+    actor: User, proposal: ActionProposal, spec: ProposalInput | None = None
+) -> None:
     """Run after the execution event so the immutable cut includes its own proof."""
-    spec = ProposalInput.from_data(proposal.input_spec)
+    cycle, spec, proposal = _bound(actor, proposal, spec)
     if spec.reopen:
         return
-    cycle = ServiceCycle.objects.get(pk=proposal.cycle_id)
     index = freeze_index(actor, cycle)
     generation = CompletionGeneration.objects.create(
         tenant_id=cycle.tenant_id,
@@ -152,9 +177,11 @@ def propose_reopen(
     expected_version: int,
 ) -> ActionProposal:
     """Bind a reopening proposal to the preserved generation and affected scope."""
-    from apps.cycles.services.approvals import propose  # noqa: PLC0415
+    from apps.cycles.services.approvals import _intent, propose  # noqa: PLC0415
 
     cycle = load_cycle(actor, cycle_id)
+    # Reopen authority before any generation or scope diagnostic is disclosed.
+    require_actor(actor, "cycles.reopen")
     check_version(cycle.version, expected_version)
     generation = CompletionGeneration.objects.filter(
         cycle=cycle, amendment=cycle.amendment
@@ -168,12 +195,19 @@ def propose_reopen(
     if not set(affected_scope).issubset(valid_ids):
         msg = "O escopo da emenda deve pertencer a este ciclo."
         raise ValidationError(msg)
-    step_key = f"reopen:{cycle.amendment}"
+    spec = ProposalInput(
+        action_kind=ActionKind.CYCLE_COMPLETION,
+        step_key=f"reopen:{cycle.amendment}",
+        reason=reason,
+        reopen=True,
+        generation_id=generation.pk,
+        affected_scope=tuple(sorted(affected_scope)),
+    )
+    # The predecessor is this amendment's natural business intent, never a JSON step
+    # match; `propose` rechecks it, its owner, version and evidence under its lock.
     previous = (
         ActionProposal.objects.filter(
-            cycle=cycle,
-            action_kind=ActionKind.CYCLE_COMPLETION,
-            input_spec__step_key=step_key,
+            cycle=cycle, business_intent_key=_intent(cycle, spec)
         )
         .order_by("-revision")
         .first()
@@ -182,14 +216,7 @@ def propose_reopen(
         actor,
         cycle.pk,
         ProposalDraft(
-            ProposalInput(
-                action_kind=ActionKind.CYCLE_COMPLETION,
-                step_key=step_key,
-                reason=reason,
-                reopen=True,
-                generation_id=generation.pk,
-                affected_scope=tuple(sorted(affected_scope)),
-            ),
+            spec,
             timezone.now() + timedelta(hours=72),
             previous_id=previous.pk if previous else None,
             previous_version=previous.version if previous else None,
@@ -270,11 +297,7 @@ def _reopen(
         completed_snapshot=generation.snapshot,
         approved_by_id=decision.approver_id,
     )
-    for pending in ActionProposal.objects.filter(
-        cycle=cycle,
-        executions__isnull=True,
-        state__in=[ProposalState.AWAITING, ProposalState.APPROVED],
-    ):
+    for pending in _pending(cycle).order_by("pk"):
         pending.state = ProposalState.INVALIDATED
         pending.version += 1
         pending.invalidation_reasons = ["cycle_amended"]

@@ -269,7 +269,7 @@ def execute(
                 expected_version=request.version,
             )
         case ActionKind.CYCLE_COMPLETION:
-            apply_completion(fresh_actor, proposal)
+            apply_completion(fresh_actor, proposal, spec)
         case unknown:
             assert_never(unknown)
     proposal.version += 1
@@ -288,5 +288,5 @@ def execute(
         payload={"digest": proposal.digest, "intent": proposal.business_intent_key},
     )
     if spec.action_kind is ActionKind.CYCLE_COMPLETION:
-        freeze_completion(fresh_actor, proposal)
+        freeze_completion(fresh_actor, proposal, spec)
     return ExecutionResult(proposal, executed=True)
