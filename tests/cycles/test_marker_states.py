@@ -6,7 +6,8 @@ marker); EXACT when one agrees; OCCUPIED when none is attached but one holds its
 (tenant, client, business intent); otherwise ABSENT. Reviewer rulings 1-3 (2026-11-27)
 fix what each state permits: 22-05b1 covers the readers, 22-05b2a the human commands,
 22-05b2b the predecessor and send-history checks of revision, withdrawal and reopening,
-22-05b3a the executor, which decides on the same locked state before any write.
+22-05b3a the executor, which decides on the same locked state before any write, and
+22-05b3b completion, which consumes only its own stored row's exact receipt.
 """
 
 from __future__ import annotations
@@ -24,8 +25,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from apps.accounts.models import User
-from apps.clients.models import ClientAssignment
+from apps.clients.models import ClientAssignment, ClientContact
 from apps.core.tenancy import tenant_context
 from apps.cycles import bulk_views
 from apps.cycles import errors as cycle_errors
@@ -40,6 +40,7 @@ from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import actions_terminal, effects_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.evidence_index import capture_index
 from apps.cycles.index_projection import collect_index
 from apps.cycles.models import (
     ActionExecution,
@@ -62,27 +63,28 @@ from apps.cycles.services.approvals import (
     reject,
 )
 from apps.cycles.services.bulk import preview_bulk
-from apps.cycles.services.completion import propose_reopen
 from apps.cycles.services.cycle import open_cycle, transition_cycle
 from apps.cycles.services.proposed_transitions import propose_waiver
 from apps.cycles.services.requests import RequestFields, create_request, waive_request
 from apps.cycles.tasks import run_bulk_operation
 from apps.delivery.errors import IntentConflict
 from apps.delivery.models import OutboundMessage
-from apps.tenants.models import Membership, Tenant, TenantRole
+from apps.tenants.models import Tenant
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.cycles.approval_fixtures import approval_graph
 from tests.cycles.bulk_history import (
     _as_eligible_before_this_part,
     _queued_before_this_part,
 )
-from tests.cycles.completion_fixtures import close_cycle, completion_setup
+from tests.cycles.completion_fixtures import completion_setup
 from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
 from tests.cycles.test_execution_marker_kind import (
     OTHER_INTENT,
     _attempt,
+    _consume,
     _no_dml,
+    _reopening,
     _session,
     _withdrawal,
     marker,
@@ -360,33 +362,6 @@ def test_an_approved_conflicted_proposal_is_neither_run_nor_withdrawn(
     assert isinstance(outcome, cycle_errors.MarkerConflict), outcome
     _no_dml(statements)
     assert _state(graph.tenant.pk, proposal) == before
-
-
-def _reopening(
-    slug: str,
-) -> tuple[CompletionSetup, User, ActionProposal, ServiceCycle]:
-    """A closed cycle and its reopening, approved by an independent reviewer."""
-    setup = completion_setup(slug)
-    graph = setup.graph
-    with tenant_context(graph.tenant.pk):
-        close_cycle(setup)
-        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
-        reviewer = User.objects.create_user(email=f"{slug}@example.test")
-        Membership.objects.create(
-            tenant=graph.tenant, user=reviewer, role=TenantRole.OPERATIONS_ADMIN
-        )
-        reopening = propose_reopen(
-            graph.actor,
-            cycle.pk,
-            reason="Conferir uma evidência nova.",
-            affected_scope=(cycle.pk,),
-            expected_version=cycle.version,
-        )
-        decided = approve(
-            reviewer, reopening.pk, expected_version=reopening.version
-        ).proposal
-        cycle.refresh_from_db()
-    return setup, reviewer, decided, cycle
 
 
 def test_a_conflicted_reopening_is_refused_before_any_write() -> None:
@@ -955,3 +930,51 @@ def test_the_revision_route_refuses_a_broken_or_conflicted_predecessor(
         back=reverse("cycle-detail", args=[cycle.pk]),
     )
     assert _state(world.tenant_id, row) == before
+
+
+def _bound_notice(slug: str) -> tuple[CompletionSetup, ActionProposal]:
+    """An approved, exactly executed email in a cycle that is ready to complete."""
+    setup = completion_setup(slug)
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        contact = ClientContact.objects.create(
+            tenant=graph.tenant,
+            client=graph.client,
+            name="Synthetic recipient",
+            email="recipient@example.test",
+        )
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        notice = propose(
+            graph.staff,
+            cycle.pk,
+            ProposalDraft(
+                ProposalInput(
+                    action_kind=ActionKind.EMAIL_NOTICE,
+                    step_key="bound-notice",
+                    recipient_ids=(contact.pk,),
+                    subject="Aviso",
+                    body="Aviso aprovado.",
+                ),
+                timezone.now() + timedelta(days=1),
+            ),
+            expected_version=cycle.version,
+        )
+        notice = approve(
+            graph.actor, notice.pk, expected_version=notice.version
+        ).proposal
+        cycle.refresh_from_db()
+        capture_index(graph.actor, cycle.pk, expected_version=cycle.version)
+    marker(notice)
+    return setup, notice
+
+
+@pytest.mark.parametrize("operation", ["apply", "freeze"])
+def test_completion_refuses_a_genuinely_exact_receipt_of_another_operation(
+    operation: str,
+) -> None:
+    setup, notice = _bound_notice(f"bound-{operation}")
+    outcome, statements = _attempt(
+        notice.tenant_id, _consume(setup.graph.actor, operation, notice)
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)

@@ -5,7 +5,9 @@ marker to its proposal, revision and digest but not to its kind, cycle or busine
 intent, so every reader compares all eight fields: tenant, client, cycle, proposal,
 revision, digest, intent and kind. A conflicting marker is neither proof of execution
 nor permission to run the effect again. 22-05b3a gives the executor the same rule: it
-refuses a conflicting marker before any write and replays only an exact one.
+refuses a conflicting marker before any write and replays only an exact one. 22-05b3b
+gives it to completion: only the stored row's own exact receipt is consumed, and a
+reopening invalidates every proposal without one.
 """
 
 from __future__ import annotations
@@ -15,25 +17,28 @@ from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from django.db import connection
+from django.db import connection, transaction
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
+from apps.accounts.models import User
 from apps.core.tenancy import tenant_context
 from apps.cycles.completion_checks import completion_items
+from apps.cycles.completion_records import CompletionGeneration
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.guards import actions_terminal, effects_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
-from apps.cycles.errors import MarkerConflict
+from apps.cycles.errors import MarkerConflict, ProposalIntegrityError
 from apps.cycles.models import (
     ActionExecution,
     ActionProposal,
     ClientPublication,
+    CycleState,
     EvidenceRequest,
     ProposalState,
     PublicationState,
@@ -41,13 +46,29 @@ from apps.cycles.models import (
     ServiceCycle,
 )
 from apps.cycles.services.approvals import approve, propose, revalidate
+from apps.cycles.services.completion import (
+    apply_completion,
+    freeze_completion,
+    propose_reopen,
+)
 from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.requests import waive_request
 from apps.delivery.models import OutboundMessage
+from apps.tenants.models import Membership, TenantRole
 from tests.browser.harness import mfa_session_cookie
+from tests.cycles.completion_fixtures import (
+    approved_completion,
+    close_cycle,
+    completion_setup,
+)
 from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
-from tests.integrations.ciencia_storage_rows import legacy_proposal, storage_world
+from tests.integrations.ciencia_storage_rows import (
+    RowShape,
+    legacy_proposal,
+    storage_world,
+    stored_row,
+)
 from tests.support import enrol_totp
 
 if TYPE_CHECKING:
@@ -58,6 +79,7 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
     from tests.cycles.approval_fixtures import ApprovalGraph
+    from tests.cycles.completion_fixtures import CompletionSetup
     from tests.cycles.publication_fixtures import PublicationGraph
     from tests.integrations.ciencia_storage_rows import StorageWorld
 
@@ -110,6 +132,19 @@ def _no_dml(statements: list[str]) -> None:
     """No attempted INSERT/UPDATE/DELETE, even one a savepoint later rolled back."""
     written = [sql for sql in statements if sql.lstrip().upper().startswith(WRITES)]
     assert written == [], written
+
+
+def _consume(
+    actor: User, operation: str, proposal: ActionProposal
+) -> Callable[[], None]:
+    """Apply or freeze a completion past the executor, in one atomic block."""
+    consume = apply_completion if operation == "apply" else freeze_completion
+
+    def call() -> None:
+        with transaction.atomic():
+            consume(actor, proposal)
+
+    return call
 
 
 @pytest.fixture
@@ -426,3 +461,90 @@ def test_a_wrong_legacy_kind_marker_on_a_waiver_is_a_conflict_not_a_replay(
     with tenant_context(world.tenant_id):
         request = EvidenceRequest.objects.get(pk=world.capture.setup.request.pk)
     assert request.state != RequestState.WAIVED
+
+
+def _reopening(
+    slug: str,
+) -> tuple[CompletionSetup, User, ActionProposal, ServiceCycle]:
+    """A closed cycle and its reopening, approved by an independent reviewer."""
+    setup = completion_setup(slug)
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        close_cycle(setup)
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        reviewer = User.objects.create_user(email=f"{slug}@example.test")
+        Membership.objects.create(
+            tenant=graph.tenant, user=reviewer, role=TenantRole.OPERATIONS_ADMIN
+        )
+        reopening = propose_reopen(
+            graph.actor,
+            cycle.pk,
+            reason="Conferir uma evidência nova.",
+            affected_scope=(cycle.pk,),
+            expected_version=cycle.version,
+        )
+        decided = approve(
+            reviewer, reopening.pk, expected_version=reopening.version
+        ).proposal
+        cycle.refresh_from_db()
+    return setup, reviewer, decided, cycle
+
+
+def _sibling(setup: CompletionSetup, cycle: ServiceCycle) -> ActionProposal:
+    """A pending email left in the closed cycle, a sibling of its reopening."""
+    spec = ProposalInput(
+        action_kind=ActionKind.EMAIL_NOTICE,
+        step_key="sibling",
+        subject="Aviso",
+        body="Aviso pendente.",
+    )
+    return stored_row(
+        setup.graph, cycle, RowShape(kind=ActionKind.EMAIL_NOTICE, spec=spec)
+    )
+
+
+def test_completion_refuses_a_wrong_kind_receipt() -> None:
+    setup = completion_setup("marker-completion")
+    with tenant_context(setup.graph.tenant.pk):
+        proposal = approved_completion(setup)
+    marker(proposal, action_kind=ActionKind.REQUEST_WAIVER)
+    outcome, statements = _attempt(
+        proposal.tenant_id, _consume(setup.graph.actor, "apply", proposal)
+    )
+    assert isinstance(outcome, ProposalIntegrityError), outcome
+    _no_dml(statements)
+
+
+def test_a_reopening_refuses_a_wrong_kind_receipt() -> None:
+    """The reopen path returns before the completion checklist, so only the receipt
+    check stands between a non-exact marker and the amendment."""
+    _setup, reviewer, decided, cycle = _reopening("marker-reopen-receipt")
+    marker(decided, action_kind=ActionKind.REQUEST_WAIVER)
+    outcome, statements = _attempt(
+        cycle.tenant_id, _consume(reviewer, "apply", decided)
+    )
+    assert isinstance(outcome, ProposalIntegrityError), outcome
+    _no_dml(statements)
+
+
+def test_completion_accepts_its_exact_receipt() -> None:
+    """Control: the executor's own receipt closes the cycle and freezes its cut."""
+    setup = completion_setup("marker-completion-exact")
+    with tenant_context(setup.graph.tenant.pk):
+        proposal = close_cycle(setup)
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        frozen = CompletionGeneration.objects.filter(proposal_id=proposal).exists()
+    assert (cycle.state, frozen) == (CycleState.COMPLETED, True)
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["wrong-kind", "exact"])
+def test_reopening_invalidates_every_proposal_without_an_exact_marker(
+    exact: bool,
+) -> None:
+    setup, reviewer, decided, cycle = _reopening(f"marker-reopen-{exact}")
+    sibling = _sibling(setup, cycle)
+    marker(sibling, **({} if exact else {"action_kind": ActionKind.REQUEST_WAIVER}))
+    with tenant_context(cycle.tenant_id):
+        assert execute(reviewer, decided.pk, expected_version=decided.version).executed
+        state = ActionProposal.objects.get(pk=sibling.pk).state
+    assert (state == ProposalState.INVALIDATED) is not exact
