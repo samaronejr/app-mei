@@ -4,17 +4,20 @@ AXRM-022 22-05b1 (classification and evidence readers). The exact foreign key bi
 marker to its proposal, revision and digest but not to its kind, cycle or business
 intent, so every reader compares all eight fields: tenant, client, cycle, proposal,
 revision, digest, intent and kind. A conflicting marker is neither proof of execution
-nor permission to run the effect again.
+nor permission to run the effect again. 22-05b3a gives the executor the same rule: it
+refuses a conflicting marker before any write and replays only an exact one.
 """
 
 from __future__ import annotations
 
 import hashlib
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from django.db import connection
 from django.test import Client
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -22,10 +25,11 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.completion_checks import completion_items
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail
-from apps.cycles.effects.executors import execute
+from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.guards import actions_terminal, effects_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.errors import MarkerConflict
 from apps.cycles.models import (
     ActionExecution,
     ActionProposal,
@@ -37,7 +41,9 @@ from apps.cycles.models import (
     ServiceCycle,
 )
 from apps.cycles.services.approvals import approve, propose, revalidate
+from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.requests import waive_request
+from apps.delivery.models import OutboundMessage
 from tests.browser.harness import mfa_session_cookie
 from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
@@ -45,7 +51,9 @@ from tests.integrations.ciencia_storage_rows import legacy_proposal, storage_wor
 from tests.support import enrol_totp
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+    from uuid import UUID
 
     from pytest_django.fixtures import SettingsWrapper
 
@@ -82,6 +90,26 @@ def wrong_kind(proposal: ActionProposal) -> str:
         if proposal.action_kind == ActionKind.REQUEST_WAIVER
         else ActionKind.REQUEST_WAIVER
     )
+
+
+WRITES = ("INSERT", "UPDATE", "DELETE")
+
+
+def _attempt(tenant: UUID, call: Callable[[], object]) -> tuple[object, list[str]]:
+    """Capture the WHOLE call: its outcome and every statement it attempted."""
+    outcome: object
+    with tenant_context(tenant), CaptureQueriesContext(connection) as queries:
+        try:
+            outcome = call()
+        except Exception as error:  # noqa: BLE001 - the outcome is the assertion
+            outcome = error
+    return outcome, [query["sql"] for query in queries.captured_queries]
+
+
+def _no_dml(statements: list[str]) -> None:
+    """No attempted INSERT/UPDATE/DELETE, even one a savepoint later rolled back."""
+    written = [sql for sql in statements if sql.lstrip().upper().startswith(WRITES)]
+    assert written == [], written
 
 
 @pytest.fixture
@@ -292,3 +320,109 @@ def test_a_withdrawal_is_rebuilt_as_applied_only_from_its_exact_marker(
     marker(proposal, **({} if exact else {"action_kind": ActionKind.EMAIL_NOTICE}))
     with tenant_context(world.graph.tenant.pk):
         assert revalidate(None, proposal.pk).executable is exact
+
+
+def _markers(proposal: ActionProposal) -> list[tuple[object, ...]]:
+    with tenant_context(proposal.tenant_id):
+        return sorted(
+            ActionExecution.objects.filter(proposal=proposal).values_list(
+                "pk", "cycle_id", "business_intent_key", "action_kind"
+            )
+        )
+
+
+def _messages(proposal: ActionProposal) -> int:
+    with tenant_context(proposal.tenant_id):
+        return OutboundMessage.objects.filter(proposal_id=proposal.pk).count()
+
+
+def test_a_marker_for_the_proposal_under_another_intent_is_a_conflict() -> None:
+    setup = reviewable("marker-other-intent")
+    proposal = setup.proposal
+    marker(proposal, business_intent_key=OTHER_INTENT)
+    before = _markers(proposal)
+    outcome, statements = _attempt(
+        setup.graph.tenant.pk,
+        lambda: execute(
+            setup.graph.actor, proposal.pk, expected_version=proposal.version
+        ),
+    )
+    assert isinstance(outcome, MarkerConflict), outcome
+    _no_dml(statements)
+    assert _markers(proposal) == before
+    assert _messages(proposal) == 0
+
+
+def test_a_marker_on_another_cycle_of_the_client_is_a_conflict() -> None:
+    setup = reviewable("marker-other-cycle")
+    proposal = setup.proposal
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        other = open_cycle(
+            graph.actor,
+            graph.engagement.pk,
+            date(2026, 10, 1),
+            graph.definition.pk,
+            idempotency_key="marker-other-cycle-next",
+        )
+    assert other.id != proposal.cycle_id
+    marker(proposal, cycle_id=other.id)
+    before = _markers(proposal)
+    outcome, statements = _attempt(
+        graph.tenant.pk,
+        lambda: execute(graph.actor, proposal.pk, expected_version=proposal.version),
+    )
+    assert isinstance(outcome, MarkerConflict), outcome
+    _no_dml(statements)
+    assert _markers(proposal) == before
+    assert _messages(proposal) == 0
+
+
+def test_an_exact_legacy_marker_is_still_replayed_without_rerunning() -> None:
+    """Control: the locked EXACT state replays the receipt and runs nothing again."""
+    setup = reviewable("marker-exact-replay")
+    proposal = setup.proposal
+    tenant = setup.graph.tenant.pk
+    with tenant_context(tenant):
+        first = execute(
+            setup.graph.actor, proposal.pk, expected_version=proposal.version
+        )
+    assert (first.executed, first.replayed) == (True, False)
+    again, statements = _attempt(
+        tenant,
+        lambda: execute(
+            setup.graph.actor, proposal.pk, expected_version=first.proposal.version
+        ),
+    )
+    assert isinstance(again, ExecutionResult), again
+    assert (again.executed, again.replayed) == (True, True)
+    _no_dml(statements)
+    assert len(_markers(proposal)) == 1
+    assert _messages(proposal) == 1
+
+
+def test_a_wrong_legacy_kind_marker_on_a_waiver_is_a_conflict_not_a_replay(
+    world: StorageWorld,
+) -> None:
+    """An email receipt on an approved waiver: refused, never replayed as its proof.
+
+    The legacy stand-in for 22-07's fiscal marker on a waiver.
+    """
+    proposal = legacy_proposal(world)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        approved = approve(
+            graph.actor, proposal.pk, expected_version=proposal.version
+        ).proposal
+    marker(approved, action_kind=ActionKind.EMAIL_NOTICE)
+    before = _markers(approved)
+    outcome, statements = _attempt(
+        world.tenant_id,
+        lambda: execute(graph.staff, approved.pk, expected_version=approved.version),
+    )
+    assert isinstance(outcome, MarkerConflict), outcome
+    _no_dml(statements)
+    assert _markers(approved) == before
+    with tenant_context(world.tenant_id):
+        request = EvidenceRequest.objects.get(pk=world.capture.setup.request.pk)
+    assert request.state != RequestState.WAIVED

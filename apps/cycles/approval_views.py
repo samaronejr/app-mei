@@ -58,6 +58,7 @@ from apps.cycles.services.cycle import load_cycle, require_enabled, tenant_id
 from apps.delivery.errors import IntentConflict
 from apps.tenants.models import Tenant
 
+INVALID_REVISION_ID = "Identificador de versão inválido."
 REASON_LABELS = {
     "recipients_changed": "Os destinatários mudaram.",
     "recipient_ineligible": "Um destinatário não está mais autorizado.",
@@ -110,22 +111,6 @@ def _proposal(request: AuthenticatedRequest, pk: UUID) -> ActionProposal:
     return proposal
 
 
-def _refuse_conflicted_execute(
-    request: AuthenticatedRequest, proposal: ActionProposal
-) -> None:
-    """Refuse a forged execute on a CONFLICT card before execute() would replay it.
-
-    Transitional until execute() classifies its own locked row. An unlocked read, and
-    only for a caller holding the right execute() checks first; anyone else gets
-    execute()'s own answer.
-    """
-    right = initiation_capability(proposal.action_kind)
-    if not proposal_controls(request.user, tenant_id(), right).propose:
-        return
-    if marker_state(proposal)[0] is MarkerState.CONFLICT:
-        raise MarkerConflict(CONFLICT_MESSAGE)
-
-
 def _decision(
     request: AuthenticatedRequest, proposal: ActionProposal
 ) -> HttpResponse | None:
@@ -154,7 +139,6 @@ def _decision(
                 request.user, proposal.pk, expected_version=data["expected_version"]
             )
         elif data["action"] == "execute":
-            _refuse_conflicted_execute(request, proposal)
             result = execute(
                 request.user, proposal.pk, expected_version=data["expected_version"]
             )
@@ -415,8 +399,7 @@ def _revision_initial(
     try:
         previous_key = UUID(previous_id)
     except ValueError as error:
-        msg = "Identificador de versão inválido."
-        raise ValidationError(msg) from error
+        raise ValidationError(INVALID_REVISION_ID) from error
     previous = get_object_or_404(ActionProposal.objects, pk=previous_key, cycle=cycle)
     if previous.initiator_id != request.user.pk and not cancel_others:
         raise PermissionDenied

@@ -5,7 +5,8 @@ marker attached to it disagrees with it (this takes precedence, even beside an e
 marker); EXACT when one agrees; OCCUPIED when none is attached but one holds its
 (tenant, client, business intent); otherwise ABSENT. Reviewer rulings 1-3 (2026-11-27)
 fix what each state permits: 22-05b1 covers the readers, 22-05b2a the human commands,
-22-05b2b the predecessor and send-history checks of revision, withdrawal and reopening.
+22-05b2b the predecessor and send-history checks of revision, withdrawal and reopening,
+22-05b3a the executor, which decides on the same locked state before any write.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
+from apps.accounts.models import User
 from apps.clients.models import ClientAssignment
 from apps.core.tenancy import tenant_context
 from apps.cycles import bulk_views
@@ -38,7 +40,6 @@ from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import actions_terminal, effects_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
-from apps.cycles.effects.stored import INTEGRITY_MESSAGE
 from apps.cycles.index_projection import collect_index
 from apps.cycles.models import (
     ActionExecution,
@@ -55,30 +56,33 @@ from apps.cycles.models import (
 )
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.services.approvals import (
-    CONFLICT_MESSAGE,
     approve,
     cancel,
     propose,
     reject,
 )
 from apps.cycles.services.bulk import preview_bulk
+from apps.cycles.services.completion import propose_reopen
 from apps.cycles.services.cycle import open_cycle, transition_cycle
 from apps.cycles.services.proposed_transitions import propose_waiver
 from apps.cycles.services.requests import RequestFields, create_request, waive_request
 from apps.cycles.tasks import run_bulk_operation
 from apps.delivery.errors import IntentConflict
 from apps.delivery.models import OutboundMessage
-from apps.tenants.models import Tenant
+from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.cycles.approval_fixtures import approval_graph
 from tests.cycles.bulk_history import (
     _as_eligible_before_this_part,
     _queued_before_this_part,
 )
+from tests.cycles.completion_fixtures import close_cycle, completion_setup
 from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
 from tests.cycles.test_execution_marker_kind import (
     OTHER_INTENT,
+    _attempt,
+    _no_dml,
     _session,
     _withdrawal,
     marker,
@@ -101,12 +105,11 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
     from tests.cycles.approval_fixtures import ApprovalGraph
+    from tests.cycles.completion_fixtures import CompletionSetup
     from tests.cycles.publication_fixtures import PublicationGraph
     from tests.integrations.ciencia_storage_rows import StorageWorld
 
 pytestmark = pytest.mark.django_db(transaction=True)
-
-WRITES = ("INSERT", "UPDATE", "DELETE")
 
 
 def part_api(module: str, name: str) -> Any:  # noqa: ANN401 - whatever the part adds
@@ -127,23 +130,6 @@ def world(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> StorageWorld:
     return storage_world(settings, tmp_path, monkeypatch)
-
-
-def _attempt(tenant: UUID, call: Callable[[], object]) -> tuple[object, list[str]]:
-    """Capture the WHOLE call: its outcome and every statement it attempted."""
-    outcome: object
-    with tenant_context(tenant), CaptureQueriesContext(connection) as queries:
-        try:
-            outcome = call()
-        except Exception as error:  # noqa: BLE001 - the outcome is the assertion
-            outcome = error
-    return outcome, [query["sql"] for query in queries.captured_queries]
-
-
-def _no_dml(statements: list[str]) -> None:
-    """No attempted INSERT/UPDATE/DELETE, even one a savepoint later rolled back."""
-    written = [sql for sql in statements if sql.lstrip().upper().startswith(WRITES)]
-    assert written == [], written
 
 
 def _state(tenant: UUID, proposal: ActionProposal) -> tuple[object, ...]:
@@ -353,7 +339,7 @@ def test_an_expired_conflicted_proposal_is_refused_before_its_expiry_is_written(
 
 
 @pytest.mark.parametrize("history", CONFLICTS)
-@pytest.mark.parametrize("command", ["cancel"])
+@pytest.mark.parametrize("command", ["execute", "cancel"])
 def test_an_approved_conflicted_proposal_is_neither_run_nor_withdrawn(
     command: str, history: str
 ) -> None:
@@ -363,14 +349,58 @@ def test_an_approved_conflicted_proposal_is_neither_run_nor_withdrawn(
     _conflict(history, proposal)
     before = _state(graph.tenant.pk, proposal)
     calls: dict[str, Callable[[], object]] = {
+        "execute": lambda: execute(
+            graph.actor, proposal.pk, expected_version=proposal.version
+        ),
         "cancel": lambda: cancel(
             graph.actor, proposal.pk, expected_version=proposal.version
         ),
     }
     outcome, statements = _attempt(graph.tenant.pk, calls[command])
-    assert isinstance(outcome, IntentConflict), outcome
+    assert isinstance(outcome, cycle_errors.MarkerConflict), outcome
     _no_dml(statements)
     assert _state(graph.tenant.pk, proposal) == before
+
+
+def _reopening(
+    slug: str,
+) -> tuple[CompletionSetup, User, ActionProposal, ServiceCycle]:
+    """A closed cycle and its reopening, approved by an independent reviewer."""
+    setup = completion_setup(slug)
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        close_cycle(setup)
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        reviewer = User.objects.create_user(email=f"{slug}@example.test")
+        Membership.objects.create(
+            tenant=graph.tenant, user=reviewer, role=TenantRole.OPERATIONS_ADMIN
+        )
+        reopening = propose_reopen(
+            graph.actor,
+            cycle.pk,
+            reason="Conferir uma evidência nova.",
+            affected_scope=(cycle.pk,),
+            expected_version=cycle.version,
+        )
+        decided = approve(
+            reviewer, reopening.pk, expected_version=reopening.version
+        ).proposal
+        cycle.refresh_from_db()
+    return setup, reviewer, decided, cycle
+
+
+def test_a_conflicted_reopening_is_refused_before_any_write() -> None:
+    _setup, reviewer, decided, cycle = _reopening("conflicted-reopening")
+    marker(decided, business_intent_key=OTHER_INTENT)
+    tenant = cycle.tenant_id
+    before = _state(tenant, decided)
+    outcome, statements = _attempt(
+        tenant,
+        lambda: execute(reviewer, decided.pk, expected_version=decided.version),
+    )
+    assert isinstance(outcome, cycle_errors.MarkerConflict), outcome
+    _no_dml(statements)
+    assert _state(tenant, decided) == before
 
 
 @pytest.mark.parametrize(
@@ -399,7 +429,7 @@ def test_a_forged_decision_on_a_conflicted_card_is_a_handled_refusal(
 def test_a_forged_execute_by_a_visitor_without_the_right_keeps_today_s_answer(
     settings: SettingsWrapper,
 ) -> None:
-    """Control: the card's CONFLICT pre-check applies only behind the execute right."""
+    """Control: execute()'s fence checks the right before it classifies the row."""
     settings.ALLOWED_HOSTS = [".localhost", "localhost"]
     setup = reviewable("conflict-card-visitor")
     proposal = setup.proposal
@@ -518,6 +548,24 @@ def test_an_occupied_proposal_keeps_its_decisions(command: str) -> None:
                 expected_version=cycle.version,
             )
             assert revised.revision == proposal.revision + 1
+
+
+def test_an_occupied_proposal_is_never_executed() -> None:
+    setup, proposal = _occupied("occupied-execute")
+    graph = setup.graph
+    tenant = graph.tenant.pk
+    with tenant_context(tenant):
+        approved = approve(graph.actor, proposal.pk, expected_version=1).proposal
+    before = _state(tenant, approved)
+    outcome, statements = _attempt(
+        tenant,
+        lambda: execute(graph.actor, approved.pk, expected_version=approved.version),
+    )
+    # Another proposal's receipt holds the intent: no contradiction of this row, so
+    # the exact class, never its MarkerConflict subclass.
+    assert type(outcome) is IntentConflict, outcome
+    _no_dml(statements)
+    assert _state(tenant, approved) == before
 
 
 @pytest.mark.parametrize("started", [False, True], ids=["before-smtp", "send-started"])
@@ -864,9 +912,9 @@ def test_a_stored_input_that_contradicts_its_row_is_an_integrity_refusal(
 
 
 REVISION_REFUSALS = {
-    "invalid-id": "Identificador de versão inválido.",
-    "truncated-body": INTEGRITY_MESSAGE,
-    "conflict": CONFLICT_MESSAGE,
+    "invalid-id": ("apps.cycles.approval_views", "INVALID_REVISION_ID"),
+    "truncated-body": ("apps.cycles.effects.stored", "INTEGRITY_MESSAGE"),
+    "conflict": (SERVICE, "CONFLICT_MESSAGE"),
 }
 
 
@@ -903,7 +951,7 @@ def test_the_revision_route_refuses_a_broken_or_conflicted_predecessor(
     assert_readable_refusal(
         response,
         status=422,
-        reason=REVISION_REFUSALS[predecessor],
+        reason=part_api(*REVISION_REFUSALS[predecessor]),
         back=reverse("cycle-detail", args=[cycle.pk]),
     )
     assert _state(world.tenant_id, row) == before

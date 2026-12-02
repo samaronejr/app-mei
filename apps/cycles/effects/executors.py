@@ -7,15 +7,14 @@ from uuid import UUID
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.http import Http404
 from django.utils import timezone
 
 from apps.accounts.models import User
-from apps.clients.maintenance import load_client
 from apps.cycles.effects.build import initiation_capability
 from apps.cycles.effects.delivery import message_intent
 from apps.cycles.effects.inputs import ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.markers import MarkerState
 from apps.cycles.models import (
     ActionExecution,
     ActionProposal,
@@ -24,13 +23,15 @@ from apps.cycles.models import (
     EvidenceRequest,
     PublicationState,
 )
-from apps.cycles.services.approvals import _locked_proposal, revalidate
-from apps.cycles.services.completion import apply_completion, freeze_completion
-from apps.cycles.services.cycle import (
-    check_version,
-    require_actor,
-    tenant_id,
+from apps.cycles.services.approvals import LockedScope, _fenced_proposal, _live_result
+from apps.cycles.services.completion import (
+    apply_completion,
+    bind_operation,
+    freeze_completion,
+    refuse_unavailable_siblings,
+    reopen_preflight,
 )
+from apps.cycles.services.cycle import check_version, require_actor
 from apps.cycles.services.requests import waive_request
 from apps.delivery.errors import IntentConflict
 from apps.delivery.models import DeliveryEffect, OutboundMessage
@@ -46,16 +47,6 @@ class ExecutionResult:
     proposal: ActionProposal
     executed: bool
     replayed: bool = False
-
-
-def _existing(proposal: ActionProposal) -> bool:
-    previous = ActionExecution.objects.filter(
-        client_id=proposal.client_id, business_intent_key=proposal.business_intent_key
-    ).first()
-    if previous is not None and previous.digest != proposal.digest:
-        msg = "A mesma intenção já tem efeitos diferentes registrados."
-        raise IntentConflict(msg)
-    return previous is not None
 
 
 def _release_documents(
@@ -137,10 +128,12 @@ def _publish(proposal: ActionProposal) -> None:
     )
 
 
-def _queue(proposal: ActionProposal, actor: User) -> None:
-    """Create new message rows only; never lock an existing message under a cycle."""
+def _queue(proposal: ActionProposal, actor: User, spec: ProposalInput) -> None:
+    """Create new message rows only; never lock an existing message under a cycle.
+
+    `spec` is the fence's already decoded input: no second raw decode here.
+    """
     data = json.loads(bytes(proposal.manifest_bytes))
-    spec = ProposalInput.from_data(proposal.input_spec)
     cycle = proposal.cycle
     publication = spec.action_kind is ActionKind.CLIENT_PUBLICATION
     payload = data["payload"]["notice"] if publication else data["payload"]
@@ -203,34 +196,52 @@ def _executable_kind(kind: ActionKind) -> ExecutableKind:
     return kind
 
 
+def _may_execute(scope: LockedScope, proposal: ActionProposal) -> None:
+    scope.require(initiation_capability(proposal.action_kind))
+
+
+def _before_marker(
+    scope: LockedScope, proposal: ActionProposal, spec: ProposalInput
+) -> None:
+    """Write-free checks before any write-capable revalidation or marker INSERT.
+
+    A completion's stored input must name the operation its frozen bytes bind; a
+    reopening needs the executor's own reopen right, its generation and independent
+    decision, and no pending sibling of unknown kind. The fence locked the cycle.
+    """
+    if spec.action_kind is not ActionKind.CYCLE_COMPLETION:
+        return
+    bind_operation(proposal, spec)
+    if spec.reopen:
+        scope.require("cycles.reopen")
+        reopen_preflight(proposal, scope.cycle, spec)
+        refuse_unavailable_siblings(scope.cycle, exclude=proposal.pk)
+
+
 @transaction.atomic
 def execute(
     actor: User, proposal_id: UUID, *, expected_version: int
 ) -> ExecutionResult:
-    """Revalidate all four effects under locks held until their durable writes."""
-    candidate = ActionProposal.objects.filter(pk=proposal_id).first()
-    if candidate is None:
-        raise Http404
-    load_client(actor, tenant_id(), candidate.client_id)
-    if ActionExecution.objects.filter(
-        client_id=candidate.client_id,
-        business_intent_key=candidate.business_intent_key,
-    ).exists():
-        scope, proposal, spec, _decisions = _locked_proposal(
-            actor, proposal_id, expected_version
-        )
-        scope.require(initiation_capability(spec.action_kind))
-        return ExecutionResult(proposal, _existing(proposal), replayed=True)
+    """Revalidate all four effects under locks held until their durable writes.
 
-    decision = revalidate(actor, proposal_id, expected_version=expected_version)
-    proposal = decision.proposal
-    spec = ProposalInput.from_data(proposal.input_spec)
-    fresh_actor = User.objects.get(pk=actor.pk)
+    One fence decides on the LOCKED row before any write-capable work: it refuses a
+    CONFLICT itself, an intent another proposal's receipt holds is refused here, and an
+    exact receipt is replayed without running anything again.
+    """
+    locked = _fenced_proposal(actor, proposal_id, expected_version, _may_execute)
+    scope, proposal, spec, _decisions, state, _receipt = locked
+    if state is MarkerState.OCCUPIED:
+        msg = "A mesma intenção já tem efeitos diferentes registrados."
+        raise IntentConflict(msg)
+    if state is MarkerState.EXACT:
+        return ExecutionResult(proposal, executed=True, replayed=True)
+    _before_marker(scope, proposal, spec)
+    decision = _live_result(locked)
+    fresh_actor = scope.actor
+    # Source fences can block after the entry check: the right is read again here.
     require_actor(fresh_actor, initiation_capability(spec.action_kind))
     if not decision.executable:
         return ExecutionResult(proposal, executed=False)
-    if _existing(proposal):
-        return ExecutionResult(proposal, executed=True, replayed=True)
     kind = _executable_kind(spec.action_kind)
     ActionExecution.objects.create(
         tenant_id=proposal.tenant_id,
@@ -246,9 +257,9 @@ def execute(
     match kind:
         case ActionKind.CLIENT_PUBLICATION:
             _publish(proposal)
-            _queue(proposal, fresh_actor)
+            _queue(proposal, fresh_actor, spec)
         case ActionKind.EMAIL_NOTICE:
-            _queue(proposal, fresh_actor)
+            _queue(proposal, fresh_actor, spec)
         case ActionKind.REQUEST_WAIVER:
             request = EvidenceRequest.objects.get(pk=spec.evidence_request_ids[0])
             waive_request(

@@ -1,5 +1,5 @@
-"""Execution-evidence integrity at the readers (22-05b1), the commands (22-05b2a) and
-the predecessors, routes and send history of propose (22-05b2b).
+"""Execution-evidence integrity at the readers (22-05b1), the commands (22-05b2a), the
+predecessors, routes and send history of propose (22-05b2b) and the executor (22-05b3a).
 
 Each witness names its inventory row (`.evidence/AXRM-022-p05b-inventory-v2.md`, sha256
 8dbd6145...): typed stored selections and money, the whole-evidence waiver proof, the
@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import threading
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path as FilePath
@@ -21,7 +22,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import connection
+from django.db import connection, transaction
 from django.http import Http404
 from django.template.loader import render_to_string
 from django.test.utils import CaptureQueriesContext
@@ -46,6 +47,7 @@ from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import effects_started
 from apps.cycles.effects.inputs import MoneyBinding, ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind, canonicalize
+from apps.cycles.effects.markers import MarkerState, marker_state
 from apps.cycles.evidence_index import capture_index
 from apps.cycles.models import (
     ActionProposal,
@@ -57,9 +59,10 @@ from apps.cycles.models import (
     ProposalState,
     ServiceCycle,
 )
+from apps.cycles.services import approvals as approval_service
 from apps.cycles.services.approvals import _intent, approve, cancel, propose, reject
 from apps.cycles.services.bulk import preview_bulk
-from apps.cycles.services.completion import propose_reopen
+from apps.cycles.services.completion import apply_completion, propose_reopen
 from apps.cycles.services.cycle import open_cycle, transition_cycle
 from apps.cycles.services.publications import propose_withdrawal
 from apps.cycles.services.requests import waive_request
@@ -84,12 +87,17 @@ from tests.cycles.completion_fixtures import (
 from tests.cycles.cycle_fixtures import PERIOD
 from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
-from tests.cycles.test_execution_marker_kind import OTHER_INTENT, _session, marker
-from tests.cycles.test_marker_states import (
+from tests.cycles.test_execution_marker_kind import (
+    OTHER_INTENT,
     _attempt,
-    _email_blob,
     _no_dml,
+    _session,
+    marker,
+)
+from tests.cycles.test_marker_states import (
+    _email_blob,
     _occupied,
+    _reopening,
     _state,
     _waiver_blob,
     part_api,
@@ -111,8 +119,10 @@ if TYPE_CHECKING:
 
     from pytest_django.fixtures import SettingsWrapper
 
+    from apps.cycles.services.approvals import LockedScope
     from apps.delivery.contracts import Claim
     from tests.cycles.approval_fixtures import ApprovalGraph
+    from tests.cycles.completion_fixtures import CompletionSetup
     from tests.cycles.cycle_fixtures import CycleSetup
     from tests.integrations.ciencia_storage_rows import StorageWorld
 
@@ -129,13 +139,15 @@ def world(
     return storage_world(settings, tmp_path, monkeypatch)
 
 
-def copy_row(
+def copy_row(  # noqa: PLR0913 - one override per stored field
     source: ActionProposal,
     *,
     blob: dict[str, object] | None = None,
     evidence: list[object] | None = None,
     kind: str | None = None,
     intent: str | None = None,
+    state: str | None = None,
+    payload: dict[str, object] | None = None,
 ) -> ActionProposal:
     """A new frozen row with the source's exact manifest (re-keyed), any input blob.
 
@@ -152,6 +164,8 @@ def copy_row(
             data["evidence"] = evidence
         if kind is not None:
             data["action_kind"] = kind
+        if payload is not None:
+            data["payload"] = {**data["payload"], **payload}
         body = canonicalize(data)
         return ActionProposal.objects.create(
             pk=pk,
@@ -165,7 +179,7 @@ def copy_row(
             input_spec=blob if blob is not None else source.input_spec,
             manifest_bytes=body,
             digest=hashlib.sha256(body).hexdigest(),
-            state=source.state,
+            state=state or source.state,
             expires_at=source.expires_at,
             approved_at=source.approved_at,
         )
@@ -631,7 +645,7 @@ def test_r6_the_occupied_notice_does_not_claim_a_prior_execution(
 
 # D1 (22-05b2a): the LOCKED row is classified before its strict decode.
 
-D1_COMMANDS = ["approve", "reject", "cancel", "revalidate"]
+D1_COMMANDS = ["approve", "reject", "cancel", "revalidate", "execute"]
 SERVICE = "apps.cycles.services.approvals"
 
 
@@ -643,6 +657,7 @@ def _d1_call(name: str, actor: User, row: ActionProposal) -> Callable[[], object
         ),
         "cancel": lambda: cancel(actor, row.pk, expected_version=row.version),
         "revalidate": lambda: part_api(SERVICE, "revalidate_command")(actor, row.pk),
+        "execute": lambda: execute(actor, row.pk, expected_version=row.version),
     }[name]
 
 
@@ -760,7 +775,7 @@ def _as_visitor(
         current_support.reset(token)
 
 
-@pytest.mark.parametrize("command", ["cancel", "revalidate"])
+@pytest.mark.parametrize("command", ["cancel", "revalidate", "execute"])
 def test_a2_an_unknown_kind_row_tells_a_visitor_without_the_right_nothing(
     command: str,
 ) -> None:
@@ -775,7 +790,7 @@ def test_a2_an_unknown_kind_row_tells_a_visitor_without_the_right_nothing(
 
 
 @pytest.mark.parametrize("row_kind", ["conflict", "malformed"])
-@pytest.mark.parametrize("command", ["revalidate"])
+@pytest.mark.parametrize("command", ["revalidate", "execute"])
 def test_a2_a_visitor_without_the_right_learns_nothing_from_revalidate_or_execute(
     command: str, row_kind: str
 ) -> None:
@@ -1314,3 +1329,233 @@ def test_a7_the_withdrawal_route_handles_a_broken_original(
     assert response.status_code == (409 if stale else 422), response.status_code
     with tenant_context(graph.tenant.pk):
         assert ActionProposal.objects.count() == count
+
+
+# 22-05b3a. The executor decides on its own locked row before any write-capable step:
+# the fence refuses a CONFLICT, an intent another receipt holds is refused, and a
+# completion's operation and a reopening's right, generation and siblings come first.
+
+
+def _occupy_at_the_fence(
+    monkeypatch: pytest.MonkeyPatch, holder: ActionProposal
+) -> None:
+    """Between discovery and the locks, commit from another connection a receipt that
+    holds the target's intent: once, and only when the holder's cycle is locked.
+
+    The real `_lock_scope` then runs unchanged; the target's version is untouched.
+    """
+    real = approval_service._lock_scope
+    pending = [holder]
+
+    def occupy() -> None:
+        try:
+            marker(holder)
+        finally:
+            connection.close()
+
+    def lock_scope(
+        actor: User,
+        candidate: ServiceCycle,
+        participants: set[UUID],
+        *,
+        system: bool = False,
+    ) -> LockedScope:
+        if pending and candidate.pk == holder.cycle_id:
+            pending.clear()
+            thread = threading.Thread(target=occupy)
+            thread.start()
+            thread.join(timeout=30)
+            assert not thread.is_alive()
+        return real(actor, candidate, participants, system=system)
+
+    monkeypatch.setattr(approval_service, "_lock_scope", lock_scope)
+
+
+@pytest.mark.parametrize("target", ["live", "invalidatable"])
+def test_m6_an_intent_occupied_at_the_fence_is_refused_without_writing(
+    monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """Discovery reads ABSENT; the LOCKED row is OCCUPIED, refused before any write."""
+    setup = reviewable(f"m6-race-{target}")
+    graph = setup.graph
+    proposal = setup.proposal
+    assert proposal.previous_id is not None
+    with tenant_context(graph.tenant.pk):
+        holder = ActionProposal.objects.get(pk=proposal.previous_id)
+        if target == "invalidatable":
+            ClientContact.objects.filter(pk=setup.contact.pk).update(
+                email="changed@example.test"
+            )
+        assert marker_state(proposal)[0] is MarkerState.ABSENT
+    before = _state(graph.tenant.pk, proposal)
+    _occupy_at_the_fence(monkeypatch, holder)
+    outcome, statements = _attempt(
+        graph.tenant.pk,
+        lambda: execute(graph.actor, proposal.pk, expected_version=proposal.version),
+    )
+    assert type(outcome) is IntentConflict, outcome
+    _no_dml(statements)
+    assert _state(graph.tenant.pk, proposal)[:3] == before[:3]
+
+
+def _valid_contradiction(source: ActionProposal) -> dict[str, object]:
+    """A stored input the strict decoder accepts, naming another close operation."""
+    blob = dict(source.input_spec)
+    blob["completion_state"] = "encerrado_com_pendencias"
+    blob["reason"] = "Pendências justificadas pelo escritório."
+    assert ProposalInput.from_data(blob).completion_state == blob["completion_state"]
+    return blob
+
+
+def test_m6_a_contradictory_stored_completion_is_refused_before_revalidation() -> None:
+    """The frozen operation binds the receipt: integrity refusal, never live drift."""
+    setup = completion_setup("m6-binding")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        source = approved_completion(setup)
+        decision = Approval.objects.get(proposal=source)
+    row = copy_row(source, blob=_valid_contradiction(source))
+    copy_approval(row, decision)
+    before = _state(graph.tenant.pk, row)
+    outcome, statements = _attempt(
+        graph.tenant.pk,
+        lambda: execute(graph.actor, row.pk, expected_version=row.version),
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+    assert _state(graph.tenant.pk, row) == before
+
+
+def test_m14_a_mixed_reopening_target_is_refused_without_writing() -> None:
+    _setup, reviewer, decided, cycle = _reopening("m14-mixed-target")
+    marker(decided)
+    marker(decided, business_intent_key=OTHER_INTENT)
+    before = _state(cycle.tenant_id, decided)
+    outcome, statements = _attempt(
+        cycle.tenant_id,
+        lambda: execute(reviewer, decided.pk, expected_version=decided.version),
+    )
+    assert isinstance(outcome, cycle_errors.MarkerConflict), outcome
+    _no_dml(statements)
+    assert _state(cycle.tenant_id, decided) == before
+
+
+def _unknown_sibling(setup: CompletionSetup, cycle: ServiceCycle) -> ActionProposal:
+    """A pending sibling in the reopened cycle whose stored kind has no effect."""
+    source = stored_row(
+        setup.graph,
+        cycle,
+        RowShape(kind=ActionKind.REQUEST_WAIVER),
+        ProposalState.CANCELLED,
+    )
+    return copy_row(source, kind="retired_effect", state=ProposalState.AWAITING)
+
+
+def _apply_directly(reviewer: User, row: ActionProposal) -> object:
+    """The domain operation called past the executor, on the stored row: its outcome."""
+
+    def call() -> None:
+        with transaction.atomic():
+            apply_completion(reviewer, ActionProposal.objects.get(pk=row.pk))
+
+    return _attempt(row.tenant_id, call)[0]
+
+
+def test_m14_an_unknown_kind_sibling_stops_the_reopening_without_writing() -> None:
+    setup, reviewer, decided, cycle = _reopening("m14-unknown-sibling")
+    sibling = _unknown_sibling(setup, cycle)
+    before = _state(cycle.tenant_id, sibling)
+    outcome, statements = _attempt(
+        cycle.tenant_id,
+        lambda: execute(reviewer, decided.pk, expected_version=decided.version),
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+    assert _state(cycle.tenant_id, sibling) == before
+
+
+def test_m14_the_reopening_keeps_its_own_unknown_sibling_check() -> None:
+    setup, reviewer, decided, cycle = _reopening("m14-unknown-defensive")
+    _unknown_sibling(setup, cycle)
+    marker(decided)
+    outcome = _apply_directly(reviewer, decided)
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    with tenant_context(cycle.tenant_id):
+        after = ServiceCycle.objects.get(pk=cycle.pk)
+    assert (after.state, after.amendment) == (cycle.state, cycle.amendment)
+
+
+def test_a4_an_actor_who_may_complete_but_not_reopen_attempts_no_insert() -> None:
+    setup, _reviewer, decided, cycle = _reopening("a4-complete-only")
+    staff = setup.graph.staff  # cycles.complete FULL, cycles.reopen NONE
+    before = _state(cycle.tenant_id, decided)
+    outcome, statements = _attempt(
+        cycle.tenant_id,
+        lambda: execute(staff, decided.pk, expected_version=decided.version),
+    )
+    assert isinstance(outcome, PermissionDenied), outcome
+    _no_dml(statements)
+    assert _state(cycle.tenant_id, decided) == before
+
+
+def test_a4_a_stale_and_forbidden_reopening_attempts_no_write() -> None:
+    """Control: whichever refusal wins, nothing is written."""
+    setup, _reviewer, decided, cycle = _reopening("a4-stale-forbidden")
+    outcome, statements = _attempt(
+        cycle.tenant_id,
+        lambda: execute(
+            setup.graph.staff, decided.pk, expected_version=decided.version + 1
+        ),
+    )
+    assert isinstance(outcome, (PermissionDenied, cycle_errors.VersionConflict)), (
+        outcome
+    )
+    _no_dml(statements)
+
+
+def test_r7_a_reopening_naming_a_missing_generation_is_a_handled_refusal() -> None:
+    _setup, reviewer, decided, _cycle = _reopening("r7-missing-generation")
+    missing = str(uuid4())
+    blob = dict(decided.input_spec)
+    blob["reopen"] = {**blob["reopen"], "generation_id": missing}
+    frozen = json.loads(bytes(decided.manifest_bytes))["payload"]["reopen"]
+    row = copy_row(
+        decided, blob=blob, payload={"reopen": {**frozen, "generation_id": missing}}
+    )
+    marker(row)
+    outcome = _apply_directly(reviewer, row)
+    # The generation lookup itself refuses: not the decoder's integrity subclass.
+    assert isinstance(outcome, cycle_errors.IllegalTransition), outcome
+    assert not isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+
+
+def test_an_unknown_stored_column_is_refused_inside_execute() -> None:
+    """No card in front: execute()'s own fence decodes the row; nothing is written."""
+    setup = approval_graph("unknown-column-execute")
+    row = copy_row(setup.proposal, kind="retired_effect")
+    tenant = setup.graph.tenant.pk
+    before = _state(tenant, row)
+    outcome, statements = _attempt(
+        tenant, lambda: execute(setup.graph.actor, row.pk, expected_version=row.version)
+    )
+    assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
+    _no_dml(statements)
+    assert _state(tenant, row) == before
+
+
+def test_r1_a_forged_execute_on_an_occupied_card_is_a_handled_refusal(
+    settings: SettingsWrapper,
+) -> None:
+    """Control: execute() refuses the held intent itself, and the card answers 422."""
+    setup, proposal = _occupied("r1-card-occupied")
+    tenant = setup.graph.tenant.pk
+    before = _state(tenant, proposal)
+    session = _session(setup, settings)
+    with CaptureQueriesContext(connection) as queries:
+        response = session.post(
+            reverse("approval-card", args=[proposal.pk]),
+            {"action": "execute", "expected_version": proposal.version},
+        )
+    assert response.status_code == 422
+    _no_domain_dml([query["sql"] for query in queries.captured_queries])
+    assert _state(tenant, proposal) == before
