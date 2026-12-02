@@ -1,8 +1,9 @@
-"""No fiscal proposal or execution marker can be stored yet (cycles 0026).
+"""A fiscal proposal can be stored (cycles 0027); a fiscal marker still cannot.
 
-AXRM-022-SCAFFOLD (re-scoped 22-04): 22-06 removes the proposal check, 22-07 the
-execution check, each with a populated reverse guard. Every case runs as the runtime
-role and as the owner; the legacy controls still insert.
+AXRM-022-SCAFFOLD (re-scoped 22-04): cycles 0026 closed both kinds; 22-06a lifts the
+proposal check and 22-07 the execution check, each with a populated reverse guard.
+Every storage case runs as the runtime role and as the owner; the legacy controls
+still insert.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection
+from django.db.migrations.exceptions import IrreversibleError
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.recorder import MigrationRecorder
 from django.test.utils import CaptureQueriesContext
@@ -24,6 +26,7 @@ from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import ActionProposal, ProposalState
 from apps.cycles.publications import ActionExecution
 from apps.cycles.services.approvals import approve, cancel, revalidate
+from tests.cycles.test_execution_marker_kind import marker
 from tests.integrations.ciencia_fixtures import manifestation_kind
 from tests.integrations.ciencia_storage_rows import (
     RowShape,
@@ -47,6 +50,7 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 CYCLES_0025 = ("cycles", "0025_manifestation_followup")
 CYCLES_0026 = ("cycles", "0026_fiscal_kind_closed")
+CYCLES_0027 = ("cycles", "0027_fiscal_proposals_open")
 PROPOSAL_CHECK = "actionproposal_fiscal_closed"
 EXECUTION_CHECK = "actionexecution_fiscal_closed"
 WRITES = ("INSERT", "UPDATE", "DELETE")
@@ -97,10 +101,13 @@ def _counts(world: StorageWorld) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_a_fiscal_proposal_row_cannot_be_stored(world: StorageWorld, role: str) -> None:
-    before = _counts(world)
-    _refused_by(_insert(role, lambda: fiscal_proposal(world)), PROPOSAL_CHECK)
-    assert _counts(world) == before
+def test_a_fiscal_proposal_row_is_stored(world: StorageWorld, role: str) -> None:
+    """22-06a lifts the proposal check: the row is stored; every reader refuses it."""
+    stored = _insert(role, lambda: fiscal_proposal(world))
+    assert isinstance(stored, ActionProposal), stored
+    with tenant_context(world.tenant_id):
+        kept = ActionProposal.objects.get(pk=stored.pk)
+    assert kept.action_kind == manifestation_kind()
 
 
 @pytest.mark.parametrize("role", ROLES)
@@ -163,6 +170,17 @@ def test_a_fiscal_marker_on_a_legacy_proposal_cannot_be_stored(
             )
 
     _refused_by(_insert(role, create), EXECUTION_CHECK)
+    assert _counts(world) == before
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_stored_fiscal_proposal_still_gets_no_fiscal_marker(
+    world: StorageWorld, role: str
+) -> None:
+    """The lift keeps the execution check: not even the row's own exact marker."""
+    proposal = fiscal_proposal(world)
+    before = _counts(world)
+    _refused_by(_insert(role, lambda: marker(proposal)), EXECUTION_CHECK)
     assert _counts(world) == before
 
 
@@ -240,6 +258,65 @@ def test_the_closure_migration_refuses_existing_fiscal_rows(
     assert "Fiscal manifestation rows exist" in str(outcome), outcome
     assert applied is False
     assert kept.action_kind == stored.action_kind
+
+
+# The lift's populated reverse guard: refused while a fiscal proposal exists.
+
+
+@contextmanager
+def _lift_unapplied() -> Iterator[object]:
+    """As migrator, reverse 0027 and yield its outcome; then restore the leaves."""
+    leaves = MigrationExecutor(connection).loader.graph.leaf_nodes()
+    assert CYCLES_0027 in MigrationExecutor(connection).loader.graph.nodes, "no lift"
+    with connection.cursor() as cursor:
+        cursor.execute("RESET ROLE")
+    outcome: object = None
+    try:
+        try:
+            MigrationExecutor(connection).migrate([CYCLES_0026])
+        except Exception as error:  # noqa: BLE001 - the outcome is the assertion
+            outcome = error
+        yield outcome
+    finally:
+        MigrationExecutor(connection).migrate(leaves)
+        with connection.cursor() as cursor:
+            cursor.execute("SET ROLE app_runtime")
+
+
+def test_reversing_the_lift_refuses_while_a_fiscal_proposal_exists(
+    world: StorageWorld,
+) -> None:
+    """The guard refuses before the check could return, and rewrites nothing."""
+    row = fiscal_proposal(world)
+    with _lift_unapplied() as outcome:
+        applied = _applied(CYCLES_0027)
+        with tenant_context(world.tenant_id):
+            kept = ActionProposal.objects.get(pk=row.pk)
+    assert isinstance(outcome, IrreversibleError), outcome
+    assert applied is True
+    assert (kept.action_kind, kept.state, kept.version, kept.input_spec) == (
+        row.action_kind,
+        row.state,
+        row.version,
+        row.input_spec,
+    )
+    assert bytes(kept.manifest_bytes) == bytes(row.manifest_bytes)
+
+
+def test_reversing_the_lift_over_no_fiscal_proposal_restores_the_check(
+    world: StorageWorld,
+) -> None:
+    """Control: the empty reversal round-trips, and the restored check refuses."""
+    with _lift_unapplied() as outcome:
+        applied = _applied(CYCLES_0027)
+        try:
+            restored: object = fiscal_proposal(world)
+        except IntegrityError as error:
+            restored = error
+    assert outcome is None, outcome
+    assert applied is False
+    _refused_by(restored, PROPOSAL_CHECK)
+    assert _applied(CYCLES_0027)
 
 
 # No fiscal path through a legacy row: its blob may name the kind, nothing runs.

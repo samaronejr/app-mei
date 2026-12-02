@@ -10,7 +10,7 @@ from uuid import UUID
 from django.core.exceptions import ValidationError
 
 from apps.cycles.effects.inputs import ProposalInput
-from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.manifest import ActionKind, kind_unavailable
 from apps.cycles.errors import ProposalIntegrityError
 from apps.cycles.models import ActionProposal
 
@@ -18,11 +18,24 @@ INTEGRITY_MESSAGE = "Os dados desta proposta não correspondem ao efeito registr
 KNOWN_KINDS = frozenset(str(kind) for kind in ActionKind)
 
 
+def refuse_unavailable(kind: str) -> None:
+    """AXRM-022-SCAFFOLD: no fiscal effect is proposable or decidable yet (by value)."""
+    if kind_unavailable(kind):
+        msg = "A ciência da operação ainda não pode ser proposta nem decidida."
+        raise ValidationError(msg, code="fiscal_manifestation_unavailable")
+
+
 def known_kind(proposal: ActionProposal) -> ActionKind:
     """Return the stored column as a kind; an unknown column is an integrity error."""
     if proposal.action_kind not in KNOWN_KINDS:
         raise ProposalIntegrityError(INTEGRITY_MESSAGE)
     return ActionKind(proposal.action_kind)
+
+
+def stored_kind(proposal: ActionProposal) -> ActionKind:
+    """Return the row's own kind before any blob; one with no effect yet is refused."""
+    refuse_unavailable(proposal.action_kind)
+    return known_kind(proposal)
 
 
 def selected_observations(data: object) -> tuple[UUID, ...]:
@@ -42,7 +55,7 @@ def selected_observations(data: object) -> tuple[UUID, ...]:
 
 def stored_input(proposal: ActionProposal) -> ProposalInput:
     """Decode the blob only once its discriminator names the row's own kind."""
-    kind = known_kind(proposal)
+    kind = stored_kind(proposal)
     data = proposal.input_spec
     if not isinstance(data, dict) or data.get("action_kind") != kind:
         raise ProposalIntegrityError(INTEGRITY_MESSAGE)
