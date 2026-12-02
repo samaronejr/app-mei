@@ -8,7 +8,8 @@ fix what each state permits: 22-05b1 covers the readers, 22-05b2a the human comm
 22-05b2b the predecessor and send-history checks of revision, withdrawal and reopening,
 22-05b3a the executor, which decides on the same locked state before any write,
 22-05b3b completion, which consumes only its own stored row's exact receipt, and 22-05b4
-the outbox, which maps that locked state to its own pre-start refusal codes.
+the outbox, which maps that locked state to its own pre-start refusal codes. 22-06a's
+stored fiscal proposals are refused at each of those doors, after authorization.
 """
 
 from __future__ import annotations
@@ -22,11 +23,14 @@ from uuid import uuid4
 
 import pytest
 from django.core import mail
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection
+from django.http import Http404
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
+from apps.accounts.models import User
 from apps.clients.models import ClientAssignment, ClientContact
 from apps.core.tenancy import tenant_context
 from apps.cycles import bulk_views
@@ -59,6 +63,7 @@ from apps.cycles.models import (
 )
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.services.approvals import (
+    _intent,
     approve,
     cancel,
     propose,
@@ -73,7 +78,7 @@ from apps.cycles.tasks import run_bulk_operation
 from apps.delivery.errors import IntentConflict
 from apps.delivery.models import MessageState, OutboundMessage
 from apps.delivery.tasks import dispatch_tenant
-from apps.tenants.models import Tenant
+from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.cycles.approval_fixtures import approval_graph
 from tests.cycles.bulk_history import (
@@ -114,10 +119,12 @@ if TYPE_CHECKING:
 
     from tests.cycles.approval_fixtures import ApprovalGraph
     from tests.cycles.completion_fixtures import CompletionSetup
+    from tests.cycles.cycle_fixtures import CycleSetup
     from tests.cycles.publication_fixtures import PublicationGraph
     from tests.integrations.ciencia_storage_rows import StorageWorld
 
 pytestmark = pytest.mark.django_db(transaction=True)
+REFUSAL = "fiscal_manifestation_unavailable"
 
 
 def part_api(module: str, name: str) -> Any:  # noqa: ANN401 - whatever the part adds
@@ -1097,6 +1104,8 @@ CROSSED = {
     "notice-as-publication": "effect_kind_mismatch",
     # Revalidating this proposal would invalidate it: the operation check comes first.
     "stale-notice-as-publication": "effect_kind_mismatch",
+    # 22-06a: a recognized kind with no effect yet is its own pre-start code.
+    "fiscal-proposal": "effect_unavailable",
     "malformed-proposal": "proposal_integrity",
     "mixed-history": "execution_conflict",
 }
@@ -1106,6 +1115,8 @@ def _crossed(
     case: str, setup: ApprovalGraph, first: ActionProposal
 ) -> tuple[dict[str, object], ActionProposal]:
     graph = setup.graph
+    if case == "fiscal-proposal":
+        return {"proposal_id": stored_row(graph, setup.cycle, RowShape()).pk}, first
     if case == "malformed-proposal":
         broken = stored_row(
             graph,
@@ -1133,3 +1144,138 @@ def test_a_crossed_or_broken_claim_is_cancelled_before_start_and_the_next_is_sen
         settings, f"crossed-{case}", lambda setup, first: _crossed(case, setup, first)
     )
     _refused_then_identified(dispatched, CROSSED[case])
+
+
+# 22-06a. A stored fiscal proposal: the reopening neither invalidates nor skips it as a
+# pending sibling, and authorization still comes before its kind is disclosed.
+
+
+def test_a_reopening_with_a_pending_fiscal_sibling_attempts_no_write() -> None:
+    setup, reviewer, decided, cycle = _reopening("fiscal-sibling-no-dml")
+    sibling = stored_row(setup.graph, cycle, RowShape())
+    tenant = cycle.tenant_id
+    before = _state(tenant, sibling)
+    outcome, statements = _attempt(
+        tenant,
+        lambda: execute(reviewer, decided.pk, expected_version=decided.version),
+    )
+    assert isinstance(outcome, ValidationError), outcome
+    assert outcome.code == REFUSAL
+    _no_dml(statements)
+    assert _state(tenant, sibling) == before
+    with tenant_context(tenant):
+        after = ServiceCycle.objects.get(pk=cycle.pk)
+    assert (after.state, after.amendment, after.version) == (
+        cycle.state,
+        cycle.amendment,
+        cycle.version,
+    )
+
+
+def test_the_reopening_keeps_its_own_sibling_check() -> None:
+    """A direct domain call past the executor still meets _reopen's own refusal."""
+    setup, reviewer, decided, cycle = _reopening("fiscal-sibling-defensive")
+    stored_row(setup.graph, cycle, RowShape())
+    marker(decided)
+    outcome, _statements = _attempt(
+        cycle.tenant_id, _consume(reviewer, "apply", decided)
+    )
+    assert isinstance(outcome, ValidationError), outcome
+    assert outcome.code == REFUSAL
+    with tenant_context(cycle.tenant_id):
+        after = ServiceCycle.objects.get(pk=cycle.pk)
+    assert (after.state, after.amendment) == (cycle.state, cycle.amendment)
+
+
+# The five human commands and an assigned non-reviser, shared with
+# test_execution_evidence's D1, A1-A3 and A5 witnesses (moved from there byte for byte).
+
+D1_COMMANDS = ["approve", "reject", "cancel", "revalidate", "execute"]
+
+
+def _d1_call(name: str, actor: User, row: ActionProposal) -> Callable[[], object]:
+    return {
+        "approve": lambda: approve(actor, row.pk, expected_version=row.version),
+        "reject": lambda: reject(
+            actor, row.pk, expected_version=row.version, reason="Não."
+        ),
+        "cancel": lambda: cancel(actor, row.pk, expected_version=row.version),
+        "revalidate": lambda: revalidate(actor, row.pk),
+        "execute": lambda: execute(actor, row.pk, expected_version=row.version),
+    }[name]
+
+
+def _assigned_staff(graph: CycleSetup, slug: str) -> User:
+    """Assigned to the client; neither the row's initiator nor the policy owner."""
+    with tenant_context(graph.tenant.pk):
+        user = User.objects.create_user(email=f"{slug}-{uuid4().hex[:6]}@example.test")
+        Membership.objects.create(
+            tenant=graph.tenant, user=user, role=TenantRole.STAFF_ACCOUNTANT
+        )
+        ClientAssignment.objects.create(
+            tenant=graph.tenant, client=graph.client, user=user
+        )
+    return user
+
+
+@pytest.mark.parametrize("command", D1_COMMANDS)
+def test_an_unassigned_actor_cannot_tell_a_stored_row_from_a_missing_one(
+    world: StorageWorld, command: str
+) -> None:
+    state = ProposalState.APPROVED if command == "execute" else ProposalState.AWAITING
+    row = fiscal_proposal(world, state)
+    missing = ActionProposal(pk=uuid4(), version=1)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        outsider = User.objects.create_user(email=f"a1-fiscal-{command}@example.test")
+        Membership.objects.create(
+            tenant=graph.tenant, user=outsider, role=TenantRole.STAFF_ACCOUNTANT
+        )
+    tenant = world.tenant_id
+    before = _state(tenant, row)
+    seen, seen_sql = _attempt(tenant, _d1_call(command, outsider, row))
+    absent, absent_sql = _attempt(tenant, _d1_call(command, outsider, missing))
+    assert isinstance(seen, Http404), seen
+    assert isinstance(absent, Http404), absent
+    _no_dml(seen_sql + absent_sql)
+    assert _state(tenant, row) == before
+
+
+def test_the_system_path_skips_the_portfolio_check(world: StorageWorld) -> None:
+    """The trusted dispatcher reads as no one; an unassigned initiator is moot."""
+    row = fiscal_proposal(world)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        ClientAssignment.objects.filter(client=graph.client, user=graph.staff).delete()
+    outcome, statements = _attempt(world.tenant_id, lambda: revalidate(None, row.pk))
+    assert isinstance(outcome, ValidationError), outcome
+    assert outcome.code == REFUSAL
+    _no_dml(statements)
+
+
+def test_a_revision_by_someone_who_may_not_revise_learns_nothing(
+    world: StorageWorld,
+) -> None:
+    spec = waiver_inputs(world)
+    with tenant_context(world.tenant_id):
+        cycle = ServiceCycle.objects.get(pk=world.capture.setup.cycle.pk)
+    row = fiscal_proposal(world, intent=_intent(cycle, spec))
+    other = _assigned_staff(world.graph, "a3-fiscal")
+    before = _state(world.tenant_id, row)
+    outcome, statements = _attempt(
+        world.tenant_id,
+        lambda: propose(
+            other,
+            cycle.pk,
+            ProposalDraft(
+                spec,
+                timezone.now() + timedelta(hours=72),
+                previous_id=row.pk,
+                previous_version=row.version,
+            ),
+            expected_version=cycle.version,
+        ),
+    )
+    assert isinstance(outcome, PermissionDenied), outcome
+    _no_dml(statements)
+    assert _state(world.tenant_id, row) == before

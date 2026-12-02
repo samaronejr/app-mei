@@ -68,7 +68,6 @@ from apps.cycles.services.approvals import (
     approve,
     cancel,
     propose,
-    reject,
     revalidate,
 )
 from apps.cycles.services.bulk import preview_bulk
@@ -110,7 +109,10 @@ from tests.cycles.test_execution_marker_kind import (
     marker,
 )
 from tests.cycles.test_marker_states import (
+    D1_COMMANDS,
+    _assigned_staff,
     _bound_notice,
+    _d1_call,
     _dispatch_bad_then_good,
     _email_blob,
     _occupied,
@@ -666,20 +668,6 @@ def test_r6_the_occupied_notice_does_not_claim_a_prior_execution(
 
 # D1 (22-05b2a): the LOCKED row is classified before its strict decode.
 
-D1_COMMANDS = ["approve", "reject", "cancel", "revalidate", "execute"]
-
-
-def _d1_call(name: str, actor: User, row: ActionProposal) -> Callable[[], object]:
-    return {
-        "approve": lambda: approve(actor, row.pk, expected_version=row.version),
-        "reject": lambda: reject(
-            actor, row.pk, expected_version=row.version, reason="Não."
-        ),
-        "cancel": lambda: cancel(actor, row.pk, expected_version=row.version),
-        "revalidate": lambda: revalidate(actor, row.pk),
-        "execute": lambda: execute(actor, row.pk, expected_version=row.version),
-    }[name]
-
 
 def _malformed(setup: ApprovalGraph) -> ActionProposal:
     return stored_row(
@@ -722,19 +710,6 @@ def test_m7_an_occupied_approved_row_is_live_but_not_executable() -> None:
 
 
 # A1, A2: portfolio visibility first, then each command's own authority, under the lock.
-
-
-def _assigned_staff(graph: CycleSetup, slug: str) -> User:
-    """Assigned to the client; neither the row's initiator nor the policy owner."""
-    with tenant_context(graph.tenant.pk):
-        user = User.objects.create_user(email=f"{slug}-{uuid4().hex[:6]}@example.test")
-        Membership.objects.create(
-            tenant=graph.tenant, user=user, role=TenantRole.STAFF_ACCOUNTANT
-        )
-        ClientAssignment.objects.create(
-            tenant=graph.tenant, client=graph.client, user=user
-        )
-    return user
 
 
 @pytest.mark.parametrize("command", D1_COMMANDS)
@@ -1763,6 +1738,11 @@ TAXONOMY = {
     "negative-scale": "proposal_integrity",
     # The commands' eager marker conflict must not change the outbox's code.
     "conflict-plus-corrupt": "proposal_integrity",
+    # 22-06a: a stored kind with no effect yet is refused first: before a conflict, and
+    # before its input is decoded.
+    "fiscal": "effect_unavailable",
+    "fiscal-plus-conflict": "effect_unavailable",
+    "fiscal-undecodable": "effect_unavailable",
     "crossed-plus-conflict": "effect_kind_mismatch",
     "occupied": "execution_conflict",
     "publication-as-email": "effect_kind_mismatch",
@@ -1770,6 +1750,10 @@ TAXONOMY = {
 }
 R2_MARKERS: dict[str, tuple[dict[str, object], ...]] = {
     "conflict-plus-corrupt": ({"business_intent_key": OTHER_INTENT},),
+    # A storable contradictory LEGACY attachment: no fiscal marker exists before 22-07.
+    "fiscal-plus-conflict": (
+        {"business_intent_key": OTHER_INTENT, "action_kind": ActionKind.REQUEST_WAIVER},
+    ),
     "crossed-plus-conflict": ({}, {"business_intent_key": OTHER_INTENT}),
     "negative-scale": ({},),
     "publication-as-email": ({},),
@@ -1805,6 +1789,11 @@ def _r2_row(case: str, setup: ApprovalGraph) -> ActionProposal:
         ),
         "publication-as-email": publication,
         "crossed-plus-conflict": publication,
+        "fiscal": RowShape(),
+        "fiscal-plus-conflict": RowShape(),
+        "fiscal-undecodable": RowShape(
+            blob={"action_kind": ActionKind.FISCAL_MANIFESTATION, "step_key": "ciencia"}
+        ),
     }
     unknown = case == "unknown-kind"
     row = stored_row(

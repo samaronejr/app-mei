@@ -6,6 +6,7 @@ import json
 from datetime import timedelta
 from uuid import UUID
 
+from django.core.exceptions import ValidationError
 from django.http import Http404
 
 from apps.cycles.effects.inputs import ProposalInput
@@ -108,14 +109,19 @@ def _valid(message: OutboundMessage) -> tuple[bool, str]:
         code = "proposal_integrity"
     except FrozenWireError as error:
         code = str(error)
+    except ValidationError as error:
+        # AXRM-022-SCAFFOLD: the decode's refusal of a stored kind with no effect yet.
+        if error.code != "fiscal_manifestation_unavailable":
+            raise
+        code = "effect_unavailable"
     return False, code
 
 
 def _checked(message: OutboundMessage, proposal_id: UUID) -> tuple[bool, str]:
     """Refuse one locked claim target in a fixed order, before any write.
 
-    The order: missing row; unknown kind or corrupt input (both raised by the fence's
-    strict decode); crossed supported operations; the marker state; no receipt; damaged
+    The order: missing row; disabled kind; unknown kind or corrupt input (all raised by
+    the fence's strict decode); crossed operations; marker state; no receipt; damaged
     frozen wire. Only then the write-capable live revalidation and the content checks,
     on the same locked context.
     """

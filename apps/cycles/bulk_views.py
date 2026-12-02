@@ -60,6 +60,7 @@ REASONS = {
     "proposal_not_awaiting": "A proposta já recebeu uma decisão.",
     "proposal_expired": "A proposta expirou.",
     "execution_conflict": "Os registros de execução desta proposta são contraditórios.",
+    "effect_unavailable": "A ciência da operação ainda não pode ser aprovada.",
     "individual_self_approval": (
         "A autoaprovação exige confirmação no cartão individual."
     ),
