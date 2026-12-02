@@ -37,6 +37,7 @@ from apps.integrations.call_models import (
 from apps.integrations.call_state import current_epoch
 from apps.integrations.journal_schema import FirmJournalRecord
 from apps.integrations.models import FirmAuthorization, ProviderConnection
+from apps.integrations.operator_alerts import serpro_held
 from apps.integrations.serpro.firm_budget import FirmBudgetPolicy
 from apps.integrations.serpro.reauthentication import prior_401, schedule_firm_retry
 from apps.integrations.serpro.work import own_firm_result
@@ -128,6 +129,7 @@ def _admit(
     if (
         settings.PROVIDERS_PAUSED
         or getattr(settings, f"{call.provider.upper()}_PAUSED")
+        or (call.provider == "serpro" and serpro_held())
         or not tenant.is_active
         or not tenant_row_has(tenant, "federal_checks")
         or connection.status != "ativa"

@@ -8,7 +8,8 @@ consultation per client and month. Both reuse the delivered entry points
 limits nor their billing.
 
 * Every claim is refused, with no row and no provider I/O, unless the platform is
-  not paused (`PROVIDERS_PAUSED`/`SERPRO_PAUSED`), the environment is approved, the
+  not paused (`PROVIDERS_PAUSED`/`SERPRO_PAUSED`) or held after a platform denial
+  (AXRM-045), the environment is approved, the
   firm holds the `federal_checks` flag and the client's authority is active; the
   budget is admitted by the call protocol before any byte is sent.
 * A run handles at most `CLIENT_LIMIT` clients per firm, starting after the firm's
@@ -49,6 +50,7 @@ from apps.integrations.authority import (
     raise_problem,
 )
 from apps.integrations.models import ClientProviderLink, IssueReason, LinkStatus
+from apps.integrations.operator_alerts import serpro_held
 from apps.integrations.serpro.models import PaymentQuery, PaymentQueryState
 from apps.integrations.serpro.pagtoweb import PAGE_OPERATION
 from apps.integrations.serpro.parties import termo_parties
@@ -85,6 +87,8 @@ CLIENT_LIMIT: Final = 20
 RUNNING: Final = "federal_sweep_running"
 FAILED: Final = "federal_sweep_failed"
 PAUSED: Final = "pausado"
+# A platform denial held SERPRO for every firm until the operator lifts it.
+HELD: Final = "suspenso_plataforma"
 UNAPPROVED: Final = "ambiente_nao_aprovado"
 _SITFIS_CURSOR: Final = "federal_sitfis_cursor"
 _PAYMENTS_CURSOR: Final = "federal_payments_cursor"
@@ -103,6 +107,8 @@ def global_refusal() -> str:
     """Name the platform-level reason no federal check may start now, else ''."""
     if settings.PROVIDERS_PAUSED or settings.SERPRO_PAUSED:
         return PAUSED
+    if serpro_held():
+        return HELD
     if (
         settings.SERPRO_ENVIRONMENT == "producao"
         and settings.PROVIDER_REAL_DATA_APPROVED is not True

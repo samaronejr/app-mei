@@ -199,8 +199,8 @@ def submit_termo(
     # A success without one is left `enviado` for the daily sweep to own.
     token = adapter.termo
     if result.state != CallState.SUCCESS or token is None:
-        # Only the termo's own 403 refuses it (A6). A platform 403 opens the firm
-        # issue through the firm-call hook; an unknown or provider one leaves the
+        # Only the termo's own 403 refuses it (A6). A platform 403 holds SERPRO
+        # through the firm-call hook; an unknown or provider one leaves the
         # submission unsettled for the daily sweep. Neither displaces the head.
         if (
             result.state == CallState.FAILED

@@ -29,6 +29,7 @@ from apps.integrations.models import (
     FirmAuthorizationStatus,
     ProviderConnection,
 )
+from apps.integrations.operator_alerts import hold_serpro
 from apps.integrations.serpro.denials import (
     CAUSES,
     FIRM_DENIAL_CODES,
@@ -89,9 +90,10 @@ def own_recorded_denial(call: ProviderCall, result: CallResult) -> None:
     settlement writes it again, so none undoes a repair made since (AXRM-045).
     It runs before the budget settles: the call, then the owner rows, then the
     budget, as claim() takes them. Only the client-procuracao codes touch a
-    client's authority (and only for a service that needs one); a firm-termo or
-    platform code opens the firm issue, which already refuses that firm's calls
-    at admission; a provider failure or an unknown code changes nothing here.
+    client's authority (and only for a service that needs one); a firm-termo code
+    opens the firm issue, which already refuses that firm's calls at admission;
+    a platform code holds SERPRO for every tenant and raises one operator alert;
+    a provider failure or an unknown code changes nothing here.
     """
     if call.provider != "serpro" or result.state != CallState.DENIED:
         return
@@ -105,8 +107,10 @@ def own_recorded_denial(call: ProviderCall, result: CallResult) -> None:
         record_authority_denial(
             call.client, call.operation, source_call_ref=str(call.pk), http_status=403
         )
-    elif cause == DenialCause.TERMO_ESCRITORIO or cause in PLATFORM_CAUSES:
+    elif cause == DenialCause.TERMO_ESCRITORIO:
         own_firm_condition(call.link.connection, PROC_MISSING, [str(call.pk)])
+    elif cause in PLATFORM_CAUSES:
+        hold_serpro(cause, result.provider_code)
 
 
 def _cited(refs: list[str]) -> list[UUID]:
@@ -328,13 +332,20 @@ def own_firm_condition(
 
 
 def own_firm_result(call: FirmProviderCall) -> None:
-    """Converge on firm-owned recovery without a client column or hidden dummy row."""
+    """Converge on firm-owned recovery without a client column or hidden dummy row.
+
+    A platform 403 on a firm call holds SERPRO for every tenant instead.
+    """
     reason = ""
     if call.state == CallState.UNCERTAIN:
         reason = UNCERTAIN
     elif call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
         reason = AUTH_FAILED
     elif call.provider_code in FIRM_DENIAL_CODES:
+        cause = denial_cause(call.provider_code)
+        if cause in PLATFORM_CAUSES:
+            hold_serpro(cause, call.provider_code)
+            return
         reason = PROC_MISSING
     if not reason:
         return

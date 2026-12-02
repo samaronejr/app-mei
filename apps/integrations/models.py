@@ -29,6 +29,7 @@ from apps.integrations.call_models import (
     ProviderEffectBarrier,
     ProviderExecutionEpoch,
 )
+from apps.integrations.platform_models import OperatorAlert, SerproPlatformHold
 from apps.integrations.serpro.models import (
     FirmIntegrationIssue,
     FirmProviderReservation,
@@ -63,6 +64,7 @@ __all__ = [
     "IssueService",
     "IssueState",
     "LinkStatus",
+    "OperatorAlert",
     "Provider",
     "ProviderBudget",
     "ProviderCall",
@@ -73,6 +75,7 @@ __all__ = [
     "ProviderExecutionEpoch",
     "ProviderOperationCode",
     "ProviderReservation",
+    "SerproPlatformHold",
 ]
 
 

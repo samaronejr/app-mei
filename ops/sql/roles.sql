@@ -203,6 +203,8 @@ $$;
 -- PORTAL_NONE: integrations_providercallattempt
 -- PORTAL_NONE: integrations_providereffectbarrier
 -- PORTAL_NONE: integrations_providerexecutionepoch
+-- PORTAL_NONE: integrations_operatoralert
+-- PORTAL_NONE: integrations_serproplatformhold
 -- PORTAL_NONE: integrations_firmprovidercall
 -- PORTAL_NONE: integrations_firmprovidercallattempt
 -- PORTAL_NONE: integrations_firmintegrationissue

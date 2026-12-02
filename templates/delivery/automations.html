@@ -60,6 +60,18 @@
   </nav>
 </section>
 
+{% if operator_alerts %}
+<section class="ui-panel mb-6 p-4" aria-labelledby="operator-alerts" data-operator-alerts>
+  <h2 id="operator-alerts" class="text-xl font-semibold">Alertas da plataforma</h2>
+  <p class="mt-2 max-w-prose text-sm text-ink-600">Cada alerta fica aqui até a operação da plataforma resolver e liberar.</p>
+  <ul class="mt-3 space-y-3">
+  {% for alert, label in operator_alerts %}
+    <li data-alert-code="{{ alert.code }}"><p class="font-medium">{{ label }}</p><p class="mt-1 break-words text-sm text-ink-600">Desde <time>{{ alert.raised_at|date:'d/m/Y H:i' }}</time>{% if alert.detail_code %} · Código: {{ alert.detail_code }}{% endif %}</p></li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
 <section aria-labelledby="scheduled-jobs">
   <h2 id="scheduled-jobs" class="text-xl font-semibold">Rotinas da plataforma</h2>
   <p class="mb-4 mt-2 max-w-prose text-sm text-ink-600">Sinais globais das tarefas registradas nesta versão, não uma confirmação de execução para cada cliente. A próxima execução é uma previsão do agendamento; atrasos e indisponibilidades podem alterá-la.</p>
@@ -70,7 +82,7 @@
         <h3 class="break-words font-semibold">{{ job.label }}</h3>
         {% if not job.enabled %}<p class="mt-1 text-sm">Sem próxima execução ativa</p>{% endif %}
         {% if job.last_attempt_at %}<p class="mt-2 text-sm">Última tentativa: <time>{{ job.last_attempt_at|date:'d/m/Y H:i' }}</time></p>{% endif %}
-        {% if job.last_error_code %}<p class="mt-2 break-words text-sm" data-job-error="{{ job.last_error_code }}">{% if job.last_error_code == "reminder_sweep_failed" %}A última rodada falhou. Totais abaixo incluem somente as etapas concluídas; uma etapa com falha pode ter deixado avisos na fila.{% elif job.last_error_code == "reminder_sweep_running" %}Rodada iniciada, sem conclusão registrada. Se estiver atrasada, consulte o operador.{% elif job.last_error_code == "pausado" %}<strong>Pausado.</strong> O operador pausou as integrações: nenhuma consulta à Receita é feita até a liberação.{% elif job.last_error_code == "ambiente_nao_aprovado" %}O ambiente real da Receita ainda não foi aprovado pelo operador: nenhuma consulta foi feita.{% elif job.last_error_code == "federal_sweep_failed" %}A última rodada teve falha em ao menos um cliente. Os demais foram atendidos; consulte as pendências na página Hoje.{% elif job.last_error_code == "federal_sweep_running" %}Rodada iniciada, sem conclusão registrada. Se estiver atrasada, consulte o operador.{% elif job.last_error_code == "scanner_indisponivel" %}O verificador antivírus não respondeu na última tentativa. Arquivos novos aguardam em quarentena e não são entregues até a verificação.{% elif job.last_error_code == "clamav_desativado" %}A verificação antivírus está desligada nesta instalação. Escritórios com verificação obrigatória não recebem envios.{% endif %} Código: {{ job.last_error_code }}</p>{% endif %}
+        {% if job.last_error_code %}<p class="mt-2 break-words text-sm" data-job-error="{{ job.last_error_code }}">{% if job.last_error_code == "reminder_sweep_failed" %}A última rodada falhou. Totais abaixo incluem somente as etapas concluídas; uma etapa com falha pode ter deixado avisos na fila.{% elif job.last_error_code == "reminder_sweep_running" %}Rodada iniciada, sem conclusão registrada. Se estiver atrasada, consulte o operador.{% elif job.last_error_code == "pausado" %}<strong>Pausado.</strong> O operador pausou as integrações: nenhuma consulta à Receita é feita até a liberação.{% elif job.last_error_code == "suspenso_plataforma" %}<strong>Suspenso.</strong> Uma recusa da Receita que cabe à operação da plataforma suspendeu o SERPRO para todos os escritórios: nenhuma consulta é feita até a operação liberar.{% elif job.last_error_code == "ambiente_nao_aprovado" %}O ambiente real da Receita ainda não foi aprovado pelo operador: nenhuma consulta foi feita.{% elif job.last_error_code == "federal_sweep_failed" %}A última rodada teve falha em ao menos um cliente. Os demais foram atendidos; consulte as pendências na página Hoje.{% elif job.last_error_code == "federal_sweep_running" %}Rodada iniciada, sem conclusão registrada. Se estiver atrasada, consulte o operador.{% elif job.last_error_code == "scanner_indisponivel" %}O verificador antivírus não respondeu na última tentativa. Arquivos novos aguardam em quarentena e não são entregues até a verificação.{% elif job.last_error_code == "clamav_desativado" %}A verificação antivírus está desligada nesta instalação. Escritórios com verificação obrigatória não recebem envios.{% endif %} Código: {{ job.last_error_code }}</p>{% endif %}
         {% if job.signature_version %}<p class="mt-1 break-words text-sm">Versão das assinaturas: {{ job.signature_version }}</p>{% endif %}
         {% for label, count in job.outcomes %}<p class="mt-1 text-sm">{{ label }}: {{ count }}</p>{% endfor %}
       </div>
