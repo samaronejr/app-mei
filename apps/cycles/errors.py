@@ -12,6 +12,8 @@ because the name reads correctly at `raise`; the same applies here.
 
 from typing import Final
 
+from apps.delivery.errors import IntentConflict
+
 
 class PlaybookError(Exception):
     """Base of every refusal this domain raises."""
@@ -89,4 +91,13 @@ class ProposalIntegrityError(IllegalTransition):
     AXRM-022 22-05b1. The database binds the row kind to its frozen manifest but not to
     the input JSON, so a decoded input must agree with its own column. A contradiction
     is an integrity refusal, never an invalidation of the effects.
+    """
+
+
+class MarkerConflict(IllegalTransition, IntentConflict):
+    """The locked row's execution markers contradict it, so no command may act on it.
+
+    AXRM-022 22-05b2a. Both bases on purpose: the card and the bulk worker answer an
+    `IllegalTransition` with its sentence, and an `IntentConflict` caller still sees
+    the conflict it already handles.
     """

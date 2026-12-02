@@ -9,8 +9,10 @@ from uuid import UUID
 
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
@@ -21,7 +23,7 @@ from apps.authz.support import in_support_mode
 from apps.clients.maintenance import load_client
 from apps.clients.models import ClientContact
 from apps.clients.views import require_tenant
-from apps.core.refusal import sentences
+from apps.core.refusal import WayBack, refusal_page, sentences
 from apps.cycles.approval_forms import (
     OBSERVATION_SOURCE_LABELS,
     ApprovalPolicyForm,
@@ -33,18 +35,24 @@ from apps.cycles.display_reads import operation_label
 from apps.cycles.effects.build import BuildError, initiation_capability
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.inputs import ProposalInput
-from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.effects.markers import MarkerState, marker_state
-from apps.cycles.errors import IllegalTransition, VersionConflict
+from apps.cycles.effects.stored import known_kind
+from apps.cycles.errors import (
+    IllegalTransition,
+    MarkerConflict,
+    ProposalIntegrityError,
+    VersionConflict,
+)
 from apps.cycles.models import ActionProposal, ProposalState
 from apps.cycles.services.approvals import (
+    CONFLICT_MESSAGE,
     DecisionResult,
     approve,
     cancel,
     configure_approval_policy,
     propose,
     reject,
-    revalidate,
+    revalidate_command,
 )
 from apps.cycles.services.cycle import load_cycle, require_enabled, tenant_id
 from apps.delivery.errors import IntentConflict
@@ -102,6 +110,22 @@ def _proposal(request: AuthenticatedRequest, pk: UUID) -> ActionProposal:
     return proposal
 
 
+def _refuse_conflicted_execute(
+    request: AuthenticatedRequest, proposal: ActionProposal
+) -> None:
+    """Refuse a forged execute on a CONFLICT card before execute() would replay it.
+
+    Transitional until execute() classifies its own locked row. An unlocked read, and
+    only for a caller holding the right execute() checks first; anyone else gets
+    execute()'s own answer.
+    """
+    right = initiation_capability(proposal.action_kind)
+    if not proposal_controls(request.user, tenant_id(), right).propose:
+        return
+    if marker_state(proposal)[0] is MarkerState.CONFLICT:
+        raise MarkerConflict(CONFLICT_MESSAGE)
+
+
 def _decision(
     request: AuthenticatedRequest, proposal: ActionProposal
 ) -> HttpResponse | None:
@@ -130,6 +154,7 @@ def _decision(
                 request.user, proposal.pk, expected_version=data["expected_version"]
             )
         elif data["action"] == "execute":
+            _refuse_conflicted_execute(request, proposal)
             result = execute(
                 request.user, proposal.pk, expected_version=data["expected_version"]
             )
@@ -145,7 +170,7 @@ def _decision(
                     HTTPStatus.CONFLICT,
                 )
         else:
-            result = revalidate(
+            result = revalidate_command(
                 request.user, proposal.pk, expected_version=data["expected_version"]
             )
     except VersionConflict as error:
@@ -225,7 +250,7 @@ def _card(
     controls = proposal_controls(
         request.user,
         tenant_id(),
-        initiation_capability(ActionKind(proposal.action_kind)),
+        initiation_capability(known_kind(proposal)),
     )
     frozen = json.loads(bytes(proposal.manifest_bytes))
     if in_support_mode():
@@ -350,12 +375,27 @@ def approval_card(request: AuthenticatedRequest, pk: UUID) -> HttpResponse:
     # _proposal's load_client enforces live view_assigned plus portfolio access.
     # Controls and commands each resolve their own separate authorization question.
     proposal = _proposal(request, pk)
-    if request.method == "POST":
-        refused = _decision(request, proposal)
-        if refused is not None:
-            return refused
-        return redirect("approval-card", pk=pk)
-    return _card(request, proposal)
+    try:
+        if request.method == "POST":
+            refused = _decision(request, proposal)
+            if refused is not None:
+                return refused
+            return redirect("approval-card", pk=pk)
+        return _card(request, proposal)
+    except ProposalIntegrityError as error:
+        # A stored row that contradicts itself is a handled refusal: never a crash and
+        # never a write. Render first: after set_rollback no query may run.
+        response = refusal_page(
+            request,
+            HTTPStatus.UNPROCESSABLE_CONTENT,
+            heading="Não foi possível abrir esta proposta",
+            reason=sentences(error),
+            back=WayBack(
+                reverse("cycle-detail", args=[proposal.cycle_id]), "Voltar ao ciclo"
+            ),
+        )
+        transaction.set_rollback(True)
+        return response
 
 
 @require_http_methods(["GET", "POST"])

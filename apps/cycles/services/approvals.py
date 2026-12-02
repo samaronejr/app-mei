@@ -1,7 +1,9 @@
 """Decide on exact frozen effects; no executor, provider call or external write."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import NamedTuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -43,7 +45,9 @@ from apps.cycles.effects.invalidation import (
     compare_manifests,
 )
 from apps.cycles.effects.manifest import ActionKind, EffectManifestV1
-from apps.cycles.errors import IllegalTransition, VersionConflict
+from apps.cycles.effects.markers import MarkerState, Receipt, marker_state
+from apps.cycles.effects.stored import stored_input
+from apps.cycles.errors import IllegalTransition, MarkerConflict, VersionConflict
 from apps.cycles.models import (
     ActionExecution,
     ActionProposal,
@@ -66,6 +70,7 @@ from apps.obligations.models import SourceObservation
 from apps.tenants.models import Tenant
 
 EXCEPTION_REASON = "approval_invalidated"
+CONFLICT_MESSAGE = "Há um registro de execução que não corresponde a esta proposta."
 TERMINAL_STATES = frozenset(
     {
         ProposalState.REJECTED,
@@ -105,13 +110,59 @@ class DecisionResult:
 
     proposal: ActionProposal
     reasons: tuple[InvalidationReason, ...] = ()
+    state: MarkerState = MarkerState.ABSENT
 
     @property
-    def executable(self) -> bool:
+    def live(self) -> bool:
         """Approval and every live execution condition must hold together."""
         return self.proposal.state == ProposalState.APPROVED and not any(
             reason.blocks_execution for reason in self.reasons
         )
+
+    @property
+    def executable(self) -> bool:
+        """Live, and the locked markers permit it: an OCCUPIED intent never runs.
+
+        Only the command fence fills `state`; the legacy path leaves it ABSENT.
+        """
+        return self.live and self.state in {MarkerState.ABSENT, MarkerState.EXACT}
+
+
+class LockedProposal(NamedTuple):
+    """The command fence's facts: authorized, locked, classified, then decoded."""
+
+    scope: LockedScope
+    proposal: ActionProposal
+    spec: ProposalInput
+    decisions: tuple[Approval, ...]
+    state: MarkerState
+    receipt: Receipt | None
+
+
+Authorize = Callable[[LockedScope, ActionProposal], None]
+
+
+def _discovered_users(candidate: ActionProposal) -> set[UUID]:
+    """Recipient users of an unlocked candidate, for the lock order only.
+
+    Discovery never decodes or decides: a malformed blob yields no participants, and
+    the locked row's strict decode then refuses it.
+    """
+    data = candidate.input_spec
+    raw = data.get("recipients") if isinstance(data, dict) else None
+    if candidate.action_kind != ActionKind.CLIENT_PUBLICATION or not (
+        isinstance(raw, list) and all(isinstance(value, str) for value in raw)
+    ):
+        return set()
+    try:
+        ids = {UUID(value) for value in raw}
+    except ValueError:
+        return set()
+    return set(
+        ClientContact.objects.filter(pk__in=ids, membership__isnull=False).values_list(
+            "membership__user_id", flat=True
+        )
+    )
 
 
 def _recipient_users(spec: ProposalInput) -> set[UUID]:
@@ -227,6 +278,70 @@ def _locked_proposal(
         msg = "A autoridade da proposta mudou. Recarregue antes de decidir."
         raise VersionConflict(msg)
     return scope, proposal, spec, decisions
+
+
+def _fenced_proposal(
+    actor: User, proposal_id: UUID, expected_version: int | None, authorize: Authorize
+) -> LockedProposal:
+    """Authorize, lock, classify the LOCKED row, then decode its stored input.
+
+    The human commands' fence: a CONFLICT is refused before any decode, decision,
+    invalidation or cancellation. The executor and the outbox keep `_locked_proposal`
+    until their own parts move them here.
+    """
+    require_enabled()
+    candidate = ActionProposal.objects.filter(pk=proposal_id).first()
+    if candidate is None:
+        raise Http404
+    # A missing, foreign or unassigned row is one 404, before its kind or input is read.
+    load_client(actor, tenant_id(), candidate.client_id)
+    previous_ids = set(
+        Approval.objects.filter(proposal=candidate).values_list("pk", flat=True)
+    )
+    participants = (
+        {candidate.initiator_id, actor.pk}
+        | set(
+            Approval.objects.filter(pk__in=previous_ids).values_list(
+                "approver_id", flat=True
+            )
+        )
+        | _discovered_users(candidate)
+    )
+    scope = _lock_scope(actor, _cycle(candidate.cycle_id), participants)
+    proposal = ActionProposal.objects.select_for_update(no_key=True).get(pk=proposal_id)
+    if expected_version is not None:
+        check_version(proposal.version, expected_version)
+    authorize(scope, proposal)
+    state, receipt = marker_state(proposal)
+    if state is MarkerState.CONFLICT:
+        raise MarkerConflict(CONFLICT_MESSAGE)
+    spec = stored_input(proposal)
+    decisions = tuple(Approval.objects.filter(proposal=proposal).order_by("pk"))
+    if {row.pk for row in decisions} != previous_ids or not _recipient_users(
+        spec
+    ).issubset(scope.authorities):
+        msg = "A autoridade da proposta mudou. Recarregue antes de decidir."
+        raise VersionConflict(msg)
+    return LockedProposal(scope, proposal, spec, decisions, state, receipt)
+
+
+def _may_decide(scope: LockedScope, _proposal: ActionProposal) -> None:
+    scope.require(APPROVE)
+
+
+def _may_withdraw(scope: LockedScope, proposal: ActionProposal) -> None:
+    scope.require(initiation_capability(proposal.action_kind))
+    if proposal.initiator_id != scope.actor_id and not is_policy_owner(
+        scope.authorities[scope.actor_id]
+    ):
+        raise PermissionDenied
+
+
+def _may_revalidate(scope: LockedScope, proposal: ActionProposal) -> None:
+    if not scope.authorities[scope.actor_id].permits(
+        APPROVE, scope.client.pk, scope.tenant.pk
+    ):
+        scope.require(initiation_capability(proposal.action_kind))
 
 
 def _approval_reasons(
@@ -567,10 +682,9 @@ def approve(
     self_approval_acknowledged: bool = False,
 ) -> DecisionResult:
     """Append one independent decision, or persist why its exact effects changed."""
-    scope, proposal, spec, decisions = _locked_proposal(
-        actor, proposal_id, expected_version
+    scope, proposal, spec, decisions, _state, _receipt = _fenced_proposal(
+        actor, proposal_id, expected_version, _may_decide
     )
-    scope.require(APPROVE)
     _awaiting(proposal)
     result = _revalidate(scope, proposal, spec, decisions, decision_capability=APPROVE)
     if proposal.state == ProposalState.INVALIDATED:
@@ -643,10 +757,9 @@ def reject(
     actor: User, proposal_id: UUID, *, expected_version: int, reason: str
 ) -> DecisionResult:
     """Preserve a rejection and its protected reason without changing frozen bytes."""
-    scope, proposal, _spec, _decisions = _locked_proposal(
-        actor, proposal_id, expected_version
+    scope, proposal, _spec, _decisions, _state, _receipt = _fenced_proposal(
+        actor, proposal_id, expected_version, _may_decide
     )
-    scope.require(APPROVE)
     _awaiting(proposal)
     if not reason.strip():
         msg = "Informe o motivo para não aprovar."
@@ -680,14 +793,9 @@ def reject(
 @transaction.atomic
 def cancel(actor: User, proposal_id: UUID, *, expected_version: int) -> DecisionResult:
     """Withdraw an unexecuted proposal; append-only approvals remain historical."""
-    scope, proposal, spec, _decisions = _locked_proposal(
-        actor, proposal_id, expected_version
+    scope, proposal, _spec, _decisions, _state, _receipt = _fenced_proposal(
+        actor, proposal_id, expected_version, _may_withdraw
     )
-    scope.require(initiation_capability(spec.action_kind))
-    if proposal.initiator_id != actor.pk and not is_policy_owner(
-        scope.authorities[actor.pk]
-    ):
-        raise PermissionDenied
     if proposal.state in TERMINAL_STATES:
         msg = "Esta proposta já está encerrada."
         raise IllegalTransition(msg)
@@ -735,6 +843,41 @@ def revalidate(
             )
             _invalidate(scope, proposal, reasons, now=timezone.now())
             return DecisionResult(proposal, reasons)
+    return result
+
+
+@transaction.atomic
+def revalidate_command(
+    actor: User, proposal_id: UUID, *, expected_version: int | None = None
+) -> DecisionResult:
+    """Revalidate for the card: fenced, carrying the locked marker state in its result.
+
+    Transitional twin of `revalidate`, which keeps serving the executor and the outbox
+    until their own parts move them onto the fence; its quorum tail is copied here.
+    """
+    scope, proposal, spec, decisions, state, _receipt = _fenced_proposal(
+        actor, proposal_id, expected_version, _may_revalidate
+    )
+    result = replace(_revalidate(scope, proposal, spec, decisions), state=state)
+    if result.live:
+        approved = [
+            row for row in decisions if row.decision == ApprovalDecision.APPROVE
+        ]
+        separated = spec.reopen or not (
+            scope.tenant.allow_self_approval
+            and active_staff_count(scope.tenant.pk) == 1
+        )
+        if len(
+            {row.approver_id for row in approved}
+        ) < scope.tenant.approval_quorum or (
+            separated
+            and any(row.approver_id == proposal.initiator_id for row in approved)
+        ):
+            reasons = (
+                InvalidationReason("approval_quorum_missing", Impact.INVALIDATE),
+            )
+            _invalidate(scope, proposal, reasons, now=timezone.now())
+            return DecisionResult(proposal, reasons, state)
     return result
 
 
