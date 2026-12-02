@@ -4,6 +4,7 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from typing import Protocol
 from uuid import UUID
 
 from django.conf import settings
@@ -19,9 +20,12 @@ from apps.cycles.effects.mail import freeze_mail, smtp_account
 from apps.cycles.effects.manifest import (
     BOUND_COLLECTIONS,
     ActionKind,
+    ClientAuthoritySnapshot,
+    Destination,
     DocumentEffect,
     EffectManifestV1,
     EvidenceEffect,
+    FiscalDocumentEffect,
     JSONValue,
     MonetaryEffect,
     ObservationEffect,
@@ -43,8 +47,11 @@ from apps.cycles.models import (
     Review,
     ServiceCycle,
 )
-from apps.obligations.models import Obligation, SourceObservation
+from apps.obligations.fiscal_dates import CienciaDates
+from apps.obligations.models import FiscalDocument, Obligation, SourceObservation
 from apps.tenants.models import Tenant
+
+NFE_KEY_LENGTH = 44
 
 
 class BuildError(ValueError):
@@ -54,6 +61,30 @@ class BuildError(ValueError):
         """Keep one machine code for invalidation and the UI's translated label."""
         self.code = code
         super().__init__(code)
+
+
+@dataclass(frozen=True, slots=True)
+class FiscalBinding:
+    """A provider's exact destination and client authority, read by its `bind`."""
+
+    environment: str
+    destination: Destination
+    authority: ClientAuthoritySnapshot
+    payload: dict[str, JSONValue]
+
+
+class FiscalEffect(Protocol):
+    """The provider-owned boundary; cycle code never imports an integration."""
+
+    def bind(
+        self, cycle: ServiceCycle, spec: ProposalInput, now: datetime
+    ) -> FiscalBinding:
+        """Read the locked client authority and exact provider destination."""
+        ...
+
+
+# By action kind: empty in production until 22-14; tests register through a fixture.
+FISCAL_EFFECTS: dict[str, FiscalEffect] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +98,7 @@ class LiveSources:
     profiles: tuple[TaxProfile, ...]
     engagement: Engagement
     definition: PlaybookVersion
+    fiscal_documents: tuple[FiscalDocument, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,9 +217,94 @@ def lock_sources(cycle: ServiceCycle, spec: ProposalInput) -> LiveSources:
         )
         .order_by("pk")
     )
-    return LiveSources(
-        contacts, links, requests, observations, profiles, engagement, definition
+    fiscal_documents = tuple(
+        FiscalDocument.objects.select_for_update(no_key=True, of=("self",))
+        .select_related("current_revision")
+        .filter(client_id=cycle.client_id, pk__in=spec.fiscal_document_ids)
+        .order_by("document_key")
     )
+    if len(fiscal_documents) != len(spec.fiscal_document_ids):
+        code = "fiscal_document_unavailable"
+        raise BuildError(code)
+    return LiveSources(
+        contacts,
+        links,
+        requests,
+        observations,
+        profiles,
+        engagement,
+        definition,
+        fiscal_documents,
+    )
+
+
+def _fiscal_documents(
+    sources: LiveSources,
+    cycle: ServiceCycle,
+    binding: FiscalBinding,
+    proposal: ActionProposal,
+    now: datetime,
+) -> tuple[tuple[FiscalDocumentEffect, ...], list[JSONValue], datetime]:
+    """Freeze each eligible received summary, its window and the batch expiry.
+
+    A new batch must be inside every key's window and expires within 72 hours and with
+    its latest window; a rebuild keeps the frozen expiry, whose passing invalidates it.
+    """
+    result: list[FiscalDocumentEffect] = []
+    details: list[JSONValue] = []
+    admission_ends: list[datetime] = []
+    proposing = not proposal.manifest_bytes
+    for document in sources.fiscal_documents:
+        revision = document.current_revision
+        dates = CienciaDates.from_document(document)
+        if (
+            revision is None
+            or dates is None
+            or document.family != "nfe"
+            or document.client_role != "destinatario"
+            or not document.summary_only
+            or document.source != "captura"
+            or document.provider != "focus"
+            or document.environment != binding.environment
+            or document.fiscal_state != "autorizada"
+            or document.issue_date is None
+            or not cycle.period_start <= document.issue_date <= cycle.period_end
+            or len(document.document_key) != NFE_KEY_LENGTH
+            or not document.document_key.isascii()
+            or not document.document_key.isalnum()
+        ):
+            code = "fiscal_document_ineligible"
+            raise BuildError(code)
+        if proposing and now >= dates.admission_end:
+            code = "ciencia_window_expired"
+            raise BuildError(code)
+        admission_ends.append(dates.admission_end)
+        result.append(
+            {
+                "chave": document.document_key,
+                "fiscal_revision_id": str(revision.pk),
+                "semantic_digest": revision.semantic_digest,
+                "environment": document.environment,
+            }
+        )
+        details.append(
+            {
+                "chave": document.document_key,
+                "issuer": document.counterpart_id,
+                "issuer_name": document.counterpart_name,
+                "value": str(document.total) if document.total is not None else None,
+                "date": document.issue_date.isoformat(),
+                "authorized_on": (
+                    dates.authorized_on.isoformat() if dates.authorized_on else None
+                ),
+                "admission_deadline": dates.admission_deadline.isoformat(),
+                "deadline_basis": dates.deadline_basis,
+            }
+        )
+    expires_at = proposal.expires_at
+    if proposing:
+        expires_at = min(expires_at, now + timedelta(hours=72), max(admission_ends))
+    return tuple(result), details, expires_at
 
 
 def _recipients(
@@ -477,6 +594,7 @@ def build_manifest(
     sources, authorities, now = context.sources, context.authorities, context.now
     sole = (
         not spec.reopen
+        and spec.action_kind is not ActionKind.FISCAL_MANIFESTATION
         and tenant.allow_self_approval
         and active_staff_count(tenant.pk) == 1
     )
@@ -523,6 +641,28 @@ def build_manifest(
         provider, account_id = "axorim", str(tenant.pk)
     if spec.action_kind is ActionKind.CLIENT_PUBLICATION:
         payload.update(_publication_payload(proposal, spec, tenant, recipients))
+    authorization = authorities[proposal.initiator_id].snapshot(
+        initiation_capability(spec.action_kind), client_id=cycle.client_id, now=now
+    )
+    destination: Destination = {
+        "provider": provider,
+        "account_id": account_id,
+        "operation": spec.action_kind,
+    }
+    documents: tuple[DocumentEffect | FiscalDocumentEffect, ...] = _documents(sources)
+    expires_at = proposal.expires_at
+    fiscal = spec.action_kind is ActionKind.FISCAL_MANIFESTATION
+    if fiscal:
+        if sources.engagement.responsible_id is None:
+            code = "ciencia_owner_missing"
+            raise BuildError(code)
+        binding = FISCAL_EFFECTS[spec.action_kind].bind(cycle, spec, now)
+        documents, details, expires_at = _fiscal_documents(
+            sources, cycle, binding, proposal, now
+        )
+        authorization["client_authority"] = binding.authority
+        destination = binding.destination
+        payload = {**binding.payload, "document_details": details}
     return EffectManifestV1(
         tenant_id=str(proposal.tenant_id),
         client_id=str(proposal.client_id),
@@ -538,18 +678,14 @@ def build_manifest(
         proposal_revision=proposal.revision,
         business_intent_key=proposal.business_intent_key,
         action_kind=spec.action_kind,
-        adapter_version="r1.1",
-        confirmation_contract_version="r1.1",
+        adapter_version="focus.ciencia.v1" if fiscal else "r1.1",
+        confirmation_contract_version="focus.ciencia.readback.v1" if fiscal else "r1.1",
         initiator_id=str(proposal.initiator_id),
-        destination={
-            "provider": provider,
-            "account_id": account_id,
-            "operation": spec.action_kind,
-        },
+        destination=destination,
         payload=payload,
         recipients=recipients,
         money=_money(sources, spec),
-        documents=_documents(sources),
+        documents=documents,
         evidence=_evidence(sources, spec),
         observations=_observations(sources),
         tax_profile_versions=tuple(str(row.pk) for row in sources.profiles),
@@ -558,14 +694,12 @@ def build_manifest(
             "version": tenant.approval_policy_version,
             "hash": hashlib.sha256(canonicalize(policy)).hexdigest(),
         },
-        authorization=authorities[proposal.initiator_id].snapshot(
-            initiation_capability(spec.action_kind), client_id=cycle.client_id, now=now
-        ),
+        authorization=authorization,
         approval_rule={
             "required_capability": "actions.approve",
             "quorum": tenant.approval_quorum,
             "separation_of_duties": not sole,
         },
         not_before=proposal.not_before,
-        expires_at=proposal.expires_at,
+        expires_at=expires_at,
     )

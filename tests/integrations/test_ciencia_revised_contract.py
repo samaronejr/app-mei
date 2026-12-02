@@ -7,22 +7,28 @@ The expiry and rate-history cases also retain working behavior as regression tes
 
 from __future__ import annotations
 
+import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
+from apps.cycles.effects.build import BuildError
+from apps.cycles.models import ActionProposal
 from apps.cycles.scanning import FakeScanner
+from apps.cycles.services.approvals import approve
 from apps.obligations.models import FiscalDocument, FiscalRevision
-from tests.integrations.capture_fixtures import key, xml
+from tests.integrations.capture_fixtures import START, key, xml
 from tests.integrations.ciencia_fixtures import (
     CienciaWorld,
     ciencia_world,
+    register_ciencia,
 )
 from tests.integrations.test_ciencia import fiscal_dates
 from tests.obligations.fiscal_fixtures import COUNTERPART
@@ -46,6 +52,7 @@ POLICY_NOTE = "OG-R6: cliente com operacoes abrangidas pelo Anexo II do SINIEF 0
 def world(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> CienciaWorld:
+    register_ciencia(monkeypatch)
     return ciencia_world(settings, tmp_path, monkeypatch, received=3)
 
 
@@ -274,3 +281,68 @@ def test_a_real_target_refuses_an_xml_issued_in_another_environment(
     response = _post_import(world, xml(2), index=2)
     assert response.status_code == 422, response.status_code
     _unchanged(world, 2, revisions)
+
+
+# 22-06b: an exact batch's legal window, on the Focus effect the fixture registered.
+
+
+def test_each_frozen_key_carries_the_conservative_admission_deadline(
+    world: CienciaWorld,
+) -> None:
+    proposal = world.proposal()
+    rows = json.loads(bytes(proposal.manifest_bytes))["payload"]["document_details"]
+    assert {row["admission_deadline"] for row in rows} == {"2026-09-25"}
+    assert {row["deadline_basis"] for row in rows} == {"issue_date"}
+    assert {row["chave"] for row in rows} == {key(1), key(2), key(3)}
+
+
+@pytest.mark.parametrize(
+    "now",
+    [NEAR_END, ADMISSION_END - timedelta(microseconds=1)],
+    ids=["near-end", "last-local-instant"],
+)
+def test_a_pending_batch_expires_with_its_legal_window(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch, now: datetime
+) -> None:
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    assert world.proposal().expires_at == ADMISSION_END
+    assert world.calls() == []
+
+
+def test_naive_fiscal_expiry_is_a_boundary_refusal_before_calendar_math(
+    world: CienciaWorld,
+) -> None:
+    naive = (START + timedelta(hours=72)).replace(tzinfo=None)
+    result = world.attempt(expires_at=naive)
+    assert isinstance(result, ValidationError), result
+    assert result.messages == [
+        "Informe uma validade futura e um início anterior ao vencimento."
+    ]
+    with tenant_context(world.tenant_id):
+        stored = ActionProposal.objects.filter(action_kind="fiscal_manifestation")
+        assert not stored.exists()
+
+
+def test_a_summary_past_ten_days_is_refused_at_proposal_without_any_call(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(timezone, "now", lambda: ADMISSION_END)
+    result = world.attempt()
+    assert isinstance(result, BuildError), result
+    assert result.code == "ciencia_window_expired"
+    assert world.calls() == []
+
+
+def test_approval_rechecks_the_legal_window_before_accepting_the_batch(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(timezone, "now", lambda: NEAR_END)
+    proposal = world.proposal()
+    monkeypatch.setattr(timezone, "now", lambda: ADMISSION_END)
+    with tenant_context(world.tenant_id):
+        decision = approve(
+            world.graph.actor, proposal.pk, expected_version=proposal.version
+        )
+    assert decision.proposal.invalidation_reasons == ["proposal_expired"]
+    assert not decision.executable
+    assert world.calls() == []

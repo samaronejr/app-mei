@@ -314,6 +314,12 @@ FISCAL_RECEIPT_SCOPE_LINES: tuple[tuple[str, str, int, str], ...] = (
         1,
         "Declares a frozen received-key revision." + FISCAL_RECEIPT_ONLY,
     ),
+    (
+        "apps/cycles/effects/build.py",
+        'or document.family != "nfe"',
+        1,
+        "Freezes only a received summary of its own family." + FISCAL_RECEIPT_ONLY,
+    ),
     # AXRM-021: exact received stream storage and period/review projections.
     (
         "apps/integrations/sync_models.py",

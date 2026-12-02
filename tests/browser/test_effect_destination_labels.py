@@ -36,8 +36,8 @@ from tests.support import enrol_totp
 from tests.ui.factories import Firm
 
 OpenPage = Callable[[LiveFirm, User | None], BrowserPage]
-# AXRM-022-SCAFFOLD: the fiscal kind has no proposable scenario until its builder
-# and chooser land; the reference file returns in 22-14.
+# AXRM-022-SCAFFOLD: the fiscal kind has no proposable scenario until 22-14 registers
+# its effect and chooser; the reference file returns in 22-14.
 LegacyKind = Literal[
     ActionKind.EMAIL_NOTICE,
     ActionKind.CLIENT_PUBLICATION,
@@ -116,7 +116,7 @@ def _scenario(kind: LegacyKind) -> tuple[CycleSetup, ActionProposal]:
 
 
 def test_fiscal_alone_has_no_proposable_scenario_yet() -> None:
-    # AXRM-022-SCAFFOLD: propose refuses the fiscal kind until its builder lands.
+    # AXRM-022-SCAFFOLD: propose refuses the fiscal kind until 22-14 registers it.
     assert set(ActionKind) - set(LEGACY_KINDS) == {ActionKind.FISCAL_MANIFESTATION}
 
 

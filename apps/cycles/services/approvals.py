@@ -553,6 +553,20 @@ def _completion_inputs(
     return spec
 
 
+def _require_validity(
+    expires_at: datetime, not_before: datetime | None, now: datetime
+) -> None:
+    """Require aware future bounds before freezing and after the legal expiry cap."""
+    if (
+        timezone.is_naive(expires_at)
+        or (not_before is not None and timezone.is_naive(not_before))
+        or expires_at <= now
+        or (not_before is not None and not_before >= expires_at)
+    ):
+        msg = "Informe uma validade futura e um início anterior ao vencimento."
+        raise ValidationError(msg)
+
+
 @transaction.atomic
 def propose(
     actor: User,
@@ -607,6 +621,7 @@ def propose(
     elif draft.previous_id is not None:
         raise Http404
     spec = _completion_inputs(scope, spec, previous)
+    _require_validity(expires_at, not_before, timezone.now())
     proposal = ActionProposal(
         tenant=scope.tenant,
         client=scope.client,
@@ -621,14 +636,9 @@ def propose(
         not_before=not_before,
     )
     manifest, now = _manifest(scope, proposal, spec)
-    if (
-        timezone.is_naive(expires_at)
-        or (not_before is not None and timezone.is_naive(not_before))
-        or expires_at <= now
-        or (not_before is not None and not_before >= expires_at)
-    ):
-        msg = "Informe uma validade futura e um início anterior ao vencimento."
-        raise ValidationError(msg)
+    # A fiscal batch's builder may shorten the validity to its legal window.
+    expires_at = proposal.expires_at = manifest.expires_at
+    _require_validity(expires_at, not_before, now)
     if not _recipient_users(spec).issubset(scope.authorities):
         msg = "Os destinatários mudaram. Recarregue a proposta."
         raise VersionConflict(msg)
@@ -672,7 +682,8 @@ def approve(
     if self_approval and (
         spec.reopen
         or not (
-            scope.tenant.allow_self_approval
+            spec.action_kind is not ActionKind.FISCAL_MANIFESTATION
+            and scope.tenant.allow_self_approval
             and active_staff_count(scope.tenant.pk) == 1
             and self_approval_acknowledged
         )
@@ -799,7 +810,8 @@ def _live_result(locked: LockedProposal) -> DecisionResult:
             row for row in decisions if row.decision == ApprovalDecision.APPROVE
         ]
         separated = spec.reopen or not (
-            scope.tenant.allow_self_approval
+            spec.action_kind is not ActionKind.FISCAL_MANIFESTATION
+            and scope.tenant.allow_self_approval
             and active_staff_count(scope.tenant.pk) == 1
         )
         if len(

@@ -154,6 +154,7 @@ class ProposalInput:
             self.evidence_request_ids,
             self.observation_ids,
             self.affected_scope,
+            self.fiscal_document_ids,
         )
         if any(len(values) != len(set(values)) for values in selections):
             msg = "Selecione cada registro apenas uma vez."
@@ -259,6 +260,11 @@ class ProposalInput:
                     "generation_id": str(self.generation_id),
                     "affected_scope": [str(value) for value in self.affected_scope],
                 }
+        if self.action_kind is ActionKind.FISCAL_MANIFESTATION:
+            data["fiscal_documents"] = [
+                str(value) for value in self.fiscal_document_ids
+            ]
+            data["provider_link_id"] = str(self.provider_link_id)
         return data
 
     @classmethod
@@ -283,6 +289,7 @@ class ProposalInput:
             required | {"withdraw_publication_id"},
             required | {"supersedes_publication_id"},
             required | {"completion_state"},
+            required | {"fiscal_documents", "provider_link_id"},
         ):
             msg = "A seleção persistida da proposta é inválida."
             raise ValidationError(msg)
@@ -339,6 +346,14 @@ class ProposalInput:
             ),
             affected_scope=(
                 _ids(reopening["affected_scope"]) if isinstance(reopening, dict) else ()
+            ),
+            fiscal_document_ids=(
+                _ids(data["fiscal_documents"]) if "fiscal_documents" in data else ()
+            ),
+            provider_link_id=(
+                UUID(_text(data["provider_link_id"]))
+                if "provider_link_id" in data
+                else None
             ),
         )
         if (
