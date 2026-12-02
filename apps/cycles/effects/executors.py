@@ -140,7 +140,7 @@ def _queue(proposal: ActionProposal, actor: User, spec: ProposalInput) -> None:
     for recipient in data["recipients"]:
         if recipient["channel"] != "email":
             continue
-        key = message_intent(proposal, UUID(recipient["contact_id"]))
+        key = message_intent(proposal, UUID(recipient["contact_id"]), spec)
         message = OutboundMessage(
             tenant_id=proposal.tenant_id,
             client_id=proposal.client_id,

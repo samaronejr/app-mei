@@ -52,7 +52,7 @@ from apps.cycles.services.approvals import (
     configure_approval_policy,
     propose,
     reject,
-    revalidate_command,
+    revalidate,
 )
 from apps.cycles.services.cycle import load_cycle, require_enabled, tenant_id
 from apps.delivery.errors import IntentConflict
@@ -154,7 +154,7 @@ def _decision(
                     HTTPStatus.CONFLICT,
                 )
         else:
-            result = revalidate_command(
+            result = revalidate(
                 request.user, proposal.pk, expected_version=data["expected_version"]
             )
     except VersionConflict as error:
