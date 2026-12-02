@@ -6,8 +6,9 @@ marker); EXACT when one agrees; OCCUPIED when none is attached but one holds its
 (tenant, client, business intent); otherwise ABSENT. Reviewer rulings 1-3 (2026-11-27)
 fix what each state permits: 22-05b1 covers the readers, 22-05b2a the human commands,
 22-05b2b the predecessor and send-history checks of revision, withdrawal and reopening,
-22-05b3a the executor, which decides on the same locked state before any write, and
-22-05b3b completion, which consumes only its own stored row's exact receipt.
+22-05b3a the executor, which decides on the same locked state before any write,
+22-05b3b completion, which consumes only its own stored row's exact receipt, and 22-05b4
+the outbox, which maps that locked state to its own pre-start refusal codes.
 """
 
 from __future__ import annotations
@@ -16,10 +17,11 @@ import importlib
 import importlib.util
 from dataclasses import replace
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 import pytest
+from django.core import mail
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -61,6 +63,7 @@ from apps.cycles.services.approvals import (
     cancel,
     propose,
     reject,
+    revalidate,
 )
 from apps.cycles.services.bulk import preview_bulk
 from apps.cycles.services.cycle import open_cycle, transition_cycle
@@ -68,7 +71,8 @@ from apps.cycles.services.proposed_transitions import propose_waiver
 from apps.cycles.services.requests import RequestFields, create_request, waive_request
 from apps.cycles.tasks import run_bulk_operation
 from apps.delivery.errors import IntentConflict
-from apps.delivery.models import OutboundMessage
+from apps.delivery.models import MessageState, OutboundMessage
+from apps.delivery.tasks import dispatch_tenant
 from apps.tenants.models import Tenant
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.cycles.approval_fixtures import approval_graph
@@ -91,9 +95,11 @@ from tests.cycles.test_execution_marker_kind import (
     wrong_kind,
 )
 from tests.integrations.ciencia_storage_rows import (
+    RowShape,
     fiscal_proposal,
     legacy_proposal,
     storage_world,
+    stored_row,
     waiver_inputs,
 )
 from tests.portal.request_fixtures import portal_setup
@@ -261,7 +267,14 @@ def test_one_classification_decides_every_reader(history: str) -> None:
 # A conflict is refused by every human command, under the locks, with no DML.
 
 CONFLICTS = ["lone-wrong", "mixed", "email-other-key"]
-AWAITING_COMMANDS = ["approve", "reject", "cancel", "revalidate-actor", "supersede"]
+AWAITING_COMMANDS = [
+    "approve",
+    "reject",
+    "cancel",
+    "revalidate-actor",
+    "revalidate-system",
+    "supersede",
+]
 SERVICE = "apps.cycles.services.approvals"
 
 
@@ -302,9 +315,8 @@ def test_a_conflicted_proposal_refuses_every_command_without_writing(
             graph.actor, proposal.pk, expected_version=version, reason="Não."
         ),
         "cancel": lambda: cancel(graph.staff, proposal.pk, expected_version=version),
-        "revalidate-actor": lambda: part_api(SERVICE, "revalidate_command")(
-            graph.actor, proposal.pk
-        ),
+        "revalidate-actor": lambda: revalidate(graph.actor, proposal.pk),
+        "revalidate-system": lambda: revalidate(None, proposal.pk),
         "supersede": lambda: propose(
             graph.staff,
             setup.cycle.pk,
@@ -868,7 +880,7 @@ STORED_INPUTS = [
 
 
 @pytest.mark.parametrize("change", STORED_INPUTS)
-@pytest.mark.parametrize("command", ["approve"])
+@pytest.mark.parametrize("command", ["approve", "revalidate-system"])
 def test_a_stored_input_that_contradicts_its_row_is_an_integrity_refusal(
     world: StorageWorld, change: str, command: str
 ) -> None:
@@ -879,6 +891,7 @@ def test_a_stored_input_that_contradicts_its_row_is_an_integrity_refusal(
     before = _state(world.tenant_id, row)
     calls: dict[str, Callable[[], object]] = {
         "approve": lambda: approve(graph.actor, row.pk, expected_version=row.version),
+        "revalidate-system": lambda: revalidate(None, row.pk),
     }
     outcome, statements = _attempt(world.tenant_id, calls[command])
     assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
@@ -978,3 +991,145 @@ def test_completion_refuses_a_genuinely_exact_receipt_of_another_operation(
     )
     assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
     _no_dml(statements)
+
+
+# R2, M16 (22-05b4): the outbox refuses a crossed or broken claim with its own pre-start
+# code, read from the same locked state, and the next good claim is still sent.
+
+
+def _second_notice(setup: ApprovalGraph) -> ActionProposal:
+    """Another notice of the same cycle, approved and queued."""
+    graph = setup.graph
+    cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+    contact = ClientContact.objects.create(
+        tenant=graph.tenant,
+        client=graph.client,
+        name="Second recipient",
+        email="second@example.test",
+    )
+    second = propose(
+        graph.staff,
+        cycle.pk,
+        ProposalDraft(
+            ProposalInput(
+                action_kind=ActionKind.EMAIL_NOTICE,
+                step_key="notice-two",
+                recipient_ids=(contact.pk,),
+                subject="Segundo aviso",
+                body="Segundo aviso aprovado.",
+            ),
+            timezone.now() + timedelta(days=1),
+        ),
+        expected_version=cycle.version,
+    )
+    second = approve(graph.actor, second.pk, expected_version=second.version).proposal
+    return execute(graph.actor, second.pk, expected_version=second.version).proposal
+
+
+class Dispatched(NamedTuple):
+    """One outbox pass: the refused claim, the next one, and the row that stays put."""
+
+    bad: OutboundMessage
+    good: OutboundMessage
+    referenced: ActionProposal | None
+    before: tuple[object, ...] | None
+
+
+def _dispatch_bad_then_good(
+    settings: SettingsWrapper,
+    slug: str,
+    target: Callable[
+        [ApprovalGraph, ActionProposal],
+        tuple[dict[str, object], ActionProposal | None],
+    ],
+) -> Dispatched:
+    """Queue the case's claim just ahead of a good one, then run one outbox pass.
+
+    `target` turns the executed notice's claim into the case and names the proposal
+    whose state must not move. A refused claim must never escape the batch.
+    """
+    settings.DELIVERY_PAUSED = False
+    setup = reviewable(slug)
+    graph = setup.graph
+    tenant = graph.tenant.pk
+    with tenant_context(tenant):
+        first = execute(
+            graph.actor, setup.proposal.pk, expected_version=setup.proposal.version
+        ).proposal
+        bad = OutboundMessage.objects.get(proposal_id=first.pk)
+        good = OutboundMessage.objects.get(proposal_id=_second_notice(setup).pk)
+    changes, referenced = target(setup, first)
+    with tenant_context(tenant):
+        OutboundMessage.objects.filter(pk=bad.pk).update(
+            next_attempt_at=good.next_attempt_at - timedelta(seconds=1), **changes
+        )
+    before = _state(tenant, referenced)[:3] if referenced is not None else None
+    mail.outbox.clear()
+    crashed: object = None
+    try:
+        dispatch_tenant(str(tenant))
+    except Exception as error:  # noqa: BLE001 - the outcome is the assertion
+        crashed = error
+    assert crashed is None, crashed
+    with tenant_context(tenant):
+        bad.refresh_from_db()
+        good.refresh_from_db()
+    return Dispatched(bad, good, referenced, before)
+
+
+def _refused_then_identified(dispatched: Dispatched, code: str) -> None:
+    """Cancelled with `code` before any start; only the next claim reached SMTP."""
+    bad, good, referenced, before = dispatched
+    with tenant_context(bad.tenant_id):
+        started = CycleEvent.objects.filter(
+            type="proposal.dispatch_started", payload__message_id=str(bad.pk)
+        ).exists()
+    assert (bad.state, bad.last_error_code) == (MessageState.CANCELLED, code)
+    assert bad.send_started_at is None
+    assert started is False
+    assert good.send_started_at is not None
+    assert [message.to for message in mail.outbox] == [good.recipients_json]
+    if referenced is not None:
+        assert _state(bad.tenant_id, referenced)[:3] == before
+
+
+CROSSED = {
+    "notice-as-publication": "effect_kind_mismatch",
+    # Revalidating this proposal would invalidate it: the operation check comes first.
+    "stale-notice-as-publication": "effect_kind_mismatch",
+    "malformed-proposal": "proposal_integrity",
+    "mixed-history": "execution_conflict",
+}
+
+
+def _crossed(
+    case: str, setup: ApprovalGraph, first: ActionProposal
+) -> tuple[dict[str, object], ActionProposal]:
+    graph = setup.graph
+    if case == "malformed-proposal":
+        broken = stored_row(
+            graph,
+            setup.cycle,
+            RowShape(kind=ActionKind.EMAIL_NOTICE, blob=_email_blob(setup)),
+            ProposalState.APPROVED,
+        )
+        return {"proposal_id": broken.pk}, first
+    if case == "mixed-history":
+        marker(first, business_intent_key=OTHER_INTENT)
+        return {}, first
+    if case.startswith("stale"):
+        with tenant_context(graph.tenant.pk):
+            ClientContact.objects.filter(pk=setup.contact.pk).update(
+                email="changed-recipient@example.test"
+            )
+    return {"kind": "approved_publication_notice"}, first
+
+
+@pytest.mark.parametrize("case", list(CROSSED))
+def test_a_crossed_or_broken_claim_is_cancelled_before_start_and_the_next_is_sent(
+    settings: SettingsWrapper, case: str
+) -> None:
+    dispatched = _dispatch_bad_then_good(
+        settings, f"crossed-{case}", lambda setup, first: _crossed(case, setup, first)
+    )
+    _refused_then_identified(dispatched, CROSSED[case])

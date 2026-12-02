@@ -122,7 +122,8 @@ class DecisionResult:
     def executable(self) -> bool:
         """Live, and the locked markers permit it: an OCCUPIED intent never runs.
 
-        Only the command fence fills `state`; the legacy path leaves it ABSENT.
+        `_live_result` fills `state` from the fence's locked row; a decision's own
+        result leaves it ABSENT.
         """
         return self.live and self.state in {MarkerState.ABSENT, MarkerState.EXACT}
 
@@ -243,15 +244,31 @@ def _event(
     )
 
 
-def _locked_proposal(
-    actor: User | None, proposal_id: UUID, expected_version: int | None
-) -> tuple[LockedScope, ActionProposal, ProposalInput, tuple[Approval, ...]]:
+def _fenced_proposal(
+    actor: User | None,
+    proposal_id: UUID,
+    expected_version: int | None,
+    authorize: Authorize,
+    *,
+    refuse_conflict: bool = True,
+) -> LockedProposal:
+    """Authorize, lock, classify the LOCKED row, then decode its stored input.
+
+    The one fence of the commands, the executor and the outbox: a CONFLICT is refused
+    before any decode, decision, invalidation, cancellation or execution. `None` is the
+    trusted dispatcher's system path: no portfolio or command authority applies, and it
+    locks as the initiator. With `refuse_conflict=False` the locked state comes back as
+    a fact, which the outbox maps to its own ordered codes.
+    """
     require_enabled()
     candidate = ActionProposal.objects.filter(pk=proposal_id).first()
     if candidate is None:
         raise Http404
+    if actor is not None:
+        # A missing, foreign or unassigned row is one 404, before its kind or input
+        # is read.
+        load_client(actor, tenant_id(), candidate.client_id)
     reader = actor if actor is not None else candidate.initiator
-    spec = ProposalInput.from_data(candidate.input_spec)
     previous_ids = set(
         Approval.objects.filter(proposal=candidate).values_list("pk", flat=True)
     )
@@ -262,7 +279,7 @@ def _locked_proposal(
                 "approver_id", flat=True
             )
         )
-        | _recipient_users(spec)
+        | _discovered_users(candidate)
     )
     scope = _lock_scope(
         reader, _cycle(candidate.cycle_id), participants, system=actor is None
@@ -270,49 +287,10 @@ def _locked_proposal(
     proposal = ActionProposal.objects.select_for_update(no_key=True).get(pk=proposal_id)
     if expected_version is not None:
         check_version(proposal.version, expected_version)
-    decisions = tuple(Approval.objects.filter(proposal=proposal).order_by("pk"))
-    if {row.pk for row in decisions} != previous_ids or not _recipient_users(
-        spec
-    ).issubset(scope.authorities):
-        msg = "A autoridade da proposta mudou. Recarregue antes de decidir."
-        raise VersionConflict(msg)
-    return scope, proposal, spec, decisions
-
-
-def _fenced_proposal(
-    actor: User, proposal_id: UUID, expected_version: int | None, authorize: Authorize
-) -> LockedProposal:
-    """Authorize, lock, classify the LOCKED row, then decode its stored input.
-
-    The commands' and the executor's fence: a CONFLICT is refused before any decode,
-    decision, invalidation, cancellation or execution. The outbox keeps
-    `_locked_proposal` until its own part moves it here.
-    """
-    require_enabled()
-    candidate = ActionProposal.objects.filter(pk=proposal_id).first()
-    if candidate is None:
-        raise Http404
-    # A missing, foreign or unassigned row is one 404, before its kind or input is read.
-    load_client(actor, tenant_id(), candidate.client_id)
-    previous_ids = set(
-        Approval.objects.filter(proposal=candidate).values_list("pk", flat=True)
-    )
-    participants = (
-        {candidate.initiator_id, actor.pk}
-        | set(
-            Approval.objects.filter(pk__in=previous_ids).values_list(
-                "approver_id", flat=True
-            )
-        )
-        | _discovered_users(candidate)
-    )
-    scope = _lock_scope(actor, _cycle(candidate.cycle_id), participants)
-    proposal = ActionProposal.objects.select_for_update(no_key=True).get(pk=proposal_id)
-    if expected_version is not None:
-        check_version(proposal.version, expected_version)
-    authorize(scope, proposal)
+    if actor is not None:
+        authorize(scope, proposal)
     state, receipt = marker_state(proposal)
-    if state is MarkerState.CONFLICT:
+    if refuse_conflict and state is MarkerState.CONFLICT:
         raise MarkerConflict(CONFLICT_MESSAGE)
     spec = stored_input(proposal)
     decisions = tuple(Approval.objects.filter(proposal=proposal).order_by("pk"))
@@ -816,51 +794,11 @@ def cancel(actor: User, proposal_id: UUID, *, expected_version: int) -> Decision
     return DecisionResult(proposal)
 
 
-@transaction.atomic
-def revalidate(
-    actor: User | None, proposal_id: UUID, *, expected_version: int | None = None
-) -> DecisionResult:
-    """Rebuild under locks; None is the trusted dispatcher's non-impersonating read."""
-    scope, proposal, spec, decisions = _locked_proposal(
-        actor, proposal_id, expected_version
-    )
-    authority = scope.authorities[scope.actor_id]
-    if actor is not None and not (
-        authority.permits(APPROVE, scope.client.pk, scope.tenant.pk)
-        or authority.permits(
-            initiation_capability(spec.action_kind), scope.client.pk, scope.tenant.pk
-        )
-    ):
-        raise PermissionDenied
-    result = _revalidate(scope, proposal, spec, decisions)
-    if result.executable:
-        approved = [
-            row for row in decisions if row.decision == ApprovalDecision.APPROVE
-        ]
-        separated = spec.reopen or not (
-            scope.tenant.allow_self_approval
-            and active_staff_count(scope.tenant.pk) == 1
-        )
-        if len(
-            {row.approver_id for row in approved}
-        ) < scope.tenant.approval_quorum or (
-            separated
-            and any(row.approver_id == proposal.initiator_id for row in approved)
-        ):
-            reasons = (
-                InvalidationReason("approval_quorum_missing", Impact.INVALIDATE),
-            )
-            _invalidate(scope, proposal, reasons, now=timezone.now())
-            return DecisionResult(proposal, reasons)
-    return result
-
-
 def _live_result(locked: LockedProposal) -> DecisionResult:
     """Write-capable revalidation of a fenced row, carrying its locked marker state.
 
     It may persist an invalidation for drift, expiry or a missing quorum, so a caller
-    makes every structural refusal first. The legacy `revalidate` keeps its own copy of
-    the quorum tail for the outbox until that part moves onto the fence.
+    makes every structural refusal first.
     """
     scope, proposal, spec, decisions, state, _receipt = locked
     result = replace(_revalidate(scope, proposal, spec, decisions), state=state)
@@ -887,12 +825,13 @@ def _live_result(locked: LockedProposal) -> DecisionResult:
 
 
 @transaction.atomic
-def revalidate_command(
-    actor: User, proposal_id: UUID, *, expected_version: int | None = None
+def revalidate(
+    actor: User | None, proposal_id: UUID, *, expected_version: int | None = None
 ) -> DecisionResult:
-    """Revalidate for the card: fenced, carrying the locked marker state in its result.
+    """Rebuild on the fence, carrying the locked marker state in the result.
 
-    The outbox keeps the legacy `revalidate` until its own part moves it onto the fence.
+    `None` is the trusted system path's non-impersonating read, the one the outbox's
+    dispatch check takes.
     """
     return _live_result(
         _fenced_proposal(actor, proposal_id, expected_version, _may_revalidate)

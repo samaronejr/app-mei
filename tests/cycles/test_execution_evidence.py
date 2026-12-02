@@ -1,6 +1,7 @@
 """Execution-evidence integrity at the readers (22-05b1), the commands (22-05b2a), the
 predecessors, routes and send history of propose (22-05b2b), the executor (22-05b3a),
-and completion's receipt with the reopening's predecessor and siblings (22-05b3b).
+completion's receipt with the reopening's predecessor and siblings (22-05b3b), and the
+outbox's ordered pre-start refusals on the same fence (22-05b4).
 
 Each witness names its inventory row (`.evidence/AXRM-022-p05b-inventory-v2.md`, sha256
 8dbd6145...): typed stored selections and money, the whole-evidence waiver proof, the
@@ -43,6 +44,7 @@ from apps.cycles.completion_checks import completion_items
 from apps.cycles.completion_sources import source_subjects
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail
+from apps.cycles.effects import delivery as approved_delivery
 from apps.cycles.effects.build import initiation_capability
 from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import effects_started
@@ -61,7 +63,14 @@ from apps.cycles.models import (
     ServiceCycle,
 )
 from apps.cycles.services import approvals as approval_service
-from apps.cycles.services.approvals import _intent, approve, cancel, propose, reject
+from apps.cycles.services.approvals import (
+    _intent,
+    approve,
+    cancel,
+    propose,
+    reject,
+    revalidate,
+)
 from apps.cycles.services.bulk import preview_bulk
 from apps.cycles.services.completion import propose_reopen
 from apps.cycles.services.cycle import open_cycle, transition_cycle
@@ -71,6 +80,7 @@ from apps.cycles.tasks import run_bulk_operation
 from apps.delivery.contracts import Reply
 from apps.delivery.errors import IntentConflict
 from apps.delivery.models import MessageState, OutboundMessage
+from apps.delivery.policy import KINDS
 from apps.delivery.services import authorize_and_prepare, claim_batch, finalize
 from apps.tenants.models import Membership, TenantRole
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
@@ -101,8 +111,11 @@ from tests.cycles.test_execution_marker_kind import (
 )
 from tests.cycles.test_marker_states import (
     _bound_notice,
+    _dispatch_bad_then_good,
     _email_blob,
     _occupied,
+    _refused_then_identified,
+    _second_notice,
     _state,
     _waiver_blob,
     part_api,
@@ -153,6 +166,7 @@ def copy_row(  # noqa: PLR0913 - one override per stored field
     intent: str | None = None,
     state: str | None = None,
     payload: dict[str, object] | None = None,
+    drop: tuple[str, ...] = (),
 ) -> ActionProposal:
     """A new frozen row with the source's exact manifest (re-keyed), any input blob.
 
@@ -171,6 +185,8 @@ def copy_row(  # noqa: PLR0913 - one override per stored field
             data["action_kind"] = kind
         if payload is not None:
             data["payload"] = {**data["payload"], **payload}
+        for name in drop:
+            del data["payload"][name]
         body = canonicalize(data)
         return ActionProposal.objects.create(
             pk=pk,
@@ -651,7 +667,6 @@ def test_r6_the_occupied_notice_does_not_claim_a_prior_execution(
 # D1 (22-05b2a): the LOCKED row is classified before its strict decode.
 
 D1_COMMANDS = ["approve", "reject", "cancel", "revalidate", "execute"]
-SERVICE = "apps.cycles.services.approvals"
 
 
 def _d1_call(name: str, actor: User, row: ActionProposal) -> Callable[[], object]:
@@ -661,7 +676,7 @@ def _d1_call(name: str, actor: User, row: ActionProposal) -> Callable[[], object
             actor, row.pk, expected_version=row.version, reason="Não."
         ),
         "cancel": lambda: cancel(actor, row.pk, expected_version=row.version),
-        "revalidate": lambda: part_api(SERVICE, "revalidate_command")(actor, row.pk),
+        "revalidate": lambda: revalidate(actor, row.pk),
         "execute": lambda: execute(actor, row.pk, expected_version=row.version),
     }[name]
 
@@ -699,10 +714,9 @@ def test_d1_the_locked_classification_wins_over_a_malformed_input(
 def test_m7_an_occupied_approved_row_is_live_but_not_executable() -> None:
     setup, proposal = _occupied("m7-occupied")
     graph = setup.graph
-    revalidate_command = part_api(SERVICE, "revalidate_command")
     with tenant_context(graph.tenant.pk):
         approved = approve(graph.actor, proposal.pk, expected_version=1).proposal
-        result = revalidate_command(graph.actor, approved.pk)
+        result = revalidate(graph.actor, approved.pk)
     assert result.proposal.state == ProposalState.APPROVED
     assert (result.live, result.executable) == (True, False)
 
@@ -1081,35 +1095,6 @@ def test_s1_a_claimed_but_never_started_email_stays_cancellable(
     with tenant_context(graph.tenant.pk):
         result = cancel(graph.actor, executed.pk, expected_version=executed.version)
     assert result.proposal.state == ProposalState.CANCELLED
-
-
-def _second_notice(setup: ApprovalGraph) -> ActionProposal:
-    """Another notice of the same cycle, approved and queued."""
-    graph = setup.graph
-    cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
-    contact = ClientContact.objects.create(
-        tenant=graph.tenant,
-        client=graph.client,
-        name="Second recipient",
-        email="second@example.test",
-    )
-    second = propose(
-        graph.staff,
-        cycle.pk,
-        ProposalDraft(
-            ProposalInput(
-                action_kind=ActionKind.EMAIL_NOTICE,
-                step_key="notice-two",
-                recipient_ids=(contact.pk,),
-                subject="Segundo aviso",
-                body="Segundo aviso aprovado.",
-            ),
-            timezone.now() + timedelta(days=1),
-        ),
-        expected_version=cycle.version,
-    )
-    second = approve(graph.actor, second.pk, expected_version=second.version).proposal
-    return execute(graph.actor, second.pk, expected_version=second.version).proposal
 
 
 def test_s1_another_proposal_s_start_does_not_block_this_one(
@@ -1748,3 +1733,195 @@ def test_m14_a_valid_reopening_invalidates_a_mixed_supported_sibling() -> None:
     )
     assert isinstance(outcome, cycle_errors.MarkerConflict), outcome
     _no_dml(statements)
+
+
+# 22-05b4. The outbox reads its claim's target through the same fence, as the trusted
+# system path, and refuses each known defect with its own pre-start code before any
+# write-capable revalidation; the next good claim is still sent.
+
+
+def test_a1_the_system_path_skips_the_portfolio_check() -> None:
+    """Control: the system path reads as no one, so an unassigned initiator is moot."""
+    setup = approval_graph("a1-system-path")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        ClientAssignment.objects.filter(client=graph.client, user=graph.staff).delete()
+    outcome, _statements = _attempt(
+        graph.tenant.pk, lambda: revalidate(None, setup.proposal.pk)
+    )
+    assert not isinstance(outcome, Exception), outcome
+
+
+# R2: one ordered pre-start taxonomy on the locked claim target.
+
+TAXONOMY = {
+    "missing-proposal": "proposal_missing",
+    "missing-receipt": "execution_missing",
+    "unknown-kind": "proposal_integrity",
+    "contradictory": "proposal_integrity",
+    "corrupt": "proposal_integrity",
+    "negative-scale": "proposal_integrity",
+    # The commands' eager marker conflict must not change the outbox's code.
+    "conflict-plus-corrupt": "proposal_integrity",
+    "crossed-plus-conflict": "effect_kind_mismatch",
+    "occupied": "execution_conflict",
+    "publication-as-email": "effect_kind_mismatch",
+    "email-as-publication": "effect_kind_mismatch",
+}
+R2_MARKERS: dict[str, tuple[dict[str, object], ...]] = {
+    "conflict-plus-corrupt": ({"business_intent_key": OTHER_INTENT},),
+    "crossed-plus-conflict": ({}, {"business_intent_key": OTHER_INTENT}),
+    "negative-scale": ({},),
+    "publication-as-email": ({},),
+}
+
+
+def _r2_row(case: str, setup: ApprovalGraph) -> ActionProposal:
+    email = ProposalInput(
+        action_kind=ActionKind.EMAIL_NOTICE,
+        step_key=f"r2-{case}",
+        recipient_ids=(setup.contact.pk,),
+        subject="Aviso",
+        body="Corpo.",
+    )
+    money = (MoneyBinding(LINK, "valor_total", "BRL", -1, "ROUND_HALF_EVEN"),)
+    corrupt = RowShape(kind=ActionKind.EMAIL_NOTICE, blob=_email_blob(setup))
+    publication = RowShape(
+        kind=ActionKind.CLIENT_PUBLICATION,
+        spec=replace(email, action_kind=ActionKind.CLIENT_PUBLICATION),
+    )
+    shapes = {
+        "missing-receipt": RowShape(kind=ActionKind.EMAIL_NOTICE, spec=email),
+        "unknown-kind": RowShape(kind=ActionKind.EMAIL_NOTICE, spec=email),
+        "contradictory": RowShape(
+            kind=ActionKind.EMAIL_NOTICE,
+            blob={**email.as_data(), "action_kind": ActionKind.REQUEST_WAIVER},
+        ),
+        "corrupt": corrupt,
+        "conflict-plus-corrupt": corrupt,
+        "negative-scale": RowShape(
+            kind=ActionKind.EMAIL_NOTICE,
+            blob=dict(replace(email, money=money).as_data()),
+        ),
+        "publication-as-email": publication,
+        "crossed-plus-conflict": publication,
+    }
+    unknown = case == "unknown-kind"
+    row = stored_row(
+        setup.graph,
+        setup.cycle,
+        shapes[case],
+        ProposalState.CANCELLED if unknown else ProposalState.APPROVED,
+    )
+    if unknown:
+        row = copy_row(row, kind="retired_effect", state=ProposalState.APPROVED)
+    for changes in R2_MARKERS.get(case, ()):
+        marker(row, **changes)
+    return row
+
+
+def _target(
+    case: str, setup: ApprovalGraph, first: ActionProposal
+) -> tuple[dict[str, object], ActionProposal | None]:
+    if case == "missing-proposal":
+        return {"proposal_id": None}, None
+    if case == "email-as-publication":
+        return {"kind": "approved_publication_notice"}, first
+    if case == "occupied":
+        # The superseded revision: no marker of its own; the executed one holds its key.
+        assert first.previous_id is not None
+        with tenant_context(first.tenant_id):
+            superseded = ActionProposal.objects.get(pk=first.previous_id)
+        return {"proposal_id": superseded.pk}, superseded
+    row = _r2_row(case, setup)
+    return {"proposal_id": row.pk}, row
+
+
+@pytest.mark.parametrize("case", list(TAXONOMY))
+def test_r2_each_known_refusal_has_its_own_pre_start_code(
+    settings: SettingsWrapper, case: str
+) -> None:
+    dispatched = _dispatch_bad_then_good(
+        settings, f"r2-{case}", lambda setup, first: _target(case, setup, first)
+    )
+    _refused_then_identified(dispatched, TAXONOMY[case])
+
+
+# R3: damaged frozen wire is `frozen_mime_changed`, at the hooks and through the worker.
+
+WIRE: dict[str, tuple[dict[str, object], tuple[str, ...]]] = {
+    "bad-base64": ({"mime_base64": "!!not base64!!"}, ()),
+    "missing-from": ({}, ("from",)),
+    "non-text-from": ({"from": 7}, ()),
+}
+
+
+def _damaged(first: ActionProposal, case: str) -> ActionProposal:
+    payload, drop = WIRE[case]
+    return copy_row(first, state=ProposalState.APPROVED, payload=payload, drop=drop)
+
+
+@pytest.mark.parametrize("case", list(WIRE))
+def test_r3_the_prepare_hook_refuses_damaged_wire_with_one_code(case: str) -> None:
+    setup = reviewable(f"r3-direct-{case}")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        first = execute(
+            graph.actor, setup.proposal.pk, expected_version=setup.proposal.version
+        ).proposal
+        message = OutboundMessage.objects.get(proposal_id=first.pk)
+    message.proposal_id = _damaged(first, case).pk
+    outcome: object = None
+    with tenant_context(graph.tenant.pk):
+        try:
+            approved_delivery._prepare(message)
+        except Exception as error:  # noqa: BLE001 - the type and code are the assertion
+            outcome = error
+    assert isinstance(outcome, ValueError), outcome
+    assert str(outcome) == "frozen_mime_changed"
+
+
+def test_r3_damaged_wire_reaching_prepare_cancels_only_that_claim(
+    settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The validity hook is passed through so the claim really reaches prepare."""
+
+    def target(
+        _setup: ApprovalGraph, first: ActionProposal
+    ) -> tuple[dict[str, object], ActionProposal]:
+        with tenant_context(first.tenant_id):
+            bad = OutboundMessage.objects.get(proposal_id=first.pk)
+        definition = KINDS["approved_email"]
+        real = definition.still_valid
+
+        def passes_bad(message: OutboundMessage) -> tuple[bool, str]:
+            return (True, "") if message.pk == bad.pk else real(message)
+
+        monkeypatch.setitem(
+            KINDS, "approved_email", replace(definition, still_valid=passes_bad)
+        )
+        row = _damaged(first, "bad-base64")
+        return {"proposal_id": row.pk}, row
+
+    dispatched = _dispatch_bad_then_good(settings, "r3-worker", target)
+    _refused_then_identified(dispatched, "frozen_mime_changed")
+
+
+def test_r3_damaged_wire_is_refused_by_the_validity_hook_before_revalidation(
+    settings: SettingsWrapper,
+) -> None:
+    """An exactly executed row meets the hook's own wire check: nothing invalidates it.
+
+    The hook refuses before the write-capable revalidation, which would record the
+    damaged frozen bytes as drift.
+    """
+
+    def target(
+        _setup: ApprovalGraph, first: ActionProposal
+    ) -> tuple[dict[str, object], ActionProposal]:
+        row = _damaged(first, "bad-base64")
+        marker(row)
+        return {"proposal_id": row.pk}, row
+
+    dispatched = _dispatch_bad_then_good(settings, "r3-hook", target)
+    _refused_then_identified(dispatched, "frozen_mime_changed")

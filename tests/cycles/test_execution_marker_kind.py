@@ -7,7 +7,8 @@ revision, digest, intent and kind. A conflicting marker is neither proof of exec
 nor permission to run the effect again. 22-05b3a gives the executor the same rule: it
 refuses a conflicting marker before any write and replays only an exact one. 22-05b3b
 gives it to completion: only the stored row's own exact receipt is consumed, and a
-reopening invalidates every proposal without one.
+reopening invalidates every proposal without one. 22-05b4 gives it to the outbox: a
+claim is sent only under its proposal's exact marker.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from django.core import mail
 from django.db import connection, transaction
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
@@ -29,10 +31,11 @@ from apps.cycles.completion_checks import completion_items
 from apps.cycles.completion_records import CompletionGeneration
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail
-from apps.cycles.effects.executors import ExecutionResult, execute
+from apps.cycles.effects.executors import ExecutionResult, _queue, execute
 from apps.cycles.effects.guards import actions_terminal, effects_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.stored import stored_input
 from apps.cycles.errors import MarkerConflict, ProposalIntegrityError
 from apps.cycles.models import (
     ActionExecution,
@@ -53,7 +56,9 @@ from apps.cycles.services.completion import (
 )
 from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.requests import waive_request
-from apps.delivery.models import OutboundMessage
+from apps.delivery import gateway
+from apps.delivery.models import MessageState, OutboundMessage
+from apps.delivery.services import claim_batch
 from apps.tenants.models import Membership, TenantRole
 from tests.browser.harness import mfa_session_cookie
 from tests.cycles.completion_fixtures import (
@@ -340,8 +345,8 @@ def test_a_withdrawal_is_rebuilt_as_applied_only_from_its_exact_marker(
 ) -> None:
     """Only this proposal's exact marker re-proves the already withdrawn target.
 
-    A wrong-kind receipt is not proof, so the withdrawal is not executable. (Refusing
-    that conflict before any write is the commands' fence, a later part.)
+    A wrong-kind receipt is not proof but a conflict, which even the trusted system
+    path's revalidation refuses before any write.
     """
     world = publication_graph(f"marker-withdrawal-{exact}")
     proposal = _withdrawal(world)
@@ -353,8 +358,17 @@ def test_a_withdrawal_is_rebuilt_as_applied_only_from_its_exact_marker(
             version=target.version + 1,
         )
     marker(proposal, **({} if exact else {"action_kind": ActionKind.EMAIL_NOTICE}))
-    with tenant_context(world.graph.tenant.pk):
-        assert revalidate(None, proposal.pk).executable is exact
+    if exact:
+        with tenant_context(world.graph.tenant.pk):
+            assert revalidate(None, proposal.pk).executable
+        return
+    before = _markers(proposal)
+    outcome, statements = _attempt(
+        world.graph.tenant.pk, lambda: revalidate(None, proposal.pk)
+    )
+    assert isinstance(outcome, MarkerConflict), outcome
+    _no_dml(statements)
+    assert _markers(proposal) == before
 
 
 def _markers(proposal: ActionProposal) -> list[tuple[object, ...]]:
@@ -548,3 +562,32 @@ def test_reopening_invalidates_every_proposal_without_an_exact_marker(
         assert execute(reviewer, decided.pk, expected_version=decided.version).executed
         state = ActionProposal.objects.get(pk=sibling.pk).state
     assert (state == ProposalState.INVALIDATED) is not exact
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["wrong-kind", "exact"])
+def test_delivery_sends_only_under_an_exact_marker(
+    settings: SettingsWrapper, exact: bool
+) -> None:
+    settings.DELIVERY_PAUSED = False
+    setup = reviewable(f"marker-delivery-{exact}")
+    proposal = setup.proposal
+    tenant = setup.graph.tenant.pk
+    marker(proposal, **({} if exact else {"action_kind": wrong_kind(proposal)}))
+    with tenant_context(tenant), transaction.atomic():
+        _queue(proposal, setup.graph.actor, stored_input(proposal))
+    mail.outbox.clear()
+    claims = claim_batch(tenant)
+    assert len(claims) == 1
+    gateway.send(claims[0])
+    with tenant_context(tenant):
+        message = OutboundMessage.objects.get(pk=claims[0].message_id)
+    if exact:
+        assert len(mail.outbox) == 1
+        assert message.send_started_at is not None
+    else:
+        assert mail.outbox == []
+        assert message.send_started_at is None
+        assert (message.state, message.last_error_code) == (
+            MessageState.CANCELLED,
+            "execution_conflict",
+        )
