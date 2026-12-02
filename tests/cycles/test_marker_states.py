@@ -4,7 +4,8 @@ AXRM-022 22-05b1. Every marker is compared with the TARGET proposal: CONFLICT wh
 marker attached to it disagrees with it (this takes precedence, even beside an exact
 marker); EXACT when one agrees; OCCUPIED when none is attached but one holds its
 (tenant, client, business intent); otherwise ABSENT. Reviewer rulings 1-3 (2026-11-27)
-fix what each state permits: 22-05b1 covers the readers, 22-05b2a the human commands.
+fix what each state permits: 22-05b1 covers the readers, 22-05b2a the human commands,
+22-05b2b the predecessor and send-history checks of revision, withdrawal and reopening.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import actions_terminal, effects_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.effects.stored import INTEGRITY_MESSAGE
 from apps.cycles.index_projection import collect_index
 from apps.cycles.models import (
     ActionExecution,
@@ -52,7 +54,13 @@ from apps.cycles.models import (
     ServiceCycle,
 )
 from apps.cycles.models import Exception as CycleException
-from apps.cycles.services.approvals import approve, cancel, propose, reject
+from apps.cycles.services.approvals import (
+    CONFLICT_MESSAGE,
+    approve,
+    cancel,
+    propose,
+    reject,
+)
 from apps.cycles.services.bulk import preview_bulk
 from apps.cycles.services.cycle import open_cycle, transition_cycle
 from apps.cycles.services.proposed_transitions import propose_waiver
@@ -83,6 +91,7 @@ from tests.integrations.ciencia_storage_rows import (
     waiver_inputs,
 )
 from tests.portal.request_fixtures import portal_setup
+from tests.ui.refusal_contract import assert_readable_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -264,7 +273,7 @@ def test_one_classification_decides_every_reader(history: str) -> None:
 # A conflict is refused by every human command, under the locks, with no DML.
 
 CONFLICTS = ["lone-wrong", "mixed", "email-other-key"]
-AWAITING_COMMANDS = ["approve", "reject", "cancel", "revalidate-actor"]
+AWAITING_COMMANDS = ["approve", "reject", "cancel", "revalidate-actor", "supersede"]
 SERVICE = "apps.cycles.services.approvals"
 
 
@@ -276,6 +285,15 @@ def _conflict(history: str, proposal: ActionProposal) -> None:
         marker(proposal, business_intent_key=OTHER_INTENT)
     else:
         marker(proposal, business_intent_key=OTHER_INTENT)
+
+
+def _revision(setup: ApprovalGraph, previous: ActionProposal) -> ProposalDraft:
+    return ProposalDraft(
+        ProposalInput.from_data(previous.input_spec),
+        previous.expires_at,
+        previous_id=previous.pk,
+        previous_version=previous.version,
+    )
 
 
 @pytest.mark.parametrize("history", CONFLICTS)
@@ -298,6 +316,12 @@ def test_a_conflicted_proposal_refuses_every_command_without_writing(
         "cancel": lambda: cancel(graph.staff, proposal.pk, expected_version=version),
         "revalidate-actor": lambda: part_api(SERVICE, "revalidate_command")(
             graph.actor, proposal.pk
+        ),
+        "supersede": lambda: propose(
+            graph.staff,
+            setup.cycle.pk,
+            _revision(setup, proposal),
+            expected_version=ServiceCycle.objects.get(pk=setup.cycle.pk).version,
         ),
     }
     outcome, statements = _attempt(tenant, calls[command])
@@ -468,7 +492,7 @@ def test_the_card_keeps_an_occupied_proposal_decidable_but_not_executable(
     assert "data-marker-conflict" not in page
 
 
-@pytest.mark.parametrize("command", ["approve", "reject", "cancel"])
+@pytest.mark.parametrize("command", ["approve", "reject", "cancel", "revise"])
 def test_an_occupied_proposal_keeps_its_decisions(command: str) -> None:
     """Control: an intent held by another revision blocks execution, not decisions."""
     setup, proposal = _occupied(f"occupied-{command}")
@@ -482,9 +506,61 @@ def test_an_occupied_proposal_keeps_its_decisions(command: str) -> None:
                 graph.actor, proposal.pk, expected_version=1, reason="Não."
             ).proposal
             assert result.state == ProposalState.REJECTED
-        else:
+        elif command == "cancel":
             result = cancel(graph.staff, proposal.pk, expected_version=1).proposal
             assert result.state == ProposalState.CANCELLED
+        else:
+            cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+            revised = propose(
+                graph.staff,
+                cycle.pk,
+                _revision(setup, proposal),
+                expected_version=cycle.version,
+            )
+            assert revised.revision == proposal.revision + 1
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["before-smtp", "send-started"])
+def test_an_exact_queued_email_is_cancelled_only_before_its_send_starts(
+    started: bool,
+) -> None:
+    setup = reviewable(f"exact-email-cancel-{started}")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        executed = execute(
+            graph.actor, setup.proposal.pk, expected_version=setup.proposal.version
+        ).proposal
+        if started:
+            OutboundMessage.objects.filter(proposal_id=executed.pk).update(
+                send_started_at=timezone.now()
+            )
+        # An exact queued email is no started effect until its send starts (ruling 3).
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        assert effects_started(cycle) is started
+        outcome: object
+        try:
+            outcome = cancel(
+                graph.actor, executed.pk, expected_version=executed.version
+            )
+        except cycle_errors.IllegalTransition as error:
+            outcome = error
+    if started:
+        assert isinstance(outcome, cycle_errors.IllegalTransition), outcome
+    else:
+        assert not isinstance(outcome, cycle_errors.IllegalTransition), outcome
+        assert outcome.proposal.state == ProposalState.CANCELLED
+
+
+def test_an_exact_waiver_cannot_be_cancelled(world: StorageWorld) -> None:
+    proposal = legacy_proposal(world)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        approved = approve(graph.actor, proposal.pk, expected_version=1).proposal
+        executed = execute(
+            graph.staff, approved.pk, expected_version=approved.version
+        ).proposal
+        with pytest.raises(cycle_errors.IllegalTransition):
+            cancel(graph.staff, executed.pk, expected_version=executed.version)
 
 
 def test_a_waiver_receipt_executed_after_its_approval_expired_proves_nothing(
@@ -645,6 +721,26 @@ def test_cycle_cancellation_is_blocked_only_by_proved_history(
         assert after == CycleState.CANCELLED
 
 
+def test_cycle_cancellation_is_blocked_by_a_real_send_start() -> None:
+    setup = reviewable("cancel-after-send")
+    graph = setup.graph
+    with tenant_context(graph.tenant.pk):
+        execute(graph.actor, setup.proposal.pk, expected_version=setup.proposal.version)
+        OutboundMessage.objects.filter(proposal_id=setup.proposal.pk).update(
+            send_started_at=timezone.now()
+        )
+        cycle = ServiceCycle.objects.get(pk=setup.cycle.pk)
+        assert effects_started(cycle) is True
+        with pytest.raises(cycle_errors.IllegalTransition):
+            transition_cycle(
+                graph.actor,
+                cycle.pk,
+                CycleState.CANCELLED,
+                expected_version=cycle.version,
+                reason="Cancelado pelo escritório.",
+            )
+
+
 def _blocked(cycle: ServiceCycle) -> set[str]:
     return {item.key for item in completion_items(cycle) if item.code == "requests"}
 
@@ -764,4 +860,50 @@ def test_a_stored_input_that_contradicts_its_row_is_an_integrity_refusal(
     outcome, statements = _attempt(world.tenant_id, calls[command])
     assert isinstance(outcome, cycle_errors.ProposalIntegrityError), outcome
     _no_dml(statements)
+    assert _state(world.tenant_id, row) == before
+
+
+REVISION_REFUSALS = {
+    "invalid-id": "Identificador de versão inválido.",
+    "truncated-body": INTEGRITY_MESSAGE,
+    "conflict": CONFLICT_MESSAGE,
+}
+
+
+@pytest.mark.parametrize("predecessor", list(REVISION_REFUSALS))
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_the_revision_route_refuses_a_broken_or_conflicted_predecessor(
+    settings: SettingsWrapper, world: StorageWorld, predecessor: str, method: str
+) -> None:
+    """The shared refusal page with its way back; nothing is copied or written."""
+    settings.ALLOWED_HOSTS = [".localhost", "localhost"]
+    if predecessor == "truncated-body":
+        row = fiscal_proposal(
+            world,
+            blob=_waiver_blob(world, "truncated-body"),
+            kind=ActionKind.REQUEST_WAIVER,
+        )
+    else:
+        row = legacy_proposal(world)
+        if predecessor == "conflict":
+            marker(row, business_intent_key=OTHER_INTENT)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        cycle = ServiceCycle.objects.get(pk=row.cycle_id)
+    before = _state(world.tenant_id, row)
+    named = "nao-e-uma-versao" if predecessor == "invalid-id" else row.pk
+    url = reverse("proposal-create", args=[cycle.pk]) + f"?revisao_de={named}"
+    session = _session_for(graph.staff, f"{graph.tenant.slug}.localhost")
+    session.raise_request_exception = False
+    response = (
+        session.get(url)
+        if method == "get"
+        else session.post(url, {"expected_version": cycle.version})
+    )
+    assert_readable_refusal(
+        response,
+        status=422,
+        reason=REVISION_REFUSALS[predecessor],
+        back=reverse("cycle-detail", args=[cycle.pk]),
+    )
     assert _state(world.tenant_id, row) == before
