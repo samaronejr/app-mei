@@ -1,10 +1,12 @@
-"""The default suite runs as two parallel CI jobs that together select every test.
+"""The default suite runs as three parallel CI jobs that select every test once.
 
 AXRM-003 split the single `test` job (65m51s of its 75-minute ceiling) by directory:
-`test` runs tests/cycles, tests/delivery and tests/integrations plus the isolation and
-CNPJ steps; `test-rest` ignores exactly those directories. These tests keep the two
-selections complementary, keep the guard steps identical in both jobs, keep both
-required before a deploy, and pin both jobs to one ceiling, `CEILING_MINUTES`.
+`test` runs tests/cycles, tests/delivery and tests/integrations; `test-rest` ignores
+exactly those directories. AXRM-022 22-06 then moved the isolation suite and the CNPJ
+pack into `test-isolation` (`test` took 92 minutes on #170, run 46950597537), and
+`test-rest` ignores those too. These tests keep the selections complementary, keep the
+guard steps identical in all three jobs, keep all three required before a deploy, and
+pin them to one ceiling, `CEILING_MINUTES`.
 """
 
 import shlex
@@ -19,9 +21,16 @@ CI_WORKFLOW: Final = PROJECT_ROOT / ".github" / "workflows" / "ci.yml"
 
 GROUP_JOB: Final = "test"
 REST_JOB: Final = "test-rest"
+ISOLATION_JOB: Final = "test-isolation"
 # Branch protection on main requires this exact check context.
 GROUP_JOB_NAME: Final = "Lint, types, migrations, tests, isolation"
 GROUP_PATHS: Final = ("tests/cycles", "tests/delivery", "tests/integrations")
+ISOLATION_STEP: Final = "Isolation suite"
+CNPJ_STEP: Final = "CNPJ alfanumerico regression pack"
+ISOLATION_PATHS: Final = (
+    "tests/isolation",
+    "tests/regression/test_cnpj_alfanumerico.py",
+)
 GUARD_STEPS: Final = (
     "Checkout",
     "Assert checked-out source identity",
@@ -60,8 +69,18 @@ def suite_arguments(job: dict[str, Any]) -> list[str]:
     return tokens[3:]
 
 
+def isolation_paths(job: dict[str, Any]) -> list[str]:
+    """The paths the isolation job's two pytest steps select, in step order."""
+    paths: list[str] = []
+    for name in (ISOLATION_STEP, CNPJ_STEP):
+        tokens = shlex.split(step(job, name)["run"])
+        assert tokens[:3] == ["uv", "run", "pytest"], tokens
+        paths += [a.rstrip("/") for a in tokens[3:] if a.startswith("tests/")]
+    return paths
+
+
 def selection_problems(workflow: dict[Any, Any]) -> list[str]:
-    """Return why the two suite steps would not select the whole suite exactly once."""
+    """Return why the suite steps would not select the whole suite exactly once."""
     group = suite_arguments(workflow["jobs"][GROUP_JOB])
     rest = suite_arguments(workflow["jobs"][REST_JOB])
     # Paths are the positionals before the first option; option values follow it.
@@ -72,8 +91,15 @@ def selection_problems(workflow: dict[Any, Any]) -> list[str]:
     problems = []
     if tuple(group_paths) != GROUP_PATHS:
         problems.append(f"{GROUP_JOB} selects {group_paths}, not {list(GROUP_PATHS)}")
-    if sorted(ignored) != sorted(group_paths):
-        problems.append(f"{REST_JOB} ignores {ignored}, not {group_paths}")
+    isolated = isolation_paths(workflow["jobs"][ISOLATION_JOB])
+    if isolated != list(ISOLATION_PATHS):
+        problems.append(
+            f"{ISOLATION_JOB} selects {isolated}, not {list(ISOLATION_PATHS)}"
+        )
+    if sorted(ignored) != sorted([*group_paths, *isolated]):
+        problems.append(
+            f"{REST_JOB} ignores {ignored}, not {[*group_paths, *isolated]}"
+        )
     if rest and not rest[0].startswith("-"):
         problems.append(f"{REST_JOB} names paths, so it would narrow testpaths")
     if group_flags != rest_flags:
@@ -91,10 +117,12 @@ def test_pull_requests_to_stacked_branches_run_ci() -> None:
     assert branches == ["main", "axr1/**", "axrm/**"]
 
 
-def test_the_two_suite_steps_select_the_whole_suite_exactly_once() -> None:
+def test_the_suite_steps_select_the_whole_suite_exactly_once() -> None:
     assert selection_problems(load_workflow()) == []
     for path in GROUP_PATHS:
         assert (PROJECT_ROOT / path / "__init__.py").is_file(), path
+    for path in ISOLATION_PATHS:
+        assert (PROJECT_ROOT / path).exists(), path
 
 
 @pytest.mark.parametrize(
@@ -103,8 +131,16 @@ def test_the_two_suite_steps_select_the_whole_suite_exactly_once() -> None:
         (REST_JOB, "--ignore=tests/integrations ", ""),
         (GROUP_JOB, "tests/delivery tests/integrations", "tests/delivery"),
         (REST_JOB, "--dist loadfile", "--dist load"),
+        (REST_JOB, "--ignore=tests/isolation", ""),
+        (REST_JOB, "--ignore=tests/regression/test_cnpj_alfanumerico.py", ""),
     ],
-    ids=["rest-runs-a-group-directory", "group-drops-a-directory", "dist-mode-drift"],
+    ids=[
+        "rest-runs-a-group-directory",
+        "group-drops-a-directory",
+        "dist-mode-drift",
+        "rest-reruns-isolation",
+        "rest-reruns-cnpj",
+    ],
 )
 def test_the_selection_guard_fires_on_drift(job: str, old: str, new: str) -> None:
     workflow = load_workflow()
@@ -115,38 +151,44 @@ def test_the_selection_guard_fires_on_drift(job: str, old: str, new: str) -> Non
     assert selection_problems(workflow) != []
 
 
-def test_both_jobs_share_services_env_and_guard_steps() -> None:
+@pytest.mark.parametrize("job", [REST_JOB, ISOLATION_JOB])
+def test_every_test_job_shares_services_env_and_guard_steps(job: str) -> None:
     jobs = load_workflow()["jobs"]
-    group, rest = jobs[GROUP_JOB], jobs[REST_JOB]
+    group, other = jobs[GROUP_JOB], jobs[job]
 
     assert group["name"] == GROUP_JOB_NAME
-    assert rest["services"] == group["services"]
-    assert rest["env"] == group["env"]
-    assert rest["runs-on"] == group["runs-on"]
+    assert other["services"] == group["services"]
+    assert other["env"] == group["env"]
+    assert other["runs-on"] == group["runs-on"]
     for name in GUARD_STEPS:
-        assert step(rest, name) == step(group, name), name
+        assert step(other, name) == step(group, name), name
 
 
-def test_isolation_and_cnpj_steps_stay_in_the_group_job() -> None:
+def test_isolation_and_cnpj_steps_live_only_in_the_isolation_job() -> None:
     jobs = load_workflow()["jobs"]
 
-    isolation = step(jobs[GROUP_JOB], "Isolation suite")["run"]
+    isolation = step(jobs[ISOLATION_JOB], ISOLATION_STEP)["run"]
     assert isolation == "uv run pytest tests/isolation/ -v -n auto --dist loadfile"
-    step(jobs[GROUP_JOB], "CNPJ alfanumerico regression pack")
-    assert "Isolation suite" not in [s.get("name") for s in jobs[REST_JOB]["steps"]]
+    cnpj = step(jobs[ISOLATION_JOB], CNPJ_STEP)["run"]
+    assert cnpj == "uv run pytest tests/regression/test_cnpj_alfanumerico.py -v"
+    for job in (GROUP_JOB, REST_JOB):
+        names = [s.get("name") for s in jobs[job]["steps"]]
+        assert ISOLATION_STEP not in names, job
+        assert CNPJ_STEP not in names, job
 
 
-def test_both_jobs_gate_the_deploy_under_the_unchanged_ceiling() -> None:
+def test_every_test_job_gates_the_deploy_under_the_unchanged_ceiling() -> None:
     jobs = load_workflow()["jobs"]
 
     assert set(jobs["deploy-pilot"]["needs"]) == {
         GROUP_JOB,
         REST_JOB,
+        ISOLATION_JOB,
         "container-smoke",
         "browser",
     }
-    assert jobs[GROUP_JOB]["timeout-minutes"] == CEILING_MINUTES
-    assert jobs[REST_JOB]["timeout-minutes"] == CEILING_MINUTES
+    for job in (GROUP_JOB, REST_JOB, ISOLATION_JOB):
+        assert jobs[job]["timeout-minutes"] == CEILING_MINUTES, job
 
 
 def test_timing_budgets_run_once_and_never_under_coverage() -> None:
