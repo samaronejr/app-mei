@@ -317,8 +317,13 @@ def test_replay_still_applies_what_the_database_lacks(
 def test_the_check_rejects_each_counterfactual_of_a_real_trace(
     world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
 ) -> None:
-    # Given a real receipt trace: a 401, a retry refused as moved, a redelivery,
-    # and a real SITFIS continuation queued with its kwargs and ETA (:698).
+    # Given the SITFIS task as an undone patch of its `apply_async` leaves it, and
+    # a real receipt trace: a 401, a retry refused as moved, a redelivery, and a
+    # real SITFIS continuation queued with its kwargs and ETA (:698).
+    task = sitfis_tasks.advance_situation_report_task
+    with pytest.MonkeyPatch.context() as earlier:
+        earlier.setattr(task, "apply_async", None)
+    monkeypatch.setitem(vars(task), "apply_async", vars(task).pop("apply_async"))
     _refuse_the_retry(monkeypatch, settings, "moved")
     recorder, emit = _receipt(world, monkeypatch)
     recorder.run("emit", emit)
@@ -332,7 +337,7 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
     send = next(i for i, snap in enumerate(trace) if snap.kind == "send")
     entry = next(i for i, s in enumerate(trace) if s.label == "call_protocol.claim")
     [(name, args, kwargs, eta, countdown)] = queued = trace[third].queued
-    assert name == sitfis_tasks.advance_situation_report_task.name
+    assert name == task.name
     assert (args, kwargs, countdown) == ((tenant, report), {"failures": 1}, None)
     assert isinstance(eta, datetime)
     assert before + timedelta(minutes=1) <= eta <= timezone.now() + timedelta(minutes=1)

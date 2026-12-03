@@ -126,7 +126,8 @@ class Recorder:
             )
 
         self.monkeypatch.setattr(transport, "open_wire", open_wire)
-        self.monkeypatch.setattr(Task, "apply_async", apply_async)
+        # A property: no instance attribute an undone task patch left can shadow it.
+        self.monkeypatch.setattr(Task, "apply_async", property(apply_async.__get__))
         self.capture("seed", "seed")
 
     def _claim(self, site: str, real: Callable[..., object]) -> Callable[..., object]:
