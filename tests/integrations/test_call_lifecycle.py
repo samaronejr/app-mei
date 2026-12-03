@@ -455,7 +455,7 @@ CUTS: Final = {
     "restored-403-after-a-decision": "B",  # C2
     "renewal-401": "C",  # C5
     "termo-uncertain-item": "C",  # C6
-    "claim-contention": "D-i-2",  # the protocol's claim cells (K1's modes: D-i-1b)
+    "claim-contention": "D-ii",  # the guide's client lock (K6), SITFIS's report (K7)
     "settlement-contention": "D-ii",  # consumer settlement (K6-K10)
     "lease-expiry": "E",  # C8, with every cut down to scanner-off
     "busy": "E",
@@ -468,14 +468,12 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"B", "C", "D-i-2", "D-ii", "E", "F", "G"})
+LATER: Final = frozenset({"B", "C", "D-ii", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "receipt"): test_a_receipt_refused_after_its_401_survives_the_replay,
     ("restore", "guide"): test_a_guide_finished_after_its_401_survives_the_replay,
     ("restore", "termo"): test_a_termo_refused_after_its_401_survives_the_replay,
-    ("claim-contention", "guide"): "D-ii",  # guide_admission's client lock (K6)
-    ("claim-contention", "sitfis"): "D-ii",  # the report lock (K7)
-    **modes.CELLS,  # D-i-1: the controls' modes (K1), the finalizers' (K2, K3)
+    **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     ("lease-expiry", "termo"): "C",  # C6 (i)
     **{("renewal-401", c): "N/A: only SP-TERMO renews a termo" for c in CLIENTS},
     **{("termo-uncertain-item", c): "N/A: a firm submission's item" for c in CLIENTS},
