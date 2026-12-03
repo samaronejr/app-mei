@@ -8,6 +8,7 @@ code (scan unavailable, divergent document). Codes are opted in here. A new
 registration is never waivable until this list names it.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from typing import Final
@@ -51,6 +52,7 @@ class ExceptionReason:
     client_visible: bool = False
     label: str = ""
     client_message: str = ""
+    validate_resolution: Callable[[CycleException], None] | None = None
 
     def __post_init__(self) -> None:
         """Refuse a client-visible reason without the sentence the client reads."""
@@ -265,6 +267,13 @@ def transition_exception(
         if len(note) > NOTE_MAX_LENGTH:
             msg = "Use no máximo 2.000 caracteres."
             raise ValidationError(msg)
+        reason = reason_for(problem.reason_code)
+        if (
+            to_state == ExceptionState.RESOLVED
+            and reason is not None
+            and reason.validate_resolution is not None
+        ):
+            reason.validate_resolution(problem)
         previous = problem.state
         problem.state = to_state
         problem.version += 1
