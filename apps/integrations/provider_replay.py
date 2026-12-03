@@ -249,7 +249,7 @@ def _restore_firm(records: list[FirmJournalRecord]) -> int:
     first = attempts[0]
     # PLATFORM_QUERY_OK: lock exactly the journaled tenant, as dispatch does.
     Tenant.objects.select_for_update(no_key=True).get(pk=first.tenant_id)
-    provider = ProviderConnection.objects.select_for_update().get(
+    provider = ProviderConnection.objects.select_for_update(no_key=True).get(
         pk=first.connection_id
     )
     authorization = FirmAuthorization.objects.get(pk=first.authorization_id)

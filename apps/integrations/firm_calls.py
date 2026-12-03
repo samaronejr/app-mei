@@ -34,7 +34,7 @@ from apps.integrations.call_models import (
     FirmProviderCall,
     FirmProviderCallAttempt,
 )
-from apps.integrations.call_state import current_epoch
+from apps.integrations.call_state import current_epoch, share_controls
 from apps.integrations.journal_schema import FirmJournalRecord
 from apps.integrations.models import FirmAuthorization, ProviderConnection
 from apps.integrations.operator_alerts import serpro_held
@@ -116,7 +116,9 @@ def _lock(tenant_id: UUID, connection_id: UUID) -> tuple[Tenant, ProviderConnect
     """Lock the tenant entitlement, then the connection (the client-call order)."""
     # PLATFORM_QUERY_OK: lock exactly the explicit tenant's feature entitlement.
     tenant = Tenant.objects.select_for_update(no_key=True).get(pk=tenant_id)
-    connection = ProviderConnection.objects.select_for_update().get(pk=connection_id)
+    connection = ProviderConnection.objects.select_for_update(no_key=True).get(
+        pk=connection_id
+    )
     return tenant, connection
 
 
@@ -351,6 +353,10 @@ def firm_finalize(ticket: FirmClaim, result: CallResult) -> bool:
     """Monotonic fenced finalize; stale or late replies stay append-only receipts."""
     assert_no_transaction()
     with tenant_context(ticket.tenant_id):
+        connection_id = FirmProviderCall.objects.values_list(
+            "connection_id", flat=True
+        ).get(pk=ticket.call_id)
+        share_controls(ticket.tenant_id, connection_id, None)
         call = FirmProviderCall.objects.select_for_update().get(pk=ticket.call_id)
         now = timezone.now()
         current = (

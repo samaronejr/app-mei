@@ -38,23 +38,34 @@ def current_epoch() -> int:
 
 
 def lock_controls(tenant_id: UUID, link_id: UUID) -> tuple[Tenant, ClientProviderLink]:
-    """Use one lock order for reservation, claims and dispatch-start commits."""
+    """Take the controls for reservation, claims and dispatch-start commits.
+
+    One order for every caller (AXRM-045, review :2145): tenant, connection, link,
+    call rows, the consumer's report or query, client, work rows, firm issue,
+    platform hold, the budget last, then uncertainty issues. Budget alerts and
+    daily guide settlements run after commit. The controls are foreign-key parents
+    that act as mutexes, so they are locked FOR NO KEY UPDATE: a child insert's
+    KEY SHARE never waits on them. The finalizers take them FOR SHARE.
+    """
     # PLATFORM_QUERY_OK: lock exactly the explicit tenant's feature entitlement.
     # Existing link writers append audit rows whose tenant FK needs KEY SHARE.
     tenant = Tenant.objects.select_for_update(no_key=True).get(pk=tenant_id)
     connection_id = ClientProviderLink.objects.values_list(
         "connection_id", flat=True
     ).get(pk=link_id)
-    provider = ProviderConnection.objects.select_for_update().get(pk=connection_id)
-    link = ClientProviderLink.objects.select_for_update().get(pk=link_id)
+    provider = ProviderConnection.objects.select_for_update(no_key=True).get(
+        pk=connection_id
+    )
+    link = ClientProviderLink.objects.select_for_update(no_key=True).get(pk=link_id)
     link.connection = provider
     return tenant, link
 
 
-def share_controls(tenant_id: UUID, connection_id: UUID, link_id: UUID) -> None:
+def share_controls(tenant_id: UUID, connection_id: UUID, link_id: UUID | None) -> None:
     """Take the controls FOR SHARE, in `lock_controls`' order (review :2145).
 
     SHARE waits for the firm's admissions but never for another finalization.
+    A firm call has no link.
     """
     with connection.cursor() as cursor:
         # PLATFORM_QUERY_OK: share exactly the explicit tenant's entitlement row.
@@ -65,10 +76,11 @@ def share_controls(tenant_id: UUID, connection_id: UUID, link_id: UUID) -> None:
             "SELECT 1 FROM integrations_providerconnection WHERE id = %s FOR SHARE",
             [connection_id],
         )
-        cursor.execute(
-            "SELECT 1 FROM integrations_clientproviderlink WHERE id = %s FOR SHARE",
-            [link_id],
-        )
+        if link_id is not None:
+            cursor.execute(
+                "SELECT 1 FROM integrations_clientproviderlink WHERE id = %s FOR SHARE",
+                [link_id],
+            )
 
 
 def admit(call: ProviderCall, tenant: Tenant, operation: Operation) -> None:
