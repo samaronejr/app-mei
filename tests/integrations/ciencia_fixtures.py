@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
     from apps.accounts.models import User
+    from apps.integrations.ciencia_models import CienciaRecord
     from tests.cycles.cycle_fixtures import CycleSetup
 
 FOLLOW_UP = "manifestacao_conclusiva_pendente"
@@ -274,7 +275,37 @@ class CienciaWorld:
         version: int,
         actor: User | None = None,
     ) -> object:
-        """Resolve key `index` through the service: its result or its refusal.
+        """Resolve key `index` through the service: its result or its refusal."""
+        return self.quietly(
+            lambda: resolution().resolve_entry(
+                actor or self.graph.actor,
+                proposal.pk,
+                key(index),
+                expected_version=version,
+                resolution=evidence,
+            )
+        )
+
+    def resolve_record(
+        self,
+        record: CienciaRecord,
+        evidence: dict[str, str],
+        *,
+        version: int,
+        actor: User | None = None,
+    ) -> object:
+        """Resolve one owned key by its record, cycle or no cycle (22-09b)."""
+        return self.quietly(
+            lambda: resolution().resolve_record(
+                actor or self.graph.actor,
+                record.pk,
+                expected_version=version,
+                resolution=evidence,
+            )
+        )
+
+    def quietly(self, command: Callable[[], object]) -> object:
+        """Run one resolution command: its result or its refusal.
 
         Never a provider write (P2): the command adds no call, attempt or barrier,
         and no request reaches a fake Focus opened around it.
@@ -285,15 +316,7 @@ class CienciaWorld:
             override_settings(FOCUS_FAKE_ORIGIN=fake.origin),
             tenant_context(self.tenant_id),
         ):
-            result = outcome(
-                lambda: resolution().resolve_entry(
-                    actor or self.graph.actor,
-                    proposal.pk,
-                    key(index),
-                    expected_version=version,
-                    resolution=evidence,
-                )
-            )
+            result = outcome(command)
         assert (fake.requests, self.provider_rows()) == ([], before)
         return result
 
