@@ -26,6 +26,7 @@ class IntegrationsConfig(AppConfig):
             REASONS as BUDGET_REASONS,
         )
         from apps.integrations.checks import check_provider_settings  # noqa: PLC0415
+        from apps.integrations.focus import ciencia_work  # noqa: PLC0415
         from apps.integrations.focus.capture import (  # noqa: PLC0415
             FAILURE_REASON,
         )
@@ -57,6 +58,7 @@ class IntegrationsConfig(AppConfig):
         from apps.integrations.serpro.work import (  # noqa: PLC0415
             evaluate_termo_conditions,
         )
+        from apps.obligations.fiscal_ingest import HEAD_OBSERVERS  # noqa: PLC0415
 
         register(check_provider_settings)
         reasons = (
@@ -79,6 +81,8 @@ class IntegrationsConfig(AppConfig):
         )
         register_serpro_operations()
         register_focus_operations()
+        register_exception_reason(ciencia_work.FOLLOW_UP, ciencia_work.REASON)
+        HEAD_OBSERVERS["ciencia"] = ciencia_work.refresh_fiscal_dates
         # Registers the `pagtoweb` qualification scenario (todo 13's extension point).
         import apps.integrations.serpro.pagtoweb_qualification  # noqa: F401, PLC0415
 

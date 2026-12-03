@@ -224,6 +224,10 @@ FOCUS_RECEIVED_NFE_LINES = Counter(
                 ' private NF-e state read-backs."""'
             ),
         ): 1,
+        (
+            "apps/integrations/focus/ciencia_work.py",
+            'if document.family != "nfe" or document.summary_only or revision is None:',
+        ): 1,
     }
 )
 ISSUANCE_SWITCH = re.compile(r'"(habilita_(?:nfe|nfse|nfsen_producao|nfce|cte|mdfe))"')

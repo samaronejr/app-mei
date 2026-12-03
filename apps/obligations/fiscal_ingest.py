@@ -90,6 +90,9 @@ MONEY_MAX: Final = Decimal(10**12)
 CENT: Final = Decimal("0.01")
 BINDING_ERROR: Final = "Resumo sem vinculo de captura valido para este cliente."
 UNAVAILABLE: Final = "Original retido indisponivel."
+# Domain observers run in the existing client-fenced registration transaction.
+# They may update owned work from the new head, but perform no external I/O.
+HEAD_OBSERVERS: dict[str, Callable[[FiscalDocument], None]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -787,6 +790,8 @@ def _register(
         obj=ObjectRef("FiscalRevision", str(revision.pk)),
         metadata={"document_id": str(fiscal.pk), "role_verification": role},
     )
+    for observer in HEAD_OBSERVERS.values():
+        observer(fiscal)
     return Registration(fiscal, Outcome.ACCEPTED)
 
 

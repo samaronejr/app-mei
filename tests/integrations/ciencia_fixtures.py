@@ -21,6 +21,7 @@ from apps.cycles.services.approvals import DecisionResult, approve, propose
 from apps.integrations import call_contracts
 from apps.integrations.call_contracts import CallRequest
 from apps.integrations.call_models import ProviderCall
+from apps.integrations.call_protocol import begin_io, claim, reserve
 from apps.integrations.models import AuthorityRecord
 from apps.obligations.models import Document, FiscalDocument
 from tests.integrations.capture_fixtures import CaptureWorld, capture_world, key
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
 
     from apps.accounts.models import User
     from tests.cycles.cycle_fixtures import CycleSetup
+
+FOLLOW_UP = "manifestacao_conclusiva_pendente"
 
 
 def manifestation_kind() -> ActionKind:
@@ -200,6 +203,42 @@ class CienciaWorld:
         assert isinstance(result, ExecutionResult), result
         assert (result.executed, result.replayed) == (True, False)
         return result.proposal
+
+    def start(self, call: ProviderCall) -> None:
+        """Reserve, claim and start one queued key through the real protocol (KD-6).
+
+        The start writes and reads back the key's private record before its permit;
+        no byte is sent, as no worker exists before 22-11.
+        """
+        reserved = outcome(
+            lambda: reserve(self.tenant_id, call.link_id, request_of(call))
+        )
+        assert isinstance(reserved, ProviderCall), reserved
+        ticket = claim(self.tenant_id, call.pk)
+        assert ticket is not None
+        begin_io(ticket)
+
+    def prove(self, call: ProviderCall) -> None:
+        """Record the key's definitive registered POST, as 22-11's worker will.
+
+        Resolved at call time: a parent without owned duties records nothing, so
+        each witness fails on its own duty assertion.
+        """
+        if find_spec("apps.integrations.focus.ciencia_work") is not None:
+            from apps.integrations.focus.ciencia_work import (  # noqa: PLC0415
+                keep_registered,
+            )
+
+            result = outcome(lambda: keep_registered(self.tenant_id, call.pk))
+            assert result is None, result
+
+    def registered(self) -> ActionProposal:
+        """Queue the batch, then start and prove every key (22-11's worker, later)."""
+        proposal = self.queued()
+        for call in self.calls():
+            self.start(call)
+            self.prove(call)
+        return proposal
 
     def calls(self, *, operation: str = "FC-CIE") -> list[ProviderCall]:
         """Read only this client's scoped registration or reconciliation calls."""

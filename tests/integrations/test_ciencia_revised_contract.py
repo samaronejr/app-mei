@@ -9,25 +9,46 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.urls import reverse
 from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.build import BuildError
-from apps.cycles.models import ActionProposal
+from apps.cycles.models import (
+    ActionProposal,
+    CycleEvent,
+    ExceptionInternal,
+    ExceptionState,
+    ServiceCycle,
+)
+from apps.cycles.models import (
+    Exception as CycleException,
+)
 from apps.cycles.scanning import FakeScanner
 from apps.cycles.services.approvals import approve
+from apps.cycles.services.exceptions import open_exception, transition_exception
+from apps.integrations import call_dispatch
+from apps.integrations.ciencia_models import CienciaRecord
+from apps.integrations.focus.capture import synchronize
+from apps.integrations.models import IntegrationIssue, IssueReason
 from apps.obligations.models import FiscalDocument, FiscalRevision
-from tests.integrations.capture_fixtures import START, key, xml
+from tests.fakes.focus import FakeFocus
+from tests.fakes.provider import Reply
+from tests.integrations.capture_fixtures import START, item, key, page, xml
 from tests.integrations.ciencia_fixtures import (
+    FOLLOW_UP,
     CienciaWorld,
     ciencia_world,
+    install_ciencia,
+    outcome,
     register_ciencia,
 )
 from tests.integrations.test_ciencia import fiscal_dates
@@ -53,6 +74,8 @@ def world(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> CienciaWorld:
     register_ciencia(monkeypatch)
+    install_ciencia(monkeypatch)
+    monkeypatch.setattr(call_dispatch, "_ISSUED", {})
     return ciencia_world(settings, tmp_path, monkeypatch, received=3)
 
 
@@ -346,3 +369,337 @@ def test_approval_rechecks_the_legal_window_before_accepting_the_batch(
     assert decision.proposal.invalidation_reasons == ["proposal_expired"]
     assert not decision.executable
     assert world.calls() == []
+
+
+# 22-08: every proven registration owns its per-key duty. `CienciaWorld.prove` stands in
+# for 22-11's worker; a later full XML head replaces the conservative date (P4).
+
+
+def _assessment(world: CienciaWorld, *, annex_ii: bool, legacy_required: bool) -> None:
+    """Submit the structured classification to the existing staff-only boundary.
+
+    The legacy required field must never waive a duty. It is included to show the
+    current product's defect; the corrected form may safely ignore that old input.
+    """
+    response = world.capture.setup.firm().post(
+        reverse(
+            "client-authority-action",
+            args=[world.capture.link.client_id, "ciencia", "avaliar_conclusiva"],
+        ),
+        {
+            "expected_version": world.authority.version,
+            "conclusive_manifestation_annex_ii": str(annex_ii).lower(),
+            "conclusive_manifestation_required": str(legacy_required).lower(),
+            "conclusive_manifestation_note": POLICY_NOTE,
+        },
+    )
+    assert response.status_code == 302
+
+
+def _problem(world: CienciaWorld) -> tuple[CycleException, list[dict[str, object]]]:
+    with tenant_context(world.tenant_id):
+        problems = list(CycleException.objects.filter(reason_code=FOLLOW_UP))
+        assert len(problems) == 1, problems
+        internal = ExceptionInternal.objects.get(exception=problems[0])
+        return problems[0], internal.manifestation_documents
+
+
+def _attributable(index: int) -> bytes:
+    """Key `index`'s invoice with its one attributable protocol (September 16)."""
+    bound = f"<infProt><tpAmb>2</tpAmb><chNFe>{key(index)}</chNFe>"
+    body = xml(index)
+    assert (bound + "<cStat>100</cStat>").encode() in body
+    return body.replace(
+        bound.encode(),
+        (bound + "<dhRecbto>2026-09-16T08:00:00-03:00</dhRecbto>").encode(),
+    )
+
+
+def _record(world: CienciaWorld, index: int) -> CienciaRecord:
+    with tenant_context(world.tenant_id):
+        return CienciaRecord.objects.get(document_key=key(index))
+
+
+def test_every_registered_or_reconciled_key_has_a_duty_despite_legacy_waiver_input(
+    world: CienciaWorld,
+) -> None:
+    _assessment(world, annex_ii=False, legacy_required=False)
+    world.documents = world.documents[:1]
+    world.registered()
+    problem, entries = _problem(world)
+    assert problem.due_on == date(2026, 12, 14)
+    assert entries[0]["deadline"] == "2026-12-14"
+    assert entries[0].get("general_deadline") == "2026-12-14"
+    assert entries[0].get("required", True) is True
+    assert "resolution" in entries[0]
+    assert entries[0]["resolution"] is None
+    assert problem.client_visible is False
+
+
+def test_annex_ii_note_uses_the_shortest_deadline_and_displays_the_general_date(
+    world: CienciaWorld,
+) -> None:
+    _assessment(world, annex_ii=True, legacy_required=True)
+    world.documents = world.documents[:1]
+    world.registered()
+    problem, entries = _problem(world)
+    assert problem.due_on == date(2026, 9, 25)
+    assert entries[0]["deadline"] == "2026-09-25"
+    assert entries[0].get("general_deadline") == "2026-12-14"
+    assert entries[0].get("deadline_rule") == "annex_ii_minimum"
+
+
+def test_absent_authorization_date_uses_the_earlier_issue_date_with_a_clear_label(
+    world: CienciaWorld,
+) -> None:
+    world.documents = world.documents[:1]
+    world.registered()
+    problem, entries = _problem(world)
+    assert problem.due_on == date(2026, 12, 14)
+    assert entries[0]["authorized_on"] is None
+    assert entries[0].get("deadline_basis") == "issue_date"
+    assert entries[0].get("basis_date") == "2026-09-15"
+    assert entries[0].get("general_deadline") == "2026-12-14"
+
+
+def test_next_sync_replaces_the_conservative_date_with_full_xml_authorization(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    world.documents = world.documents[:1]
+    world.registered()
+    before = _record(world, 1)
+    stream = world.capture.stream()
+    with (
+        FakeFocus(
+            (page([item(201, index=1, full=True)]), Reply(body=_attributable(1)))
+        ) as fake,
+        patch(
+            "apps.obligations.fiscal_ingest.scanner_from_settings",
+            return_value=FakeScanner(),
+        ),
+    ):
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        run = synchronize(world.tenant_id, stream.pk)
+    assert run is not None
+    assert run.state == "concluida"
+    problem, entries = _problem(world)
+    assert problem.due_on == date(2026, 12, 15)
+    assert problem.review_on is None
+    assert entries[0]["authorized_on"] == "2026-09-16"
+    assert entries[0].get("deadline_basis") == "authorization"
+    assert _record(world, 1).version == before.version + 1
+    assert [request.method for request in fake.requests] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "Nao obrigatoria para este cliente.",
+        "Manifestacao no sistema oficial, sem data nem protocolo.",
+        "Confirmada por silencio, embora os 90 dias ainda nao tenham passado.",
+    ],
+)
+def test_free_text_never_closes_unresolved_conclusive_entries(
+    world: CienciaWorld, note: str
+) -> None:
+    world.documents = world.documents[:1]
+    world.registered()
+    problem, _entries = _problem(world)
+    actor = world.capture.setup.graph.actor
+    with tenant_context(world.tenant_id):
+        handling = outcome(
+            lambda: transition_exception(
+                actor,
+                problem.pk,
+                ExceptionState.HANDLING,
+                expected_version=problem.version,
+            )
+        )
+        assert isinstance(handling, CycleException), handling
+        version = handling.version
+        refused = outcome(
+            lambda: transition_exception(
+                actor,
+                problem.pk,
+                ExceptionState.RESOLVED,
+                expected_version=version,
+                note=note,
+            )
+        )
+        problem.refresh_from_db()
+    assert isinstance(refused, ValidationError), refused
+    assert refused.messages == [
+        "Registre a resolução de cada chave com data e protocolo."
+    ]
+    assert problem.state == ExceptionState.HANDLING
+
+
+def test_a_reason_without_a_resolution_validator_still_closes_with_a_note(
+    world: CienciaWorld,
+) -> None:
+    actor = world.capture.setup.graph.actor
+    with tenant_context(world.tenant_id):
+        cycle = ServiceCycle.objects.get(pk=world.capture.setup.cycle.pk)
+        problem = open_exception(
+            "delivery_unknown",
+            uuid4(),
+            actor=None,
+            cycle_id=cycle.pk,
+            expected_version=cycle.version,
+            owner=actor,
+            review_on=date(2026, 9, 21),
+        )
+        handling = transition_exception(
+            actor, problem.pk, ExceptionState.HANDLING, expected_version=problem.version
+        )
+        resolved = outcome(
+            lambda: transition_exception(
+                actor,
+                problem.pk,
+                ExceptionState.RESOLVED,
+                expected_version=handling.version,
+                note="Servidor confirmou o envio.",
+            )
+        )
+    assert isinstance(resolved, CycleException), resolved
+    assert resolved.state == ExceptionState.RESOLVED
+
+
+def test_a_started_key_without_a_proven_registration_owns_no_follow_up(
+    world: CienciaWorld,
+) -> None:
+    world.documents = world.documents[:1]
+    world.queued()
+    world.start(world.calls()[0])
+    assert _post_import(world, _attributable(1)).status_code == 302
+    # The head observer still verifies the started key's date ...
+    assert _record(world, 1).authorized_on == date(2026, 9, 16)
+    with tenant_context(world.tenant_id):
+        # ... but an unproven registration owns no duty and records no event.
+        assert not CycleException.objects.filter(reason_code=FOLLOW_UP).exists()
+        assert not CycleEvent.objects.filter(type="ciencia_registrada").exists()
+
+
+def test_the_follow_up_is_due_at_its_earliest_unresolved_key(
+    world: CienciaWorld,
+) -> None:
+    world.documents = world.documents[:2]
+    world.registered()
+    before, _entries = _problem(world)
+    assert _post_import(world, _attributable(1)).status_code == 302
+    problem, entries = _problem(world)
+    by_key = {row["chave"]: row for row in entries}
+    assert (by_key[key(1)]["deadline"], by_key[key(2)]["deadline"]) == (
+        "2026-12-15",
+        "2026-12-14",
+    )
+    assert by_key[key(2)]["authorized_on"] is None
+    # Due at the earliest unresolved deadline; one key's date is still unverified.
+    assert (problem.due_on, problem.review_on) == (
+        date(2026, 12, 14),
+        date(2026, 9, 20),
+    )
+    assert problem.version == before.version + 1
+
+
+@pytest.mark.parametrize("later", ["same-day", "no-day"])
+def test_a_later_head_keeps_the_verified_day(
+    world: CienciaWorld, settings: SettingsWrapper, later: str
+) -> None:
+    world.documents = world.documents[:1]
+    world.registered()
+    assert _post_import(world, _attributable(1)).status_code == 302
+    verified = _record(world, 1)
+    _problem_before, entries_before = _problem(world)
+    body = _attributable(1) if later == "same-day" else xml(1)
+    with (
+        FakeFocus((page([item(201, index=1, full=True)]), Reply(body=body))) as fake,
+        patch(
+            "apps.obligations.fiscal_ingest.scanner_from_settings",
+            return_value=FakeScanner(),
+        ),
+    ):
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        run = synchronize(world.tenant_id, world.capture.stream().pk)
+    assert run is not None
+    assert run.state == "concluida"
+    with tenant_context(world.tenant_id):
+        head = FiscalDocument.objects.get(pk=world.documents[0].pk).current_revision
+        assert head is not None
+        assert head.source_namespace == "focus:nfe_recebidas"
+    record = _record(world, 1)
+    assert (record.authorized_on, record.version) == (
+        date(2026, 9, 16),
+        verified.version,
+    )
+    assert _problem(world)[1] == entries_before
+
+
+def test_a_registered_key_whose_cycle_is_gone_is_owned_by_one_client_issue(
+    world: CienciaWorld,
+) -> None:
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        decoy = IntegrationIssue.objects.create(
+            tenant=graph.tenant,
+            client=graph.client,
+            reason=IssueReason.CHAMADA_PROVEDOR_INCERTA,
+            service="FC-CIE",
+            owner=graph.actor,
+            review_on=date(2026, 9, 21),
+        )
+    world.documents = world.documents[:2]
+    world.queued()
+    calls = world.calls()
+    for call in calls:
+        world.start(call)
+    # As after a restore taken before the cycle existed (D-1): no cycle survives.
+    with tenant_context(world.tenant_id):
+        CienciaRecord.objects.update(cycle_ref=uuid4())
+    for call in [*calls, *calls]:
+        world.prove(call)
+    with tenant_context(world.tenant_id):
+        issues = list(IntegrationIssue.objects.filter(reason=FOLLOW_UP))
+        assert len(issues) == 1, issues
+        issue = issues[0]
+        records = list(CienciaRecord.objects.order_by("pk"))
+        assert not CycleException.objects.filter(reason_code=FOLLOW_UP).exists()
+        assert not CycleEvent.objects.filter(type="ciencia_registrada").exists()
+    assert (issue.service, issue.state, issue.client_id) == (
+        "FC-CIE",
+        "aberta",
+        graph.client.pk,
+    )
+    assert (issue.owner_id, issue.link_id) == (
+        graph.engagement.responsible_id,
+        world.capture.link.pk,
+    )
+    assert sorted(issue.evidence_refs) == [str(record.pk) for record in records]
+    assert {record.issue_id for record in records} == {issue.pk}
+    assert (issue.due_on, issue.review_on) == (date(2026, 12, 14), date(2026, 9, 20))
+    # Verifying one key leaves the issue due at the other; verifying both reviews
+    # it at the earliest deadline.
+    assert _post_import(world, _attributable(1)).status_code == 302
+    with tenant_context(world.tenant_id):
+        issue.refresh_from_db()
+    assert (issue.due_on, issue.review_on) == (date(2026, 12, 14), date(2026, 9, 20))
+    assert _post_import(world, _attributable(2), index=2).status_code == 302
+    with tenant_context(world.tenant_id):
+        issue.refresh_from_db()
+        decoy.refresh_from_db()
+    assert (issue.due_on, issue.review_on) == (date(2026, 12, 15), date(2026, 12, 15))
+    assert issue.version > 1
+    assert (decoy.evidence_refs, decoy.version) == ([], 1)
+
+
+def test_a_record_in_another_environment_is_never_refreshed(
+    world: CienciaWorld,
+) -> None:
+    world.documents = world.documents[:1]
+    world.registered()
+    _problem_before, entries_before = _problem(world)
+    with tenant_context(world.tenant_id):
+        CienciaRecord.objects.update(environment="producao")
+    assert _post_import(world, _attributable(1)).status_code == 302
+    assert _record(world, 1).authorized_on is None
+    assert _problem(world)[1] == entries_before
