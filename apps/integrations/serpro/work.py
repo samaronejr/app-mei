@@ -88,8 +88,8 @@ def own_recorded_denial(call: ProviderCall, result: CallResult) -> None:
     record commits with the receipt or not at all: a worker stopped right after
     finalizing has already owned it, and no post-call hook, redelivery or later
     settlement writes it again, so none undoes a repair made since (AXRM-045).
-    It runs before the budget settles: the call, then the owner rows, then the
-    budget, as claim() takes them. Only the client-procuracao codes touch a
+    It runs before the budget settles, so the owner rows precede the budget lock
+    (review :2145); claim() only reads them. Only the client-procuracao codes touch a
     client's authority (and only for a service that needs one); a firm-termo code
     opens the firm issue, which already refuses that firm's calls at admission;
     a platform code holds SERPRO for every tenant and raises one operator alert;
