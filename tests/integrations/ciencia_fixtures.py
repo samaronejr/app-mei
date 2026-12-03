@@ -9,6 +9,7 @@ from importlib import import_module
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
+from django.test import override_settings
 from django.utils import timezone
 
 from apps.clients.models import ClientAssignment
@@ -20,10 +21,15 @@ from apps.cycles.models import ActionProposal, ServiceCycle
 from apps.cycles.services.approvals import DecisionResult, approve, propose
 from apps.integrations import call_contracts
 from apps.integrations.call_contracts import CallRequest
-from apps.integrations.call_models import ProviderCall
+from apps.integrations.call_models import (
+    ProviderCall,
+    ProviderCallAttempt,
+    ProviderEffectBarrier,
+)
 from apps.integrations.call_protocol import begin_io, claim, reserve
 from apps.integrations.models import AuthorityRecord
 from apps.obligations.models import Document, FiscalDocument
+from tests.fakes.focus import FakeFocus
 from tests.integrations.capture_fixtures import CaptureWorld, capture_world, key
 from tests.obligations.fiscal_fixtures import summary
 
@@ -31,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from datetime import datetime
     from pathlib import Path
+    from types import ModuleType
     from uuid import UUID
 
     import pytest
@@ -40,6 +47,15 @@ if TYPE_CHECKING:
     from tests.cycles.cycle_fixtures import CycleSetup
 
 FOLLOW_UP = "manifestacao_conclusiva_pendente"
+RESOLUTION = "apps.integrations.focus.ciencia_resolution"
+
+
+def resolution() -> ModuleType:
+    """The 22-09a commands, resolved at call time: a parent fails on an assertion."""
+    assert find_spec(RESOLUTION) is not None, (
+        "AXRM-022 22-09a must deliver the per-key conclusive resolution."
+    )
+    return import_module(RESOLUTION)
 
 
 def manifestation_kind() -> ActionKind:
@@ -239,6 +255,47 @@ class CienciaWorld:
             self.start(call)
             self.prove(call)
         return proposal
+
+    def provider_rows(self) -> tuple[int, int, int]:
+        """Every provider call, attempt and barrier this tenant holds."""
+        with tenant_context(self.tenant_id):
+            return (
+                ProviderCall.objects.count(),
+                ProviderCallAttempt.objects.count(),
+                ProviderEffectBarrier.objects.count(),
+            )
+
+    def resolve(
+        self,
+        proposal: ActionProposal,
+        index: int,
+        evidence: dict[str, str],
+        *,
+        version: int,
+        actor: User | None = None,
+    ) -> object:
+        """Resolve key `index` through the service: its result or its refusal.
+
+        Never a provider write (P2): the command adds no call, attempt or barrier,
+        and no request reaches a fake Focus opened around it.
+        """
+        before = self.provider_rows()
+        with (
+            FakeFocus(()) as fake,
+            override_settings(FOCUS_FAKE_ORIGIN=fake.origin),
+            tenant_context(self.tenant_id),
+        ):
+            result = outcome(
+                lambda: resolution().resolve_entry(
+                    actor or self.graph.actor,
+                    proposal.pk,
+                    key(index),
+                    expected_version=version,
+                    resolution=evidence,
+                )
+            )
+        assert (fake.requests, self.provider_rows()) == ([], before)
+        return result
 
     def calls(self, *, operation: str = "FC-CIE") -> list[ProviderCall]:
         """Read only this client's scoped registration or reconciliation calls."""
