@@ -17,7 +17,7 @@ from apps.integrations.call_contracts import (
 )
 from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
 from apps.integrations.call_observations import meter, observe
-from apps.integrations.call_state import current_epoch, uncertain
+from apps.integrations.call_state import current_epoch, share_controls, uncertain
 from apps.integrations.serpro.work import own_recorded_denial
 
 
@@ -51,6 +51,20 @@ def _keep_success(
         keep(call)
 
 
+def _settle_last(
+    call: ProviderCall,
+    ticket: Claim,
+    result: CallResult,
+    attempt: ProviderCallAttempt,
+    *,
+    created: bool,
+) -> None:
+    """Settle and meter a new result after the owner and `keep`: the budget is last."""
+    if created:
+        operation_for(call.operation).policy.settle(call, result)
+        meter(call, ticket.owner, result, attempt.occurred_at)
+
+
 def finalize(
     ticket: Claim,
     result: CallResult,
@@ -63,6 +77,11 @@ def finalize(
     """
     assert_no_transaction()
     with tenant_context(ticket.tenant_id):
+        # The controls before the call row, FOR SHARE (review :2145).
+        link_id, connection_id = ProviderCall.objects.values_list(
+            "link_id", "link__connection_id"
+        ).get(pk=ticket.call_id, client_id=ticket.client_id)
+        share_controls(ticket.tenant_id, connection_id, link_id)
         call = ProviderCall.objects.select_for_update().get(
             pk=ticket.call_id, client_id=ticket.client_id
         )
@@ -117,8 +136,6 @@ def finalize(
         created = observe(call, attempt, result)
         if created:
             own_recorded_denial(call, result)
-            operation_for(call.operation).policy.settle(call, result)
-            meter(call, ticket.owner, result, attempt.occurred_at)
         call.state = result.state
         call.http_status = result.http_status
         call.provider_code = result.provider_code
@@ -130,6 +147,7 @@ def finalize(
         call.updated_at = now
         call.save()
         _keep_success(call, keep)
+        _settle_last(call, ticket, result, attempt, created=created)
         if call.state == CallState.UNCERTAIN:
             uncertain(call)
         return True

@@ -51,6 +51,26 @@ def lock_controls(tenant_id: UUID, link_id: UUID) -> tuple[Tenant, ClientProvide
     return tenant, link
 
 
+def share_controls(tenant_id: UUID, connection_id: UUID, link_id: UUID) -> None:
+    """Take the controls FOR SHARE, in `lock_controls`' order (review :2145).
+
+    SHARE waits for the firm's admissions but never for another finalization.
+    """
+    with connection.cursor() as cursor:
+        # PLATFORM_QUERY_OK: share exactly the explicit tenant's entitlement row.
+        cursor.execute(
+            "SELECT 1 FROM tenants_tenant WHERE id = %s FOR SHARE", [tenant_id]
+        )
+        cursor.execute(
+            "SELECT 1 FROM integrations_providerconnection WHERE id = %s FOR SHARE",
+            [connection_id],
+        )
+        cursor.execute(
+            "SELECT 1 FROM integrations_clientproviderlink WHERE id = %s FOR SHARE",
+            [link_id],
+        )
+
+
 def admit(call: ProviderCall, tenant: Tenant, operation: Operation) -> None:
     """Recheck closed defaults and mandatory live policy under the control locks."""
     link = call.link

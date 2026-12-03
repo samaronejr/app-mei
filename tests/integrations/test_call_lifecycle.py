@@ -31,6 +31,7 @@ from apps.obligations.models import FederalPayment
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
 from tests.integrations import pagtoweb_support, pgmei_support
+from tests.integrations import test_call_lock_modes as modes
 from tests.integrations.lifecycle_support import (
     Recorder,
     Snapshot,
@@ -405,7 +406,8 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
-# owner's order A, D-i, D-ii, B, C, E, F, G (plan :1341; review :1988, :2145).
+# owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii, B, C, E, F, G (plan :1341; review
+# :1988, :2145, :2306, :2535).
 CUTS: Final = {
     "restore": "B",  # the page and SITFIS restore controls (scope section 4)
     "second-401-death": "B",  # C3
@@ -413,7 +415,7 @@ CUTS: Final = {
     "restored-403-after-a-decision": "B",  # C2
     "renewal-401": "C",  # C5
     "termo-uncertain-item": "C",  # C6
-    "claim-contention": "D-i",  # the protocol's claim (K1)
+    "claim-contention": "D-i-2",  # the protocol's claim cells (K1's modes: D-i-1b)
     "settlement-contention": "D-ii",  # consumer settlement (K6-K10)
     "lease-expiry": "E",  # C8, with every cut down to scanner-off
     "busy": "E",
@@ -426,15 +428,17 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"B", "C", "D-i", "D-ii", "E", "F", "G"})
+LATER: Final = frozenset({"B", "C", "D-i-1b", "D-i-2", "D-ii", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "receipt"): test_a_receipt_refused_after_its_401_survives_the_replay,
     ("restore", "guide"): test_a_guide_finished_after_its_401_survives_the_replay,
     ("restore", "termo"): test_a_termo_refused_after_its_401_survives_the_replay,
     ("claim-contention", "guide"): "D-ii",  # guide_admission's client lock (K6)
     ("claim-contention", "sitfis"): "D-ii",  # the report lock (K7)
-    ("settlement-contention", "receipt"): "D-i",  # finalize (K2)
-    ("settlement-contention", "termo"): "D-i",  # firm_finalize (K3)
+    ("claim-contention", "receipt"): "D-i-1b",  # the controls' connection (K1)
+    ("claim-contention", "termo"): "D-i-1b",  # the firm `_lock`'s connection (K1)
+    **modes.CELLS,  # D-i-1a: finalize's shared controls (K2)
+    ("settlement-contention", "termo"): "D-i-1b",  # firm_finalize (K3)
     ("lease-expiry", "termo"): "C",  # C6 (i)
     **{("renewal-401", c): "N/A: only SP-TERMO renews a termo" for c in CLIENTS},
     **{("termo-uncertain-item", c): "N/A: a firm submission's item" for c in CLIENTS},
