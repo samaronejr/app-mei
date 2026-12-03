@@ -283,7 +283,9 @@ def test_non_sitfis_journal_writer_and_replay_are_byte_identical(
     with tenant_context(provider_link.tenant_id):
         provider_replay._restore(records)
     actual = _snapshot(provider_link.tenant_id)
-    assert _bytes(actual) == _bytes(expected)
+    # Where the baseline rewrote the finished call from its own receipt, the call
+    # now stays exactly as stored (AXRM-045, I3); nothing else differs.
+    assert _bytes(actual) == _bytes(initial)
 
 
 def test_ordinary_termo_writer_and_replay_are_byte_identical(
@@ -321,4 +323,5 @@ def test_ordinary_termo_writer_and_replay_are_byte_identical(
     )
     with tenant_context(termo.tenant_id):
         provider_replay._restore_firm(records)
-    assert _bytes(_snapshot(termo.tenant_id)) == _bytes(expected)
+    # Where the baseline rewrote the finished submission, it now stays as stored.
+    assert _bytes(_snapshot(termo.tenant_id)) == _bytes(initial)
