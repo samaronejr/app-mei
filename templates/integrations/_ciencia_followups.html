@@ -1,0 +1,40 @@
+<div class="border-t border-ink-200 px-4 py-3 text-sm" data-ciencia-followup>
+  <p class="font-semibold">Acompanhamento: {{ ciencia_followup.exception.owner }}</p>
+  <p>Prazo da pend&#234;ncia: {{ ciencia_followup.exception.due_on|date:"d/m/Y"|default:"Todas as entradas resolvidas" }} &#183; {{ ciencia_followup.exception.get_state_display }}.</p>
+  <ul class="mt-3 grid gap-4">{% for row in ciencia_followup_rows %}
+    <li class="min-w-0 border-t border-ink-200 pt-3" data-conclusive-key="{{ row.chave }}">
+      <p class="break-all font-semibold">{{ row.chave }}</p>
+      <p>Autoriza&#231;&#227;o: {% if row.authorized_on %}{{ row.authorized_on }}{% else %}n&#227;o obtida{% endif %} &#183; prazo: {{ row.deadline }}.</p>
+      {% if row.deadline_basis == 'issue_date' %}<p>Base conservadora: emiss&#227;o em {{ row.basis_date }}. O prazo ser&#225; atualizado quando o XML trouxer a autoriza&#231;&#227;o.</p>{% endif %}
+      {% if row.deadline_rule == 'annex_ii_minimum' %}<p class="font-semibold">prazo mais curto possivel (Anexo II)</p>{% endif %}
+      <p>Prazo geral de 90 dias: {{ row.general_deadline }}. Sem evento conclusivo, a opera&#231;&#227;o passa a ter os efeitos de confirma&#231;&#227;o por sil&#234;ncio.</p>
+      {% if row.resolution %}
+        <p class="mt-2 font-semibold" data-conclusive-resolved>Resolu&#231;&#227;o registrada:
+          {% if row.resolution.outcome == 'silence' %}confirma&#231;&#227;o por sil&#234;ncio em {{ row.resolution.confirmed_on }}. Aus&#234;ncia de evento atestada por {{ row.resolution.attested_by }}, fonte {{ row.resolution.source }}, consultada em {{ row.resolution.checked_at }}.
+          {% else %}evento {{ row.resolution.event }} em {{ row.resolution.registered_on }} &#183; protocolo <span class="break-all">{{ row.resolution.protocol }}</span>.{% endif %}
+        </p>
+      {% else %}
+        <p class="mt-2 font-semibold">Manifesta&#231;&#227;o conclusiva pendente.</p>
+        {% if may_resolve_ciencia %}
+        <form method="post" action="{% url 'ciencia-conclusive-resolution' proposal.pk row.chave %}" class="mt-3 grid gap-3">{% csrf_token %}
+          <input type="hidden" name="expected_version" value="{{ ciencia_followup.exception.version }}">
+          <input type="hidden" name="outcome" value="official_event">
+          <div class="ui-field"><label class="ui-field-label" for="conclusive-event-{{ forloop.counter }}">Evento registrado no sistema oficial</label><select class="ui-field-input" id="conclusive-event-{{ forloop.counter }}" name="event" required><option value="">Selecione</option><option value="confirmacao">Confirma&#231;&#227;o da opera&#231;&#227;o</option><option value="desconhecimento">Desconhecimento da opera&#231;&#227;o</option><option value="nao_realizada">Opera&#231;&#227;o n&#227;o realizada</option></select></div>
+          <div class="ui-field"><label class="ui-field-label" for="conclusive-date-{{ forloop.counter }}">Data do registro oficial</label><input class="ui-field-input" type="date" id="conclusive-date-{{ forloop.counter }}" name="registered_on" required></div>
+          <div class="ui-field"><label class="ui-field-label" for="conclusive-protocol-{{ forloop.counter }}">Protocolo oficial</label><input class="ui-field-input" type="text" id="conclusive-protocol-{{ forloop.counter }}" name="protocol" maxlength="128" required></div>
+          <div><button class="ui-btn ui-btn-primary" type="submit">Registrar evid&#234;ncia desta chave</button></div>
+          <p>Este registro &#233; interno. O Axorim n&#227;o envia o evento conclusivo.</p>
+        </form>
+        {% if row.silence_allowed %}<form method="post" action="{% url 'ciencia-conclusive-resolution' proposal.pk row.chave %}" class="mt-3 grid gap-3">{% csrf_token %}
+          <input type="hidden" name="expected_version" value="{{ ciencia_followup.exception.version }}">
+          <input type="hidden" name="outcome" value="silence">
+          <div class="ui-field"><label class="ui-field-label" for="absence-source-{{ forloop.counter }}">Fonte oficial consultada para esta chave</label><input class="ui-field-input" id="absence-source-{{ forloop.counter }}" name="absence_source" maxlength="500" required></div>
+          <div class="ui-field"><label class="ui-field-label" for="absence-time-{{ forloop.counter }}">Data e hora da verifica&#231;&#227;o</label><input class="ui-field-input" type="datetime-local" id="absence-time-{{ forloop.counter }}" name="absence_checked_at" required></div>
+          <label><input type="checkbox" name="absence_attested" value="true" required> Atesto, sob minha responsabilidade profissional, que consultei o hist&#243;rico desta chave na fonte indicada e n&#227;o existe evento conclusivo registrado.</label>
+          <button class="ui-btn ui-btn-quiet" type="submit">Registrar confirma&#231;&#227;o por sil&#234;ncio ap&#243;s 90 dias</button>
+        </form>{% endif %}
+        {% endif %}
+      {% endif %}
+    </li>
+  {% endfor %}</ul>
+</div>

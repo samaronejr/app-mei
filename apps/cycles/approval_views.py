@@ -1,7 +1,7 @@
 """Firm-only frozen cards; each POST repeats live authorization in the service."""
 
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum, auto
 from http import HTTPStatus
 from typing import Any
@@ -43,7 +43,12 @@ from apps.cycles.errors import (
     ProposalIntegrityError,
     VersionConflict,
 )
-from apps.cycles.models import ActionProposal, ProposalState, ServiceCycle
+from apps.cycles.models import (
+    ActionProposal,
+    ExceptionInternal,
+    ProposalState,
+    ServiceCycle,
+)
 from apps.cycles.services.approvals import (
     CONFLICT_MESSAGE,
     DecisionResult,
@@ -289,6 +294,31 @@ def _card(
     conflict = marker is MarkerState.CONFLICT
     live = not (unavailable or conflict)
     action_label, _contradicts = operation_label(proposal)
+    fiscal = proposal.action_kind == ActionKind.FISCAL_MANIFESTATION
+    followup = (
+        ExceptionInternal.objects.select_related("exception")
+        .filter(
+            exception__subject_ref=proposal.pk,
+            exception__reason_code="manifestacao_conclusiva_pendente",
+        )
+        .order_by("-pk")
+        .first()
+        if fiscal and not in_support_mode()
+        else None
+    )
+    followup_rows = (
+        [
+            {
+                **row,
+                "silence_allowed": row["authorized_on"] is not None
+                and date.fromisoformat(row["general_deadline"])
+                < timezone.localdate(now),
+            }
+            for row in followup.manifestation_documents
+        ]
+        if followup
+        else []
+    )
     return render(
         request,
         "cycles/approval_card.html",
@@ -301,6 +331,11 @@ def _card(
             # Ruling 1: another revision's marker holds this intent; the decisions stay
             # available, but this proposal is never executed.
             "marker_occupied": marker is MarkerState.OCCUPIED,
+            "ciencia_followup": followup,
+            "ciencia_followup_rows": followup_rows,
+            "may_resolve_ciencia": (
+                fiscal and controls.propose and not in_support_mode()
+            ),
             "may_execute": (
                 not unavailable
                 and controls.propose

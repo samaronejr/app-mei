@@ -72,6 +72,7 @@ EXPECTED_EXEMPTION_KEYS: Final = frozenset(
         "proposal-create",
         # AXRM-022: portfolio-scoped received-document/proposal IDs; both commands
         # require a live staff session, capability and the exact client fence.
+        "ciencia-conclusive-resolution",
         "ciencia-xml-import",
         # T16: scoped publication/link identifiers, never bearer credentials.
         "portal-publication-detail",

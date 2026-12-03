@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
+from html import unescape
 from importlib import import_module
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 from django.test import override_settings
+from django.urls import reverse
 from django.utils import timezone
 
 from apps.clients.models import ClientAssignment
@@ -41,6 +44,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     import pytest
+    from django.test import Client
     from pytest_django.fixtures import SettingsWrapper
 
     from apps.accounts.models import User
@@ -304,21 +308,30 @@ class CienciaWorld:
             )
         )
 
-    def quietly(self, command: Callable[[], object]) -> object:
+    def quietly(self, command: Callable[[], object], *, scoped: bool = True) -> object:
         """Run one resolution command: its result or its refusal.
 
         Never a provider write (P2): the command adds no call, attempt or barrier,
-        and no request reaches a fake Focus opened around it.
+        and no request reaches a fake Focus opened around it. An HTTP request
+        (`scoped=False`) sets its own tenant context, as in production.
         """
         before = self.provider_rows()
         with (
             FakeFocus(()) as fake,
             override_settings(FOCUS_FAKE_ORIGIN=fake.origin),
-            tenant_context(self.tenant_id),
+            tenant_context(self.tenant_id) if scoped else nullcontext(),
         ):
             result = outcome(command)
         assert (fake.requests, self.provider_rows()) == ([], before)
         return result
+
+    def card(self, proposal: ActionProposal, browser: Client | None = None) -> str:
+        """The approval card as its reader sees it, character references decoded."""
+        response = (browser or self.capture.setup.firm()).get(
+            reverse("approval-card", args=[proposal.pk])
+        )
+        assert response.status_code == 200, response.status_code
+        return unescape(response.content.decode())
 
     def calls(self, *, operation: str = "FC-CIE") -> list[ProviderCall]:
         """Read only this client's scoped registration or reconciliation calls."""

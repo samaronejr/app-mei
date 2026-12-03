@@ -11,14 +11,15 @@ import json
 import re
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING
+from html import unescape
+from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.http import Http404
+from django.http import Http404, HttpResponse
 from django.urls import reverse
 from django.utils import timezone
 
@@ -48,6 +49,8 @@ from apps.integrations.focus.ciencia_work import entry_for
 from apps.integrations.models import IntegrationIssue, IssueReason
 from apps.obligations.models import FiscalDocument, FiscalRevision
 from apps.tenants.models import Membership, TenantRole
+from tests.authz.test_support_grant import _grant_for, _session_for, _staff
+from tests.cycles.approval_fixtures import approval_graph
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
 from tests.integrations.capture_fixtures import START, item, key, page, xml
@@ -67,6 +70,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from uuid import UUID
 
+    from django.test import Client
     from django.test.client import _MonkeyPatchedWSGIResponse
     from pytest_django.fixtures import SettingsWrapper
 
@@ -453,12 +457,15 @@ def test_annex_ii_note_uses_the_shortest_deadline_and_displays_the_general_date(
 ) -> None:
     _assessment(world, annex_ii=True, legacy_required=True)
     world.documents = world.documents[:1]
-    world.registered()
+    proposal = world.registered()
     problem, entries = _problem(world)
     assert problem.due_on == date(2026, 9, 25)
     assert entries[0]["deadline"] == "2026-09-25"
     assert entries[0].get("general_deadline") == "2026-12-14"
     assert entries[0].get("deadline_rule") == "annex_ii_minimum"
+    html = world.card(proposal)
+    assert "prazo mais curto possivel (Anexo II)" in html
+    assert "Prazo geral de 90 dias: 2026-12-14." in html
 
 
 def test_absent_authorization_date_uses_the_earlier_issue_date_with_a_clear_label(
@@ -717,9 +724,9 @@ def test_a_record_in_another_environment_is_never_refreshed(
     assert _problem(world)[1] == entries_before
 
 
-# 22-09a: each key resolves only on its own conclusive evidence, through the service.
-# 22-09c drives the reference scenarios below through the route (answer 4).
-# `_verified` stands in for the worker and its read-back (P1).
+# 22-09: each key resolves only on its own conclusive evidence. The reference scenarios
+# post to the key's own route (22-09c, answer 4); the arms the form never sends stay at
+# the service. `_verified` stands in for the worker and its read-back (P1).
 
 OFFICIAL = {
     "outcome": "official_event",
@@ -769,6 +776,36 @@ def _written(world: CienciaWorld) -> list[object]:
         ]
 
 
+def _resolution_path(proposal: ActionProposal, index: int) -> str:
+    # An HTTP assertion can prove the new command absent without a missing URL-name
+    # exception preventing the test body from reaching its acceptance assertion.
+    return f"/acoes/{proposal.pk}/manifestacao-conclusiva/{key(index)}/"
+
+
+def _post(  # noqa: PLR0913 - the route's own inputs
+    world: CienciaWorld,
+    proposal: ActionProposal,
+    index: int,
+    evidence: dict[str, str],
+    *,
+    version: int | None,
+    browser: Client | None = None,
+) -> HttpResponse:
+    """POST key `index`'s evidence to its own route; never a provider write (P2)."""
+    session = browser or world.capture.setup.firm()
+    session.raise_request_exception = False
+    data = evidence if version is None else {"expected_version": version, **evidence}
+    response = world.quietly(
+        lambda: session.post(_resolution_path(proposal, index), data), scoped=False
+    )
+    assert isinstance(response, HttpResponse), response
+    return response
+
+
+def _says(response: HttpResponse) -> str:
+    return unescape(response.content.decode())
+
+
 def test_each_entry_resolves_separately_and_the_exception_tracks_unresolved_dates(
     world: CienciaWorld,
 ) -> None:
@@ -777,8 +814,9 @@ def test_each_entry_resolves_separately_and_the_exception_tracks_unresolved_date
     for index in range(1, 4):
         problem, _entries = _problem(world)
         evidence = {**OFFICIAL, "protocol": f"13500000000000{index}"}
-        resolved = world.resolve(proposal, index, evidence, version=problem.version)
-        assert isinstance(resolved, CycleException), resolved
+        resolved = _post(world, proposal, index, evidence, version=problem.version)
+        assert resolved.status_code == 302, resolved.status_code
+        assert resolved["Location"] == reverse("approval-card", args=[proposal.pk])
         problem, entries = _problem(world)
         row = next(entry for entry in entries if entry["chave"] == key(index))
         assert row.get("resolution") == evidence
@@ -808,12 +846,12 @@ def test_each_entry_resolves_separately_and_the_exception_tracks_unresolved_date
                     )
                 )
             assert isinstance(closed, ValidationError), closed
-            twice = world.resolve(proposal, 1, OFFICIAL, version=handling.version)
-            assert isinstance(twice, IllegalTransition), twice
-            assert str(twice) == "Esta chave já possui uma resolução registrada."
-    closed_again = world.resolve(proposal, 2, OFFICIAL, version=problem.version)
-    assert isinstance(closed_again, IllegalTransition), closed_again
-    assert str(closed_again) == "Esta pendência já foi encerrada."
+            twice = _post(world, proposal, 1, OFFICIAL, version=handling.version)
+            assert twice.status_code == 422, twice.status_code
+            assert "Esta chave já possui uma resolução registrada." in _says(twice)
+    closed_again = _post(world, proposal, 2, OFFICIAL, version=problem.version)
+    assert closed_again.status_code == 422, closed_again.status_code
+    assert "Esta pendência já foi encerrada." in _says(closed_again)
     with tenant_context(world.tenant_id):
         events = CycleEvent.objects.filter(type="exception.entry_resolved")
         payloads = [event.payload for event in events.order_by("pk")]
@@ -844,8 +882,8 @@ def test_official_resolution_requires_both_a_past_date_and_a_protocol(
     problem, _entries = _problem(world)
     evidence = {**OFFICIAL, invalid[0]: invalid[1]}
     before = _written(world)
-    refused = world.resolve(proposal, 1, evidence, version=problem.version)
-    assert isinstance(refused, ValidationError), refused
+    refused = _post(world, proposal, 1, evidence, version=problem.version)
+    assert refused.status_code == 422, refused.status_code
     assert _written(world) == before
 
 
@@ -865,14 +903,12 @@ def test_silence_resolution_is_refused_before_the_general_ninety_day_deadline(
     before = _written(world)
     checked = (now - timedelta(hours=1)).isoformat()
     evidence = {**SILENCE, "absence_checked_at": checked}
-    refused = world.resolve(proposal, 1, evidence, version=problem.version)
-    assert isinstance(refused, ValidationError), refused
-    assert refused.messages == [
-        (
-            "O silêncio exige a data de autorização verificada e "
-            "o término do prazo geral de 90 dias."
-        )
-    ]
+    refused = _post(world, proposal, 1, evidence, version=problem.version)
+    assert refused.status_code == 422, refused.status_code
+    assert (
+        "O silêncio exige a data de autorização verificada e "
+        "o término do prazo geral de 90 dias."
+    ) in _says(refused)
     assert _written(world) == before
 
 
@@ -883,8 +919,8 @@ def test_silence_after_ninety_days_records_confirmation_without_a_provider_write
     verified = _record(world, 1)
     monkeypatch.setattr(timezone, "now", lambda: AFTER_DEADLINE)
     problem, _entries = _problem(world)
-    resolved = world.resolve(proposal, 1, SILENCE, version=problem.version)
-    assert isinstance(resolved, CycleException), resolved
+    resolved = _post(world, proposal, 1, SILENCE, version=problem.version)
+    assert resolved.status_code == 302, resolved.status_code
     problem, entries = _problem(world)
     assert problem.state == ExceptionState.RESOLVED
     actor = world.graph.actor
@@ -962,8 +998,8 @@ def test_elapsed_time_alone_or_incomplete_absence_evidence_never_closes_a_key(
     problem, _entries = _problem(world)
     before = _written(world)
     evidence = {"outcome": "silence", **evidence}
-    refused = world.resolve(proposal, 1, evidence, version=problem.version)
-    assert isinstance(refused, ValidationError), refused
+    refused = _post(world, proposal, 1, evidence, version=problem.version)
+    assert refused.status_code == 422, refused.status_code
     assert _written(world) == before
 
 
@@ -976,13 +1012,15 @@ def test_a_conservative_issue_date_cannot_certify_confirmation_by_silence(
     problem, entries = _problem(world)
     assert entries[0].get("authorized_on") is None
     before = _written(world)
-    refused = world.resolve(proposal, 1, SILENCE, version=problem.version)
-    assert isinstance(refused, ValidationError), refused
+    refused = _post(world, proposal, 1, SILENCE, version=problem.version)
+    assert refused.status_code == 422, refused.status_code
     assert _written(world) == before
 
 
 SERVICE_ONLY = {
     "unknown-event": ({**OFFICIAL, "event": "ciencia"}, OFFICIAL_REFUSED),
+    # The form strips a blank protocol before the service sees it.
+    "blank-protocol": ({**OFFICIAL, "protocol": "   "}, OFFICIAL_REFUSED),
     "unknown-outcome": ({**OFFICIAL, "outcome": "registro"}, OFFICIAL_REFUSED),
     "extra-official-key": ({**OFFICIAL, "note": "a mais"}, OFFICIAL_REFUSED),
     "long-protocol": ({**OFFICIAL, "protocol": "1" * 129}, OFFICIAL_REFUSED),
@@ -1131,9 +1169,121 @@ def test_a_key_proven_after_its_follow_up_closed_resolves_on_the_newer_one(
         followups = CycleException.objects.filter(reason_code=FOLLOW_UP)
         states = list(followups.order_by("pk").values_list("pk", "state", "version"))
     assert [state for _pk, state, _version in states] == ["resolvida", "aberta"]
+    # The card shows the newer follow-up: key 1's resolution beside key 2's form (CV-6).
+    rows = _keys(world.card(proposal))
+    assert list(rows) == [key(1), key(2)]
+    assert "Resolução registrada" in rows[key(1)]
+    assert ("<form" in rows[key(1)], "<form" in rows[key(2)]) == (False, True)
     resolved = world.resolve(proposal, 2, OFFICIAL, version=states[1][2])
     assert isinstance(resolved, CycleException), resolved
     assert (resolved.pk, resolved.state) == (states[1][0], ExceptionState.RESOLVED)
+
+
+def _keys(html: str) -> dict[str, str]:
+    """Each key's block in the card's follow-up, in order."""
+    return dict(re.findall(r'data-conclusive-key="(\d+)">(.*?)</li>', html, re.DOTALL))
+
+
+def test_the_route_refuses_outsiders_visitors_stale_versions_and_unknown_keys(
+    world: CienciaWorld,
+) -> None:
+    proposal = _verified(world, 2)
+    problem, _entries = _problem(world)
+    graph, host = world.graph, f"{world.graph.tenant.slug}.localhost"
+    outsider = User.objects.create_user(email="outsider@ciencia.test")
+    Membership.objects.create(
+        tenant=graph.tenant, user=outsider, role=TenantRole.STAFF_ACCOUNTANT
+    )
+    staff = _staff()
+    _grant_for(graph.tenant, graph.actor, staff, client_ids=(graph.client.pk,))
+    unassigned, visitor = _session_for(outsider, host), _session_for(staff, host)
+    other = approval_graph("ciencia-other-kind")
+    owner = _session_for(other.graph.actor, "ciencia-other-kind.localhost")
+    incomplete = {"outcome": "official_event"}
+    before = _written(world)
+    responses = [
+        _post(
+            world, proposal, 1, OFFICIAL, version=problem.version, browser=unassigned
+        ),
+        # The view's own fence answers 404 before any form page (VW-6) ...
+        _post(world, proposal, 1, incomplete, version=None, browser=unassigned),
+        # ... and a support visit, which holds no cycles.operate, 403 (VW-7).
+        _post(world, proposal, 1, incomplete, version=None, browser=visitor),
+        _post(world, proposal, 1, OFFICIAL, version=problem.version - 1),
+        _post(world, proposal, 9, OFFICIAL, version=problem.version),
+        # An e-mail notice's card is not a fiscal batch (VW-8).
+        _post(world, other.proposal, 1, incomplete, version=None, browser=owner),
+    ]
+    statuses = [response.status_code for response in responses]
+    assert statuses == [404, 404, 403, 409, 404, 404]
+    # The support visit's own trail (support.request) is the one audit row written.
+    after = _written(world)
+    assert (after[:-1], after[-1]) == (before[:-1], cast("int", before[-1]) + 1)
+
+
+def test_the_card_offers_each_unresolved_key_its_own_evidence_forms(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keys 1 and 2 verified on September 16 and 17; key 3 keeps its issue date.
+    world.documents = world.documents[:3]
+    proposal = world.registered()
+    for index in (1, 2):
+        body = _attributable(index, day=15 + index)
+        assert _post_import(world, body, index=index).status_code == 302
+    problem, _entries = _problem(world)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        # Newer decoys: another reason on this subject, a follow-up of another one.
+        for reason, subject in (
+            ("delivery_unknown", proposal.pk),
+            (FOLLOW_UP, uuid4()),
+        ):
+            cycle = ServiceCycle.objects.get(pk=problem.cycle_id)
+            open_exception(
+                reason,
+                subject,
+                actor=None,
+                cycle_id=cycle.pk,
+                expected_version=cycle.version,
+                owner=graph.actor,
+                review_on=date(2026, 9, 21),
+            )
+    # December 16: key 1's deadline has passed, key 2's is today, key 3's is unverified.
+    monkeypatch.setattr(timezone, "now", lambda: AFTER_DEADLINE)
+    rows = _keys(world.card(proposal))
+    actions = {
+        chave: re.findall(r'action="([^"]+)"', row) for chave, row in rows.items()
+    }
+    assert actions == {
+        key(index): [_resolution_path(proposal, index)] * (2 if index == 1 else 1)
+        for index in (1, 2, 3)
+    }
+    assert ['value="silence"' in row for row in rows.values()] == [True, False, False]
+    resolved = _post(world, proposal, 1, SILENCE, version=problem.version)
+    assert resolved.status_code == 302, resolved.status_code
+    later = {**OFFICIAL, "event": "nao_realizada"}
+    with tenant_context(world.tenant_id):
+        problem.refresh_from_db()
+    resolved = _post(world, proposal, 2, later, version=problem.version)
+    assert resolved.status_code == 302, resolved.status_code
+    rows = _keys(world.card(proposal))
+    assert "confirmação por silêncio em 2026-12-15." in rows.get(key(1), "")
+    assert "evento nao_realizada em 2026-09-20" in rows.get(key(2), "")
+    assert ["<form" in row for row in rows.values()] == [False, False, True]
+    # Neither a support visit nor a superuser, who holds no controls, gets a form.
+    host = f"{graph.tenant.slug}.localhost"
+    staff = _staff()
+    _grant_for(graph.tenant, graph.actor, staff, client_ids=(graph.client.pk,))
+    assert "data-ciencia-followup" not in world.card(
+        proposal, _session_for(staff, host)
+    )
+    root = User.objects.create_user(email="root@ciencia.test", is_superuser=True)
+    Membership.objects.create(tenant=graph.tenant, user=root, role=TenantRole.OWNER)
+    html = world.card(proposal, _session_for(root, host))
+    assert ("data-ciencia-followup" in html, "manifestacao-conclusiva" in html) == (
+        True,
+        False,
+    )
 
 
 # 22-09b: an owned key resolves by its record, on its own conclusive evidence, whether
