@@ -358,7 +358,7 @@ def assessment(
 def fiscal_execution(world: StorageWorld) -> ActionExecution:
     """A fiscal-kind execution on a legacy proposal (the exact FK omits the kind).
 
-    Storable only with cycles 0026 unapplied (the 0024 reverse-guard tests).
+    Storable before cycles 0026 and since 0028, which lifts 0026's execution check.
     """
     proposal = legacy_proposal(world)
     graph = world.graph

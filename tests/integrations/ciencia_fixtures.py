@@ -12,6 +12,7 @@ from django.utils import timezone
 
 from apps.clients.models import ClientAssignment
 from apps.core.tenancy import tenant_context
+from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import ActionProposal, ServiceCycle
@@ -146,6 +147,19 @@ class CienciaWorld:
             )
         assert isinstance(result, DecisionResult), result
         assert result.executable, result.reasons
+        return result.proposal
+
+    def queued(self) -> ActionProposal:
+        """Queue the approved batch through the real executor; a refusal fails here."""
+        proposal = self.approved()
+        with tenant_context(self.tenant_id):
+            result = outcome(
+                lambda: execute(
+                    self.graph.staff, proposal.pk, expected_version=proposal.version
+                )
+            )
+        assert isinstance(result, ExecutionResult), result
+        assert (result.executed, result.replayed) == (True, False)
         return result.proposal
 
     def calls(self, *, operation: str = "FC-CIE") -> list[ProviderCall]:
