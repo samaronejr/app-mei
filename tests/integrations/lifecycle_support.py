@@ -4,10 +4,10 @@ A `Recorder` snapshots the tenant at each claim's entry and exit, every wire sen
 each pass's return or exception, and the final settle, its target bound by a key
 from the caller's input; `assert_call_invariants` judges the trace (review :1988,
 F-2). I1: each send under its ticket's live lease. I2: one slot per attempt, none
-reserved once finished, budgets equal to their slots. I3 (D5): a finished call
-changes only by a lease release, its first 401's one retry or an uncertain call's
-resolution. I4: one call per key. And the lifecycle outcome, with its exact
-continuations (:698, :720).
+reserved once finished, budgets equal to their slots. I3 (D5, :2233): a finished
+call changes only by a lease release, its first 401's reopen or, at a pass declared
+a resolver, an uncertain call's resolution or a first 401's replayed attempt.
+I4: one call per key. And the lifecycle outcome, with its continuations (:698, :720).
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from apps.integrations.serpro.models import FirmIntegrationIssue
 from apps.integrations.serpro.models import FirmProviderReservation as FirmSlot
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from datetime import datetime
     from uuid import UUID
 
@@ -51,8 +51,10 @@ PASSING: Final = {CallState.QUEUED, CallState.RESERVED, CallState.CLAIMED}
 SENDING: Final = {CallState.STARTED, CallState.WAITING, CallState.RETRY}
 FINISHED: Final = frozenset(CallState) - PASSING - SENDING
 RELEASE: Final = {"fence", "lease_owner", "lease_until", "version", "updated_at"}
-# The definitive 401 whose one retry reopens a finished call (reauthentication.py).
+# The definitive 401 whose one retry reopens a finished call, and all its reopen
+# writes: its second attempt then runs on an unfinished call (reauthentication.py).
 FIRST_401: Final = (CallState.FAILED, 1, 401, "serpro_401")
+REOPEN: Final = {"state", "next_attempt_at", "version", "updated_at"}
 # What `reserve` and `firm_reserve` compare to find one intent.
 INTENT: Final = (
     *("id", "request_key", "request_digest", "business_effect_key", "link_id"),
@@ -252,13 +254,16 @@ def _i2(snap: Snapshot, where: str, faults: list[str]) -> None:
             faults.append(f"I2 {where}: budget {balance} is not its slots {sums}")
 
 
-def _i3(before: Snapshot, after: Snapshot, where: str, faults: list[str]) -> None:
+def _i3(
+    before: Snapshot, after: Snapshot, where: str, faults: list[str], resolving: bool
+) -> None:
     """A finished call changes only by D5's exceptions; observations only grow."""
     for key, row in before.observations.items():
         if after.observations.get(key) != row:
             faults.append(f"I3 {where}: observation {key} changed or vanished")
+    held = {(key[0], row["attempt_number"]) for key, row in after.observations.items()}
     for pk, old in before.calls.items():
-        if old["state"] not in FINISHED or old["state"] == CallState.UNCERTAIN:
+        if old["state"] not in FINISHED:
             continue
         new = after.calls.get(pk, {})
         changed = {name for name, value in old.items() if new.get(name) != value}
@@ -272,14 +277,18 @@ def _i3(before: Snapshot, after: Snapshot, where: str, faults: list[str]) -> Non
         shape = tuple(
             old[k] for k in ("state", "attempts", "http_status", "provider_code")
         )
-        moved_on = (new.get("state"), new.get("attempts")) != shape[:2]
-        reopened = shape == FIRST_401 and moved_on
-        if changed and not released and not reopened:
+        first = shape == FIRST_401
+        reopened = first and changed <= REOPEN and new.get("state") == CallState.RETRY
+        moved = first and "attempts" in changed and (pk, new.get("attempts")) in held
+        # Only a pass declared a resolver (D5's replay or reconciliation) resolves an
+        # uncertain call, or takes a first 401 to a later attempt its journal holds.
+        resolved = resolving and (old["state"] == CallState.UNCERTAIN or moved)
+        if changed and not (released or reopened or resolved):
             faults.append(f"I3 {where}: finished call {pk} rewrote {sorted(changed)}")
         slots = [
             [s for s in snap.slots if s["call_id"] == pk] for snap in (before, after)
         ]
-        if not reopened and slots[0] != slots[1]:
+        if not resolved and slots[0] != slots[1]:
             faults.append(f"I3 {where}: finished call {pk} changed its slots")
 
 
@@ -324,13 +333,14 @@ def _lifecycle(
     ]
 
 
-def assert_call_invariants(
+def assert_call_invariants(  # noqa: PLR0913 - the trace, then one argument per declaration
     trace: Sequence[Snapshot],
     *,
     passes: Sequence[tuple[object, ...]],
     sends: int,
     owned: frozenset[str] = frozenset(),
     queued: Mapping[int, Sequence[Queued]] | None = None,
+    resolvers: Collection[str] = (),
 ) -> None:
     """Judge I1-I4 and the lifecycle outcome at every boundary of one witness."""
     faults: list[str] = []
@@ -345,7 +355,8 @@ def assert_call_invariants(
         _i2(snap, where, faults)
         _i4(snap, intents, where, faults)
         if index and snap.kind != "backup":
-            _i3(trace[index - 1], snap, where, faults)
+            step = next((s.label for s in trace[index:] if s.kind == "pass"), "")
+            _i3(trace[index - 1], snap, where, faults, step in resolvers)
         if snap.kind == "send":
             attempt = _i1(snap, where, faults)
             if snap.ticket is not None and snap.ticket.call_id == bound:

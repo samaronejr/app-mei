@@ -310,6 +310,7 @@ def test_replay_still_applies_what_the_database_lacks(
         passes=[first, ("returned", 2 - sends)],
         sends=sends,
         owned=frozenset({work} - {""}),
+        resolvers={"replay"},
     )
 
 
@@ -329,6 +330,7 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
     assert target is not None
     first, second, third = [i for i, snap in enumerate(trace) if snap.kind == "pass"]
     send = next(i for i, snap in enumerate(trace) if snap.kind == "send")
+    entry = next(i for i, s in enumerate(trace) if s.label == "call_protocol.claim")
     [(name, args, kwargs, eta, countdown)] = queued = trace[third].queued
     assert name == sitfis_tasks.advance_situation_report_task.name
     assert (args, kwargs, countdown) == ((tenant, report), {"failures": 1}, None)
@@ -348,14 +350,16 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
             return {line.split()[0] for line in str(error).splitlines()}
         return set()
 
-    snap, sent = trace[second], trace[send].calls
+    snap, sent, retry = trace[second], trace[send].calls, trace[entry]
     [held] = [slot for slot in snap.slots if slot["call_id"] == target]
     row, money = snap.calls[target], held["microbrl"]
 
-    def call(**changes: object) -> dict[UUID, object]:
-        return {**snap.calls, target: {**row, **changes}}
+    def call(base: Snapshot = snap, **changes: object) -> dict[UUID, object]:
+        return {**base.calls, target: {**base.calls[target], **changes}}
 
     timeout, failed = ("raised", "OperationalError", "55P03"), ("raised", "Error", "")
+    was = {"calls": call(retry, state=CallState.FAILED), "slots": retry.slots}
+    unsure: dict[str, Any] = {"calls": call(retry, state=CallState.UNCERTAIN)}
     cases: list[tuple[str, int, dict[str, Any], dict[str, Any]]] = [
         # The four counterfactuals the withdrawn oracle accepted (review :666).
         ("passes", first, {"outcome": timeout}, {}),
@@ -374,6 +378,11 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
         # A continuation that lost its kwargs or moved its ETA (review :720).
         ("lifecycle", third, {}, {"queued": {2: [(name, args, {}, eta, None)]}}),
         ("lifecycle", third, {}, {"queued": {2: [(*queued[0][:3], before, None)]}}),
+        # D5 as narrowed (:2233): an uncertain call changed at a pass that resolves
+        # nothing, and what no first 401 does, even at a declared resolver.
+        ("I3", entry, unsure, {}),
+        ("I3", send, {**was, "calls": call(retry, state="falhou", billed="sim")}, {}),
+        ("I3", entry, was, {"resolvers": {"emit"}}),
     ]
     held_too = [{**s, "state": "reserved"} if s is held else s for s in snap.slots]
     budgets = [{**b, "reserved": b["reserved"] + money} for b in snap.budgets]
@@ -384,6 +393,8 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
     for fault, index, changes, declared in cases:
         found = faults(at(index, **changes), **declared)
         assert fault in found, (*changes, *declared)
+    # A first 401 rewritten in place at attempt 1, its state alone, is an I3 fault.
+    assert "I3" in faults([*at(send, **was)[: send + 1], replace(retry, **unsure)])
 
 
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
