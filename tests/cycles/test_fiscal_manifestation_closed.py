@@ -1,8 +1,8 @@
-"""Until the builder lands, no fiscal Ciencia proposal can be created, decided or run.
+"""While no fiscal effect is registered, no Ciencia proposal is created, decided or run.
 
-AXRM-022-SCAFFOLD: the propose-time refusal of 22-04, and 22-06a's stored fiscal rows,
-refused by value at every door. Rewritten in 22-06b (no fiscal effect registered),
-deleted in 22-14.
+AXRM-022-SCAFFOLD: the propose-time refusal of 22-04 and 22-06a's stored fiscal rows,
+refused at every door. 22-06b keys it on the registry, which production leaves empty
+until 22-14 registers the effect; deleted in 22-14.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from apps.core.tenancy import tenant_context
 from apps.cycles import errors as cycle_errors
 from apps.cycles.bulk import BulkItem, BulkItemState, BulkKind
 from apps.cycles.bulk_contracts import Selection
+from apps.cycles.effects import build
+from apps.cycles.effects.build import BuildError
 from apps.cycles.effects.executors import execute
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
@@ -55,7 +57,7 @@ from tests.cycles.bulk_history import (
     _as_eligible_before_this_part,
     _queued_before_this_part,
 )
-from tests.integrations.ciencia_fixtures import manifestation_kind
+from tests.integrations.ciencia_fixtures import manifestation_kind, register_ciencia
 from tests.integrations.ciencia_storage_rows import (
     StorageWorld,
     fiscal_proposal,
@@ -175,6 +177,37 @@ def test_propose_refuses_every_fiscal_selection_without_writing(
         ),
     )
     _refused_without_writes(outcome, statements)
+    assert closed.counts() == before
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["production", "registered"])
+def test_the_refusal_is_keyed_on_the_registered_fiscal_effect(
+    closed: Closed, monkeypatch: pytest.MonkeyPatch, registered: bool
+) -> None:
+    """Production registers no fiscal effect before 22-14; a test fixture may."""
+    assert getattr(build, "FISCAL_EFFECTS", None) == {}
+    if registered:
+        register_ciencia(monkeypatch)
+    before = closed.counts()
+    cycle = closed.cycle
+    outcome, statements = _attempt(
+        closed,
+        lambda: propose(
+            closed.world.setup.graph.staff,
+            cycle.pk,
+            ProposalDraft(closed.storage_inputs(), timezone.now() + timedelta(days=1)),
+            expected_version=cycle.version,
+        ),
+    )
+    if registered:
+        # The builder runs and refuses on its own: this graph has no client authority.
+        assert isinstance(outcome, BuildError), outcome
+        assert outcome.code == "ciencia_authority_missing"
+        assert not [
+            sql for sql in statements if sql.lstrip().upper().startswith(WRITES)
+        ]
+    else:
+        _refused_without_writes(outcome, statements)
     assert closed.counts() == before
 
 

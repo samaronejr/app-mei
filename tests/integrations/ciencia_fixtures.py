@@ -1,14 +1,21 @@
-"""Synthetic authority graph for the Ciência assessment acceptance tests."""
+"""Synthetic authority graph for the Ciência assessment and exact-batch tests."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from hashlib import sha256
+from importlib import import_module
 from typing import TYPE_CHECKING
+
+from django.utils import timezone
 
 from apps.clients.models import ClientAssignment
 from apps.core.tenancy import tenant_context
+from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
+from apps.cycles.models import ActionProposal, ServiceCycle
+from apps.cycles.services.approvals import DecisionResult, approve, propose
 from apps.integrations.call_models import ProviderCall
 from apps.integrations.models import AuthorityRecord
 from apps.obligations.models import Document, FiscalDocument
@@ -16,11 +23,16 @@ from tests.integrations.capture_fixtures import CaptureWorld, capture_world, key
 from tests.obligations.fiscal_fixtures import summary
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from datetime import datetime
     from pathlib import Path
     from uuid import UUID
 
     import pytest
     from pytest_django.fixtures import SettingsWrapper
+
+    from apps.accounts.models import User
+    from tests.cycles.cycle_fixtures import CycleSetup
 
 
 def manifestation_kind() -> ActionKind:
@@ -31,11 +43,33 @@ def manifestation_kind() -> ActionKind:
     return ActionKind("fiscal_manifestation")
 
 
+def register_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register the Focus effect for this one test; monkeypatch restores the registry.
+
+    Production registers it only at 22-14. Resolved at call time, so a parent without
+    the registry registers nothing and its propose refuses on its own contract.
+    """
+    if hasattr(import_module("apps.cycles.effects.build"), "FISCAL_EFFECTS"):
+        from apps.cycles.effects.build import FISCAL_EFFECTS  # noqa: PLC0415
+        from apps.integrations.focus import ciencia_binding  # noqa: PLC0415
+
+        monkeypatch.setitem(FISCAL_EFFECTS, manifestation_kind(), ciencia_binding)
+
+
+def outcome(call: Callable[[], object]) -> object:
+    """Run a real command; its result, or the exception it raised, is the assertion."""
+    try:
+        return call()
+    except Exception as error:  # noqa: BLE001 - the outcome is the assertion
+        return error
+
+
 @dataclass
 class CienciaWorld:
     """A real capture graph with private client authority evidence.
 
-    `documents` are the received keys captured as summaries, for the XML import.
+    `documents` are the received keys captured as summaries: for the XML import, and
+    for an exact batch once the test registered the Focus effect.
     """
 
     capture: CaptureWorld
@@ -45,6 +79,74 @@ class CienciaWorld:
     @property
     def tenant_id(self) -> UUID:
         return self.capture.tenant_id
+
+    @property
+    def graph(self) -> CycleSetup:
+        return self.capture.setup.graph
+
+    def ingest_summary(
+        self, index: int = 1, *, version: int = 101, total: str = "1500.25"
+    ) -> FiscalDocument:
+        """Advance one source head through the unchanged fiscal ingest contract."""
+        return self.capture.ingest(
+            version=version, summary={**summary(total=total), "chNFe": key(index)}
+        )
+
+    def attempt(
+        self,
+        *,
+        actor: User | None = None,
+        documents: tuple[FiscalDocument, ...] | None = None,
+        expires_at: datetime | None = None,
+        not_before: datetime | None = None,
+    ) -> object:
+        """Propose exactly the selected keys and the Focus link: a row or a refusal."""
+        selected = self.documents if documents is None else documents
+        with tenant_context(self.tenant_id):
+            cycle = ServiceCycle.objects.get(pk=self.capture.setup.cycle.pk)
+            draft = ProposalDraft(
+                ProposalInput(
+                    action_kind=manifestation_kind(),
+                    step_key="ciencia",
+                    fiscal_document_ids=tuple(row.pk for row in selected),
+                    provider_link_id=self.capture.link.pk,
+                ),
+                expires_at=expires_at or timezone.now() + timedelta(hours=72),
+                not_before=not_before,
+            )
+            return outcome(
+                lambda: propose(
+                    actor or self.graph.staff,
+                    cycle.pk,
+                    draft,
+                    expected_version=cycle.version,
+                )
+            )
+
+    def proposal(
+        self,
+        *,
+        actor: User | None = None,
+        documents: tuple[FiscalDocument, ...] | None = None,
+        expires_at: datetime | None = None,
+    ) -> ActionProposal:
+        """The frozen batch; a refusal fails here, on this assertion."""
+        result = self.attempt(actor=actor, documents=documents, expires_at=expires_at)
+        assert isinstance(result, ActionProposal), result
+        return result
+
+    def approved(self) -> ActionProposal:
+        """The owner approves the assigned accountant's exact finite batch."""
+        proposal = self.proposal()
+        with tenant_context(self.tenant_id):
+            result = outcome(
+                lambda: approve(
+                    self.graph.actor, proposal.pk, expected_version=proposal.version
+                )
+            )
+        assert isinstance(result, DecisionResult), result
+        assert result.executable, result.reasons
+        return result.proposal
 
     def calls(self, *, operation: str = "FC-CIE") -> list[ProviderCall]:
         """Read only this client's scoped registration or reconciliation calls."""

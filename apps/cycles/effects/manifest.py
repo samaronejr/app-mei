@@ -145,11 +145,13 @@ BOUND_COLLECTIONS: Final[dict[ActionKind, frozenset[str]]] = {
 
 
 def kind_unavailable(kind: str) -> bool:
-    """AXRM-022-SCAFFOLD: a stored kind with no registered effect yet (by value).
+    """AXRM-022-SCAFFOLD: a fiscal kind with no registered effect; removed in 22-14.
 
-    22-06b keys this on the registered fiscal effect; removed in 22-14.
+    The registry lives with the builder, which imports this module: read it at call.
     """
-    return kind == ActionKind.FISCAL_MANIFESTATION
+    from apps.cycles.effects.build import FISCAL_EFFECTS  # noqa: PLC0415
+
+    return kind == ActionKind.FISCAL_MANIFESTATION and kind not in FISCAL_EFFECTS
 
 
 MESSAGE_ACTIONS: Final = frozenset(
