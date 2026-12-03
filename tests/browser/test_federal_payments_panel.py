@@ -1,5 +1,6 @@
-"""AXRM-015's Receita Federal section at 1440x900 and 390x844: lists, labels, click."""
+"""AXRM-015's Receita Federal section at 1440x900 and 390x844: lists, labels, clicks."""
 
+import re
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
@@ -10,6 +11,7 @@ from playwright.sync_api import expect
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.models import User
+from apps.audit.models import Event
 from apps.core.tenancy import tenant_context
 from apps.integrations.models import ClientProviderLink, ProviderConnection
 from apps.integrations.serpro.models import PaymentQuery
@@ -135,4 +137,42 @@ def test_the_receita_federal_section_at_both_widths(
     ).to_have_count(0)
     opened.screenshot("AXRM-015-panel-queued")
     axe_check(opened.page)
+    opened.assert_clean_console()
+
+
+def test_the_receipt_button_inside_the_table_submits(
+    live_firm: Callable[..., LiveFirm],
+    open_page: Callable[[LiveFirm, User | None], BrowserPage],
+    settings: SettingsWrapper,
+) -> None:
+    """The row form renders inside the table's `only` include; the click must land."""
+    settings.SERPRO_ENVIRONMENT = "fake"
+    live = live_firm("browser-pagtoweb-receipt", features=FLAGS)
+    path = _seed(live)
+    opened = open_page(live, None)
+    opened.goto(live.url(path))
+    row = opened.page.locator("[data-federal-payment]").filter(
+        has_text="07082207696788000"
+    )
+    with (
+        mock.patch(
+            "apps.integrations.serpro.tasks.emit_payment_receipt_task.delay"
+        ) as delay,
+        opened.page.expect_response(
+            lambda response: response.request.method == "POST"
+        ) as posted,
+    ):
+        row.get_by_role("button", name="Emitir comprovante").click()
+    assert posted.value.status == 302, (
+        f"Emitir comprovante answered {posted.value.status} in a real browser"
+    )
+    assert delay.call_count == 1
+    with tenant_context(live.firm.tenant.pk):
+        assert (
+            Event.objects.filter(
+                action="integrations.payment_receipt_requested"
+            ).count()
+            == 1
+        )
+    expect(opened.page).to_have_url(re.compile(r"#receita-federal$"))
     opened.assert_clean_console()
