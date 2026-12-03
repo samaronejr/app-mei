@@ -1,4 +1,4 @@
-"""Two-session races between a finalizer and an admission (AXRM-045, D-i-1a).
+"""Two-session races, and the finalizers' lock recorder (AXRM-045, D-i-1a, D-i-1b).
 
 A race runs two real entry points on two connections to the worst interleaving their
 lock order allows (review :2145 condition 3). X runs to its pause and holds the
@@ -6,6 +6,10 @@ cycle's first lock. Y, the finalizer, signals ready at the first of two named po
 where it holds the cycle's second lock on the parent, or where it first waits for X
 on the head; the gate records which (:2306 point 2). Main then releases X. Every wait
 is an event or a lock, each bounded, so no sleep decides an outcome.
+
+`LockRecorder` maps each finalizer's statements to the order's positions. It judges
+R2 (the controls FOR SHARE, before the call row), R3 (no connection or link FOR
+UPDATE), and that the owner step and `keep` never both act in one finalization.
 """
 
 from __future__ import annotations
@@ -18,7 +22,32 @@ from typing import TYPE_CHECKING, Any, Final
 
 from django.db import connection, connections, transaction
 
+from apps.clients.models import ClientCompany
+from apps.cycles.models import CycleEvent, ServiceCycle
+from apps.cycles.models import Exception as CycleException
 from apps.integrations import call_protocol
+from apps.integrations.budget_models import ProviderBudget, ProviderReservation
+from apps.integrations.call_models import (
+    FirmProviderCall,
+    FirmProviderCallAttempt,
+    ProviderCall,
+    ProviderCallAttempt,
+    ProviderEffectBarrier,
+)
+from apps.integrations.models import (
+    ClientProviderLink,
+    IntegrationIssue,
+    ProviderConnection,
+)
+from apps.integrations.platform_models import OperatorAlert, SerproPlatformHold
+from apps.integrations.serpro.models import (
+    FirmIntegrationIssue,
+    FirmProviderReservation,
+    PaymentPage,
+    PaymentQuery,
+)
+from apps.obligations.models import FederalConsultation, FiscalSituationReport
+from apps.tenants.models import Tenant
 from tests.integrations import lifecycle_support
 
 if TYPE_CHECKING:
@@ -31,11 +60,42 @@ WAIT: Final = 60
 Outcome = tuple[object, ...]
 RETURNED: Final[Outcome] = ("returned",)
 BUDGET: Final = r"pg_advisory_xact_lock\("
+# Review :2145's order, by table. D-i-2 moves the uncertainty issues to 11.
+ORDER: Final = {
+    1: (Tenant,),
+    2: (ProviderConnection,),
+    3: (ClientProviderLink,),
+    4: (
+        *(ProviderCall, FirmProviderCall, ProviderEffectBarrier),
+        *(ProviderCallAttempt, FirmProviderCallAttempt),
+    ),
+    5: (FiscalSituationReport, FederalConsultation, PaymentQuery, PaymentPage),
+    6: (ClientCompany,),
+    7: (ServiceCycle, CycleEvent, CycleException, IntegrationIssue),
+    8: (FirmIntegrationIssue,),
+    9: (SerproPlatformHold, OperatorAlert),
+    10: (ProviderBudget, ProviderReservation, FirmProviderReservation),
+}
+POSITIONS: Final = {
+    model._meta.db_table: position
+    for position, models in ORDER.items()
+    for model in models
+}
+LOCK: Final = re.compile(
+    r'\bFROM "?(\w+)"?.*?\bFOR (NO KEY UPDATE|KEY SHARE|UPDATE|SHARE)\b', re.DOTALL
+)
+INSERT: Final = re.compile(r'^\s*INSERT INTO "?(\w+)"?')
+CONTROLS: Final = [(1, "SHARE"), (2, "SHARE"), (3, "SHARE")]
 
 
 def lock_on(model: type[Model]) -> str:
     """A pattern for a locking SELECT whose first table is `model`'s."""
     return rf'FROM "?{model._meta.db_table}"?\b.*\bFOR\b'
+
+
+def ended(error: BaseException) -> Outcome:
+    code = getattr(error.__cause__, "sqlstate", None)
+    return ("raised", type(error).__name__, code or str(error))
 
 
 def deadlocked(outcome: object) -> bool:
@@ -122,9 +182,9 @@ def finalizer(
 class Session(threading.Thread):
     """One entry point on its own connection, as the runtime role; its end is kept."""
 
-    def __init__(self, name: str, target: Callable[[], object]) -> None:
+    def __init__(self, name: str, target: Callable[[], object], *gates: Gate) -> None:
         super().__init__(name=name, daemon=True)
-        self.target = target
+        self.target, self.gates = target, gates
         self.outcome: Outcome = ("running",)
 
     def run(self) -> None:
@@ -132,11 +192,13 @@ class Session(threading.Thread):
             with connection.cursor() as cursor:
                 cursor.execute("SET ROLE app_runtime")
                 cursor.execute("SET lock_timeout = '20s'")
-            self.target()
+            with ExitStack() as stack:
+                for gate in self.gates:
+                    stack.enter_context(connection.execute_wrapper(gate))
+                self.target()
             self.outcome = RETURNED
         except Exception as error:  # noqa: BLE001 - every end is the witness's evidence
-            code = getattr(error.__cause__, "sqlstate", None)
-            self.outcome = ("raised", type(error).__name__, code or str(error))
+            self.outcome = ended(error)
         finally:
             connections.close_all()
 
@@ -179,6 +241,30 @@ def race(
     return {session.name: session.outcome for session in (first, second)}
 
 
+def edge(
+    holder: tuple[Session, Gate], actor: Callable[[], object], insert: Gate
+) -> dict[str, Outcome]:
+    """Hold one lock in a session; run `actor` here under a short lock_timeout."""
+    session, held = holder
+    session.start()
+    try:
+        held.reached.wait(WAIT)
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '2s'")
+        try:
+            with connection.execute_wrapper(insert):
+                actor()
+            acted = RETURNED
+        except Exception as error:  # noqa: BLE001 - every end is the witness's evidence
+            acted = ended(error)
+        with connection.cursor() as cursor:
+            cursor.execute("RESET lock_timeout")
+    finally:
+        held.go.set()
+        session.join(WAIT)
+    return {"actor": acted, session.name: session.outcome}
+
+
 @dataclass
 class Recorder(lifecycle_support.Recorder):
     """Part A's recorder for two sessions: one capture at a time, one snapshot each."""
@@ -190,3 +276,116 @@ class Recorder(lifecycle_support.Recorder):
             with connection.cursor() as cursor:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             super().capture(kind, label, **seen)
+
+
+@dataclass(frozen=True)
+class Lock:
+    """One acquisition: the order's position, the statement's table, mode and phase."""
+
+    position: int
+    table: str
+    mode: str
+    phase: str = "body"
+
+
+@dataclass
+class LockRecorder:
+    """Each watched entry point's acquisitions, in order, one list per call."""
+
+    calls: dict[str, list[list[Lock]]] = field(default_factory=dict)
+    phase: str = "body"
+    current: list[Lock] = field(default_factory=list)
+
+    def __call__(
+        self,
+        execute: Callable[..., object],
+        sql: str,
+        params: object,
+        many: bool,
+        context: object,
+    ) -> object:
+        """Record each lock statement, insert and budget lock as it runs."""
+        if found := LOCK.search(sql):
+            table, mode = found.groups()
+            self.current.append(Lock(POSITIONS.get(table, 0), table, mode, self.phase))
+        elif found := INSERT.match(sql):
+            table = found.group(1)
+            self.current.append(
+                Lock(POSITIONS.get(table, 0), table, "INSERT", self.phase)
+            )
+        elif re.search(BUDGET, sql):
+            self.current.append(Lock(10, "240110", "ADVISORY", self.phase))
+        return execute(sql, params, many, context)
+
+    def watch(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        owner: object,
+        name: str,
+        keep_at: int | None = None,
+    ) -> None:
+        """Record every call of `owner.name`; its `keep` argument runs as keep."""
+        real = getattr(owner, name)
+
+        def watched(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            if keep_at is not None and len(args) > keep_at and args[keep_at]:
+                keep = self.phased("keep", args[keep_at])
+                args = (*args[:keep_at], keep, *args[keep_at + 1 :])
+            self.current = []
+            self.calls.setdefault(name, []).append(self.current)
+            with connection.execute_wrapper(self):
+                return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, watched)
+
+    def phased(self, phase: str, real: Callable[..., Any]) -> Callable[..., Any]:
+        """Tag what `real` acquires with `phase` (the owner step, or keep)."""
+
+        def run(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            before, self.phase = self.phase, phase
+            try:
+                return real(*args, **kwargs)
+            finally:
+                self.phase = before
+
+        return run
+
+
+def r2(locks: list[Lock], controls: int = 3) -> list[str]:
+    """R2: the controls FOR SHARE, in order, first and before the call row."""
+    row = next(
+        (
+            i
+            for i, lock in enumerate(locks)
+            if lock.position == 4 and lock.mode != "INSERT"
+        ),
+        len(locks),
+    )
+    before = [(lock.position, lock.mode) for lock in locks[:row]]
+    want = CONTROLS[:controls]
+    return [] if before == want else [f"R2: {before} before the call row, not {want}"]
+
+
+def r3(locks: list[Lock]) -> list[str]:
+    """R3 (connection and link): a mutex mode, never FOR UPDATE, in the protocol."""
+    return [
+        f"R3: {lock.table} FOR UPDATE"
+        for lock in locks
+        if lock.position in {2, 3} and lock.mode == "UPDATE"
+    ]
+
+
+def owners_with_keep(locks: list[Lock]) -> list[str]:
+    """The owner step and `keep` never both act in one finalization (:2306 point 3).
+
+    D-i-2's R1 names one exception on this ground and no other: a success's receipt
+    takes KEY SHARE on the client (6) before keep's consumer row (5).
+    """
+    phases = {lock.phase for lock in locks}
+    return (
+        ["owners and keep in one finalization"] if {"owner", "keep"} <= phases else []
+    )
+
+
+def judge(locks: list[Lock], controls: int = 3) -> list[str]:
+    return [*r2(locks, controls), *r3(locks), *owners_with_keep(locks)]

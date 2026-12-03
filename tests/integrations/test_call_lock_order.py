@@ -1,26 +1,35 @@
-"""45-call-lifecycle D-i-1a: a finalizer meets an admission at the controls (AXRM-045).
+"""45-call-lifecycle D-i-1: a finalizer meets an admission at the controls (AXRM-045).
 
 Each witness races two real entry points (`lock_order_support`). On the parent,
 PostgreSQL ends one session with `deadlock detected`; at the head, the finalizer
 waits at the tenant row, or at the report, and both commit. Each then asserts the
 committed outcome and ends with the shared check (review :2145, :2306, :2535).
+The finalize cells record R2, R3 and owners vs keep (D-i-1b). Labels: ub (a1), (a2),
+(b), (b3) and (b'), and (f), which is architect (e).
 """
 
 from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
+from datetime import date
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
 
 import pytest
 
 from apps.audit.models import Event
+from apps.audit.services import ObjectRef, record_event
+from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
-from apps.integrations import call_finalization, call_protocol
+from apps.integrations import call_finalization, call_protocol, call_reservation
 from apps.integrations.call_contracts import AdmissionDeniedError, CallRequest
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.serpro import pgmei
+from apps.integrations.serpro import tasks as serpro_tasks
 from apps.integrations.serpro.codec import build_request
+from apps.integrations.serpro.models import PaymentQuery
+from apps.integrations.serpro.work import own_recorded_denial
 from apps.obligations.models import FiscalSituationReport
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
@@ -31,10 +40,12 @@ from tests.integrations.lock_order_support import (
     BUDGET,
     RETURNED,
     Gate,
+    LockRecorder,
     Recorder,
     Session,
     deadlocked,
     finalizer,
+    judge,
     lock_on,
     race,
 )
@@ -42,6 +53,7 @@ from tests.integrations.pgmei_support import GuideWorld, guide_world
 from tests.integrations.sitfis_support import (
     World,
     clock,
+    denied_403,
     envelope,
     protocol_reply,
     report_reply,
@@ -54,6 +66,10 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["clock", "guide_world", "world"]
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _keyed(*keys: str) -> set[UUID]:
@@ -185,6 +201,46 @@ def test_a2_a_refused_emission_and_the_protocol_finalize_meet_at_the_report(
     assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
 
 
+FINALIZE: Final = {
+    # case: (the protocol's reply, the phase that acts, the work it owns)
+    "success": (protocol_reply(0), "keep", set()),
+    "client-403": (denied_403(), "owner", set()),
+    "termo-403": (
+        denied_403("AcessoNegado-ICGERENCIADOR-019"),
+        "owner",
+        {"firm-issue:autorizacao_procurador_ausente:aberta"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FINALIZE))
+def test_finalize_shares_its_controls_before_the_call_row(
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Given a recorder on finalize, its owner step and its keep (R2, R3; :2306).
+    reply, acting, work = FINALIZE[case]
+    mod = sitfis()
+    report, step, recorder = _protocol(world, monkeypatch)
+    locks = LockRecorder()
+    locks.watch(monkeypatch, call_protocol, "finalize", keep_at=2)
+    owner = locks.phased("owner", own_recorded_denial)
+    monkeypatch.setattr(
+        "apps.integrations.call_finalization.own_recorded_denial", owner
+    )
+    world.script(reply)
+    # When the report's protocol call is sent and finalized.
+    recorder.run("protocol", lambda: mod._run(world.tenant_id, report.pk, step))
+    recorder.settle()
+    # Then tenant, connection and link came first, FOR SHARE, and the owner step
+    # and keep never both acted.
+    [finalized] = locks.calls["finalize"]
+    assert judge(finalized) == []
+    assert acting in {lock.phase for lock in finalized}
+    assert_call_invariants(
+        recorder.trace, passes=[("returned", None)], sends=1, owned=frozenset(work)
+    )
+
+
 def _guide(world: GuideWorld, monkeypatch: pytest.MonkeyPatch) -> Recorder:
     """A recorder bound to the cycle's guide call, as Part A binds it."""
     competence = f"{pgmei_support.COMPETENCE}:{pgmei.consolidation_day().isoformat()}"
@@ -294,3 +350,70 @@ def test_b_a_guide_finalize_and_the_guide_settlement_meet_at_the_tenant(
         sends=1,
         owned=frozenset(work),
     )
+
+
+def test_f_a_staff_payments_request_and_a_guide_claim_meet_at_the_link(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a reserved guide, and a staff payments request holding the client
+    # row (ub (f), architect (e)).
+    from apps.integrations.serpro.pagtoweb import PaymentRange  # noqa: PLC0415
+    from apps.integrations.serpro.payments import (  # noqa: PLC0415
+        queue_payment_consultation,
+    )
+
+    key = _sha(f"lock-order-f:{world.link.pk}")
+    with tenant_context(world.tenant_id):
+        record_event(
+            action=pgmei.REQUESTED_EVENT,
+            tenant_id=world.tenant_id,
+            actor=world.termo.actor,
+            obj=ObjectRef("ServiceCycle", str(world.cycle.pk)),
+            metadata={"request_key": key},
+        )
+    guide = call_protocol.reserve(
+        world.tenant_id, world.link.pk, CallRequest("SP-DAS", key, _sha(key), key)
+    )
+    recorder = Recorder(monkeypatch, world.tenant_id, lambda: key, lambda: _keyed(key))
+    # The request's run, enqueued on commit, is held here at the module attribute
+    # it is imported from: never through a task object another test may shadow.
+    runs: list[tuple[object, ...]] = []
+    held = SimpleNamespace(delay=lambda *args: runs.append(args))
+    monkeypatch.setattr(serpro_tasks, "run_payment_query_task", held)
+    staff = Gate("payments", {"client": ("after", lock_on(ClientCompany))}, pause=True)
+    ready = Gate("claim")
+    ready.at(monkeypatch, call_reservation, "lock_controls", "controls", after=True)
+    window = PaymentRange(date(2026, 9, 1), date(2026, 10, 27))
+
+    def request() -> object:
+        with tenant_context(world.tenant_id):
+            return queue_payment_consultation(
+                world.termo.actor,
+                world.termo.client.pk,
+                window,
+                expected_latest=None,
+                nonce="lock-order-f",
+            )
+
+    # When the claim holds its controls and the request inserts its query.
+    outcome = recorder.run(
+        "race",
+        lambda: race(
+            (Session("payments", request, staff), staff),
+            (
+                Session(
+                    "claim", lambda: call_protocol.claim(world.tenant_id, guide.pk)
+                ),
+                ready,
+            ),
+        ),
+    )
+    recorder.settle()
+    # Then the query is inserted under the link's mutex, and the guide is claimed.
+    assert (staff.fired, ready.fired) == ("client", "controls")
+    assert outcome == {"payments": RETURNED, "claim": RETURNED}
+    with tenant_context(world.tenant_id):
+        query = PaymentQuery.objects.get()
+        assert ProviderCall.objects.get(pk=guide.pk).state == CallState.CLAIMED
+    assert runs == [(str(world.tenant_id), str(query.pk))]
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
