@@ -1,6 +1,7 @@
 """Restore every independent attempt before providers may be unpaused."""
 
 from collections import defaultdict
+from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from typing import Final
@@ -76,8 +77,12 @@ def _attempts[Receipt: (JournalRecord, FirmJournalRecord)](
     return [replies.get(row.attempt_id, row) for row in ordered]
 
 
-def _restore_attempt(call: ProviderCall, record: JournalRecord) -> int:
-    """Rebuild one receipt and settle precisely its original transmission."""
+def _restore_attempt(call: ProviderCall, record: JournalRecord) -> Callable[[], int]:
+    """Rebuild and own one receipt; return the step settling its transmission.
+
+    Restore runs in two passes (K4, review :2145): every attempt is observed and
+    owned before any is rewound, settled or metered, so no work row follows 240110.
+    """
     if (
         record.result is None
         and ProviderCallAttempt.objects.filter(
@@ -126,15 +131,19 @@ def _restore_attempt(call: ProviderCall, record: JournalRecord) -> int:
     attempt_call.lease_owner = record.attempt_id
     attempt_call.x_request_tag = record.attempt_id
     attempt_call.dispatch_started_at = record.occurred_at
-    if is_unopened(record.operation, record.result):
-        rewind_unopened(call, record)
+    unopened = is_unopened(record.operation, record.result)
+    if created and not unopened:
+        own_recorded_denial(attempt_call, result)
+
+    def settle() -> int:
+        if unopened:
+            rewind_unopened(call, record)
+        elif created:
+            operation_for(record.operation).policy.settle(attempt_call, result)
         meter(attempt_call, record.attempt_id, result, record.occurred_at)
         return int(created)
-    if created:
-        own_recorded_denial(attempt_call, result)
-        operation_for(record.operation).policy.settle(attempt_call, result)
-    meter(attempt_call, record.attempt_id, result, record.occurred_at)
-    return int(created)
+
+    return settle
 
 
 def _restore(records: list[JournalRecord]) -> int:
@@ -174,7 +183,7 @@ def _restore(records: list[JournalRecord]) -> int:
         or call.business_effect_key != first.business_effect_key
     ):
         raise IntentConflictError
-    count = 0
+    settles = []
     for record in attempts:
         if (
             record.request_digest != first.request_digest
@@ -190,7 +199,8 @@ def _restore(records: list[JournalRecord]) -> int:
             or record.environment != first.environment
         ):
             raise JournalError
-        count += _restore_attempt(call, record)
+        settles.append(_restore_attempt(call, record))
+    count = sum(settle() for settle in settles)
     latest = attempts[-1]
     # Human decisions, later DB attempts and finished outcomes outlive older receipts.
     if (

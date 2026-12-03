@@ -4,8 +4,10 @@ Each witness races two real entry points (`lock_order_support`). On the parent,
 PostgreSQL ends one session with `deadlock detected`; at the head, the finalizer
 waits at the tenant row, or at the report, and both commit. Each then asserts the
 committed outcome and ends with the shared check (review :2145, :2306, :2535).
-The finalize cells record R2, R3 and owners vs keep (D-i-1b). Labels: ub (a1), (a2),
-(b), (b3) and (b'), and (f), which is architect (e).
+The finalize cells record R2, R3 and owners vs keep (D-i-1b); the protocol cells
+record every transaction of a run, and a lapsed claim, under R1-R5 (D-i-2). Labels:
+ub (a1), (a2), (b), (b3) and (b'), and (f), which is architect (e); the notice
+witness (:2145 condition 2) has neither consult's label.
 """
 
 from __future__ import annotations
@@ -22,10 +24,12 @@ from apps.audit.models import Event
 from apps.audit.services import ObjectRef, record_event
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
+from apps.cycles.models import ServiceCycle
+from apps.delivery.notice_authority import NoticeOrigin, lock_notice_scope
 from apps.integrations import call_finalization, call_protocol, call_reservation
 from apps.integrations.call_contracts import AdmissionDeniedError, CallRequest
 from apps.integrations.call_models import CallState, ProviderCall
-from apps.integrations.serpro import pgmei
+from apps.integrations.serpro import pgmei, work
 from apps.integrations.serpro import tasks as serpro_tasks
 from apps.integrations.serpro.codec import build_request
 from apps.integrations.serpro.models import PaymentQuery
@@ -44,9 +48,11 @@ from tests.integrations.lock_order_support import (
     Recorder,
     Session,
     deadlocked,
+    faults,
     finalizer,
     judge,
     lock_on,
+    protocol,
     race,
 )
 from tests.integrations.pgmei_support import GuideWorld, guide_world
@@ -238,6 +244,127 @@ def test_finalize_shares_its_controls_before_the_call_row(
     assert acting in {lock.phase for lock in finalized}
     assert_call_invariants(
         recorder.trace, passes=[("returned", None)], sends=1, owned=frozenset(work)
+    )
+
+
+AUTH_FAILED: Final = "exception:autenticacao_serpro_recusada:aberta"
+UNCERTAIN: Final = "issue:chamada_provedor_incerta:aberta"
+PROTOCOL: Final = {
+    # case: (the protocol's replies, its sends, the work it owns)
+    "success": ((protocol_reply(0),), 1, set()),
+    "uncertain": ((Reply(reset=True),), 1, {UNCERTAIN}),
+    "401-twice": ((Reply(status=401), Reply(status=401)), 2, {AUTH_FAILED}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(PROTOCOL))
+def test_each_protocol_transaction_keeps_the_order(
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Given a recorder on every transaction of a report's protocol run (:2306).
+    replies, sends, owned = PROTOCOL[case]
+    mod = sitfis()
+    report, step, recorder = _protocol(world, monkeypatch)
+    locks = protocol(monkeypatch, mod)
+    world.script(*replies)
+    # When it is reserved, claimed, sent and finalized: a first 401 claimed again
+    # and its reservation inserted, a second 401 owned on the open cycle.
+    recorder.run("protocol", lambda: mod._run(world.tenant_id, report.pk, step))
+    recorder.settle()
+    # Then each took the client before its work rows and the budget (R1-R5).
+    assert faults(locks) == {}
+    assert_call_invariants(
+        recorder.trace, passes=[("returned", None)], sends=sends, owned=frozenset(owned)
+    )
+
+
+def test_a_lapsed_claim_takes_the_client_before_its_quarantine(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a protocol call claimed, its lease lapsed before it was sent (:2306).
+    _, step, recorder = _protocol(world, monkeypatch)
+    locks = LockRecorder()
+    locks.watch(monkeypatch, call_protocol, "claim")
+    body = build_request(step.operation, step.parties, step.data).body
+    digest = hashlib.sha256(body).hexdigest()
+    request = CallRequest(step.operation, step.key, digest, step.key)
+    tenant = world.tenant_id
+
+    def claimed() -> object:
+        row = call_protocol.reserve(tenant, step.link_id, request)
+        return call_protocol.claim(tenant, row.pk)
+
+    ticket = recorder.run("claim", claimed)
+    [call] = world.calls(step.operation)
+    world.clock.advance(seconds=121)
+    # When another claim finds the lease lapsed.
+    recorder.run("lapsed", lambda: call_protocol.claim(tenant, call.pk))
+    recorder.settle()
+    # Then it quarantined the call with the client taken first (R1, R5), and never
+    # sent it.
+    assert faults(locks) == {}
+    assert [call.state for call in world.calls(step.operation)] == [CallState.UNCERTAIN]
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", ticket), ("returned", None)],
+        sends=0,
+        owned=frozenset({UNCERTAIN}),
+    )
+
+
+def test_notice_a_notice_and_a_second_401_owner_meet_at_the_client(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a protocol call answered 401 twice, its owner about to open the failure
+    # on the open cycle, and a notice holding the client row before that cycle.
+    mod = sitfis()
+    report, step, recorder = _protocol(world, monkeypatch)
+    world.script(Reply(status=401), Reply(status=401))
+    notice = Gate("notice", {"client": ("after", lock_on(ClientCompany))}, pause=True)
+    y0, ready = (
+        Gate("owner", pause=True),
+        Gate(
+            "owner",
+            {
+                "cycle": ("after", lock_on(ServiceCycle)),
+                "client": ("before", lock_on(ClientCompany)),
+            },
+        ),
+    )
+    y0.at(monkeypatch, work, "own_client_result", "owner")
+    ready.at(monkeypatch, work, "own_client_result", armed=True)
+    origin = NoticeOrigin("notice", world.termo.client.pk, world.cycle.pk)
+
+    def scope() -> object:
+        with tenant_context(world.tenant_id):
+            return lock_notice_scope(world.termo.actor, origin)
+
+    # When the owner holds the cycle (parent) or reaches the client (head).
+    outcome = recorder.run(
+        "race",
+        lambda: race(
+            (Session("notice", scope, notice), notice),
+            (
+                Session("owner", lambda: mod._run(world.tenant_id, report.pk, step)),
+                ready,
+            ),
+            y0,
+        ),
+    )
+    recorder.settle()
+    # Then the owner waited at the client: the notice commits, and the second 401
+    # is owned once on the cycle.
+    assert (notice.fired, ready.fired) == (
+        "client",
+        "cycle" if deadlocked(outcome) else "client",
+    )
+    assert outcome == {"notice": RETURNED, "owner": RETURNED}
+    assert [call.state for call in world.calls(step.operation)] == [CallState.FAILED]
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", outcome)],
+        sends=2,
+        owned=frozenset({AUTH_FAILED}),
     )
 
 

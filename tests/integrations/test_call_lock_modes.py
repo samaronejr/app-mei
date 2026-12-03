@@ -5,8 +5,10 @@ dispatch barrier (ub (c), architect (c), barrier form). The holder probe pins th
 mode: a finalization times out at the tenant row an admission holds (review :2535).
 The two edge witnesses hold the connection in the controls, or in the firm `_lock`,
 while a firm issue is inserted beside it (architect (f), no ub label). The termo
-cell records the firm finalizer and its restore (D-i-1b). Each witness ends with
-the shared check (:2145, :2306).
+cell records the firm finalizer and its restore (D-i-1b). The receipt, page and
+restore cells record every transaction of a run under R1-R5, and the statement
+cases self-test the recorder (D-i-2). Each witness ends with the shared check
+(:2145, :2306).
 """
 
 from __future__ import annotations
@@ -22,19 +24,33 @@ from django.test import override_settings
 
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
+from apps.cycles.models import ServiceCycle
 from apps.integrations import (
     call_protocol,
     call_reservation,
     firm_calls,
     provider_replay,
 )
-from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
-from apps.integrations.models import FirmAuthorization, ProviderConnection
-from apps.integrations.serpro import payments
+from apps.integrations.budget import BUDGET_LOCK
+from apps.integrations.budget_models import ProviderReservation
+from apps.integrations.call_models import (
+    CallState,
+    FirmProviderCall,
+    ProviderCall,
+    ProviderCallAttempt,
+    ProviderEffectBarrier,
+)
+from apps.integrations.models import (
+    FirmAuthorization,
+    IntegrationIssue,
+    IssueReason,
+    ProviderConnection,
+)
+from apps.integrations.serpro import authorization, payments
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
-from apps.integrations.serpro.models import FirmIntegrationIssue
+from apps.integrations.serpro.models import FirmIntegrationIssue, PaymentQuery
 from apps.integrations.serpro.work import PROC_MISSING, own_firm_condition
-from apps.obligations.models import FederalPayment
+from apps.obligations.models import FederalPayment, FiscalSituationReport
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
 from tests.integrations import pagtoweb_support
@@ -47,14 +63,20 @@ from tests.integrations.lock_order_support import (
     LockRecorder,
     Recorder,
     Session,
+    conform,
     deadlocked,
     edge,
+    faults,
     finalizer,
     judge,
     lock_on,
     owners_with_keep,
+    protocol,
+    r1,
     r2,
     r3,
+    r4,
+    r5,
     race,
 )
 from tests.integrations.pagtoweb_support import World, world
@@ -62,11 +84,14 @@ from tests.integrations.pagtoweb_support import World, world
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from django.db.models import Model
+
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["world"]
 
 ISSUE: Final = rf'^\s*INSERT INTO "?{FirmIntegrationIssue._meta.db_table}"?'
 CONNECTION: Final = {"connection": ("after", lock_on(ProviderConnection))}
+TERMO_019: Final = "AcessoNegado-ICGERENCIADOR-019"
 
 
 def _receipts(world: World, *numbers: str) -> list[UUID]:
@@ -283,10 +308,16 @@ def test_a_firm_issue_opens_beside_a_held_firm_lock(
 def test_the_firm_finalizer_shares_its_controls(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Given a recorder on `firm_finalize` and `_restore_firm` (R2, R3; :2145).
+    # Given a recorder on every firm transaction and `_restore_firm` (:2145).
     locks = LockRecorder()
-    locks.watch(monkeypatch, firm_calls, "firm_finalize")
-    locks.watch(monkeypatch, provider_replay, "_restore_firm")
+    for owner, name in (
+        (authorization, "firm_reserve"),
+        (authorization, "firm_claim"),
+        (firm_calls, "firm_begin_io"),
+        (firm_calls, "firm_finalize"),
+        (provider_replay, "_restore_firm"),
+    ):
+        locks.watch(monkeypatch, owner, name)
     recorder, submit = _termo(world, monkeypatch)
     # When the termo is sent again, and the journal is replayed after a restore.
     recorder.run("submit", submit)
@@ -294,11 +325,9 @@ def test_the_firm_finalizer_shares_its_controls(
         recorder.run("replay", lambda: provider_replay.reconcile(uuid4()))
     recorder.settle()
     # Then the firm finalizer took tenant and connection FOR SHARE before its row,
-    # and no restore took the connection FOR UPDATE.
-    [finalized], restored = locks.calls["firm_finalize"], locks.calls["_restore_firm"]
-    faults = [*r2(finalized, 2), *r3(finalized)]
-    faults += [fault for each in restored for fault in r3(each)]
-    assert faults == []
+    # and every transaction kept the order: no connection FOR UPDATE (R1, R3-R5).
+    [finalized] = locks.calls["firm_finalize"]
+    assert (r2(finalized, 2), faults(locks)) == ([], {})
     assert_call_invariants(
         recorder.trace,
         passes=[("returned", CallState.SUCCESS), ("returned", 0)],
@@ -306,8 +335,94 @@ def test_the_firm_finalizer_shares_its_controls(
     )
 
 
-# D-i-1's cells in Part A's caller x cut table (review :1988, F-2 condition 2).
+def test_each_receipt_transaction_keeps_the_order(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a recorder on every transaction of a found payment's receipt: its
+    # dispatch inserts the effect barrier, a child of the client, before the budget.
+    [payment] = _receipts(world, "DAS000000000045")
+    recorder = _bound(world, monkeypatch, payment)
+    locks = protocol(monkeypatch, payments)
+    world.script(_receipt_reply())
+    # When the receipt is emitted.
+    emitted = recorder.run("emit", _emit(world, payment))
+    recorder.settle()
+    # Then each transaction took the client before the budget (R1, R5).
+    assert faults(locks) == {}
+    assert isinstance(emitted, ProviderCall)
+    assert _states(world) == [CallState.SUCCESS]
+    passes = [("returned", emitted.pk, CallState.SUCCESS)]
+    assert_call_invariants(recorder.trace, passes=passes, sends=1)
+
+
+def test_each_page_transaction_keeps_the_order(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a recorder on every transaction of a consultation's page call, its
+    # claim among them (claim-contention x page; review :2535).
+    def keys() -> list[str]:
+        return [payments._page_key(query, 0) for query in PaymentQuery.objects.all()]
+
+    calls = ProviderCall.objects
+    recorder = Recorder(
+        monkeypatch,
+        world.termo.tenant.pk,
+        lambda: next(iter(keys()), ""),
+        lambda: set(calls.filter(request_key__in=keys()).values_list("pk", flat=True)),
+    )
+    locks = protocol(monkeypatch, payments)
+    world.script(pagtoweb_support.page([pagtoweb_support.item("DAS000000000045")]))
+    # When the page is reserved, claimed, sent and kept.
+    query = recorder.run("consult", world.consult)
+    recorder.settle()
+    # Then each transaction kept the order (R1-R5).
+    assert faults(locks) == {}
+    assert_call_invariants(recorder.trace, passes=[("returned", query)], sends=1)
+
+
+def _forget_attempts() -> None:
+    """A backup older than every attempt's observation, its calls kept (as
+    `test_provider_restore` restores a horizon; the table is append-only)."""
+    with connection.cursor() as cursor:
+        cursor.execute("RESET ROLE")
+        try:
+            cursor.execute("TRUNCATE integrations_providercallattempt")
+        finally:
+            cursor.execute("SET ROLE app_runtime")
+
+
+def test_the_restore_owns_each_attempt_before_it_settles_any(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a receipt whose first 401 was claimed again and answered 403/019 (the
+    # firm's termo), back from a backup taken before either result (K4).
+    [payment] = _receipts(world, "DAS000000000045")
+    recorder = _bound(world, monkeypatch, payment)
+    world.script(Reply(status=401), pagtoweb_support.denied(code=TERMO_019))
+    emitted = recorder.run("emit", _emit(world, payment))
+    assert isinstance(emitted, ProviderCall)
+    recorder.backup("backup", _forget_attempts)
+    locks = LockRecorder()
+    locks.watch(monkeypatch, provider_replay, "_restore")
+    # When the journal is replayed.
+    with override_settings(PROVIDERS_PAUSED=True):
+        recorder.run("replay", lambda: provider_replay.reconcile(uuid4()))
+    recorder.settle()
+    # Then both attempts were owned before either was settled: the termo's firm
+    # issue, then the budget (R1, R5).
+    assert faults(locks) == {}
+    assert_call_invariants(
+        recorder.trace,
+        # The receipt's two attempts and the page's one are observed again.
+        passes=[("returned", emitted.pk, CallState.DENIED), ("returned", 3)],
+        sends=2,
+        owned=frozenset({"firm-issue:autorizacao_procurador_ausente:aberta"}),
+    )
+
+
+# D-i's cells in Part A's caller x cut table (review :1988, F-2 condition 2).
 CELLS: Final = {
+    ("claim-contention", "page"): test_each_page_transaction_keeps_the_order,
     ("claim-contention", "receipt"): test_a_firm_issue_opens_beside_held_controls,
     ("claim-contention", "termo"): test_a_firm_issue_opens_beside_a_held_firm_lock,
     ("settlement-contention", "receipt"): test_c_finalize_meets_a_dispatch_barrier,
@@ -347,3 +462,130 @@ def test_the_recorder_rejects_each_negative(negative: str) -> None:
     rule, locks = NEGATIVES[negative]
     assert judge(GOOD) == []
     assert rule(locks) != []
+
+
+Statement = tuple[str, list[object]] | str
+ROW: Final = uuid4()
+KEY: Final = {"tenant_id": ROW, "client_id": ROW}
+ADVISORY: Final[Statement] = ("SELECT pg_advisory_xact_lock(%s)", [BUDGET_LOCK])
+SAVEPOINT: Final[Statement] = ('SAVEPOINT "s1"', [])
+
+
+def _lock(
+    model: type[Model], tail: str = "FOR UPDATE", joined: str = "", *values: object
+) -> Statement:
+    """A locking SELECT of one row, joining `joined` when named."""
+    join = f' INNER JOIN "{joined}" ON (true)' if joined else ""
+    table = model._meta.db_table
+    sql = f'SELECT 1 FROM "{table}"{join} WHERE "id" = %s {tail}'  # noqa: S608 - fed to the recorder, never run
+    return sql, [ROW, *values]
+
+
+def _insert(model: type[Model], **row: object) -> Statement:
+    names, marks = ", ".join(f'"{name}"' for name in row), ", ".join(["%s"] * len(row))
+    sql = f'INSERT INTO "{model._meta.db_table}" ({names}) VALUES ({marks})'  # noqa: S608 - fed to the recorder, never run
+    return sql, [*row.values()]
+
+
+def _save(model: type[Model], **row: object) -> Statement:
+    table, sets = model._meta.db_table, ", ".join(f'"{name}" = %s' for name in row)
+    sql = f'UPDATE "{table}" SET {sets} WHERE "{table}"."id" = %s'  # noqa: S608 - fed to the recorder, never run
+    return sql, [*row.values(), ROW]
+
+
+def _recorded(*statements: Statement) -> list[Lock]:
+    """Statements through the recorder as one transaction runs them; a name, a phase."""
+    locks = LockRecorder()
+    for each in statements:
+        if isinstance(each, str):
+            locks.phase = each
+        else:
+            locks(lambda *_: None, *each, many=False, context=None)
+    return locks.current
+
+
+CONNECTED: Final = ProviderConnection._meta.db_table
+SAVE: Final = _save(ProviderCall, **KEY, link_id=ROW, retry_of_id=None)
+RECEIPT: Final = _insert(ProviderCallAttempt, **KEY, call_id=ROW)
+CONFORMING: Final[dict[str, list[Statement]]] = {
+    "a joined row outside OF": [
+        _lock(ProviderCall, f'FOR UPDATE OF "{ProviderCall._meta.db_table}"', CONNECTED)
+    ],
+    "a null key": [
+        _lock(ClientCompany, "FOR KEY SHARE"),
+        _lock(ServiceCycle),
+        _insert(IntegrationIssue, **KEY, link_id=None),
+    ],
+    "a first save": [ADVISORY, SAVE],
+    "a new row under the budget": [
+        ADVISORY,
+        _insert(ProviderEffectBarrier, tenant_id=ROW),
+    ],
+    "another advisory lock": [(ADVISORY[0], [BUDGET_LOCK + 1]), _lock(ServiceCycle)],
+    "a savepoint rolled back": [
+        *(_lock(ServiceCycle), SAVEPOINT, _lock(ClientCompany)),
+        *(('ROLLBACK TO SAVEPOINT "s1"', []), ('RELEASE SAVEPOINT "s1"', [])),
+    ],
+    "a call row that never waits": [
+        _lock(FiscalSituationReport),
+        _lock(ProviderCall, "FOR UPDATE SKIP LOCKED"),
+    ],
+    "a call row in _resolve_call": [
+        *(_lock(FiscalSituationReport), "_resolve_call", _lock(ProviderCall)),
+    ],
+    "an uncertainty issue after the budget": [
+        ADVISORY,
+        _lock(IntegrationIssue, "FOR UPDATE", "", IssueReason.CHAMADA_PROVEDOR_INCERTA),
+    ],
+    "the receipt before keep": [
+        *(_lock(ProviderCall), RECEIPT, "keep", _lock(FiscalSituationReport)),
+    ],
+}
+REJECTED: Final[
+    dict[str, tuple[Callable[[list[Lock]], list[str]], list[Statement]]]
+] = {
+    "a joined row": (r3, [_lock(ProviderCall, joined=CONNECTED)]),
+    "a key after the budget": (r1, [ADVISORY, _insert(ProviderReservation, **KEY)]),
+    "a second save's keys": (r1, [ADVISORY, SAVE, SAVE]),
+    "a savepoint released": (
+        r1,
+        [
+            _lock(ServiceCycle),
+            SAVEPOINT,
+            _lock(ClientCompany),
+            ('RELEASE SAVEPOINT "s1"', []),
+        ],
+    ),
+    "a blocking call row after the report": (
+        r4,
+        [_lock(FiscalSituationReport), _lock(ProviderCall)],
+    ),
+    "a work row after the budget": (r5, [ADVISORY, _lock(ServiceCycle)]),
+    "keep after another client lock": (
+        r1,
+        [
+            _lock(ProviderCall),
+            _lock(ClientCompany),
+            "keep",
+            _lock(FiscalSituationReport),
+        ],
+    ),
+    "the receipt before a body row": (
+        r1,
+        [_lock(ProviderCall), RECEIPT, _lock(FiscalSituationReport)],
+    ),
+}
+
+
+@pytest.mark.django_db
+def test_the_recorder_reads_each_statement() -> None:
+    # Given statements as a transaction runs them: joins and OF lists, the keys an
+    # insert or a second save takes, savepoints, locks that never wait, R1's pair.
+    # Then each conforming case conforms, and each negative is rejected by the rule
+    # it breaks (self-tests, no red credit; :2145 condition 4, :2804).
+    read = {case: conform(_recorded(*each)) for case, each in CONFORMING.items()}
+    assert read == {case: [] for case in CONFORMING}
+    missed = [
+        case for case, (rule, each) in REJECTED.items() if not rule(_recorded(*each))
+    ]
+    assert missed == []

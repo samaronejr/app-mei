@@ -42,8 +42,9 @@ def lock_controls(tenant_id: UUID, link_id: UUID) -> tuple[Tenant, ClientProvide
 
     One order for every caller (AXRM-045, review :2145): tenant, connection, link,
     call rows, the consumer's report or query, client, work rows, firm issue,
-    platform hold, the budget last, then uncertainty issues. Budget alerts and
-    daily guide settlements run after commit. The controls are foreign-key parents
+    platform hold, the budget last, then uncertainty issues. D-ii moves budget
+    alerts and daily guide settlements after commit (K5, K11); until then the alert
+    opens inside the budget section. The controls are foreign-key parents
     that act as mutexes, so they are locked FOR NO KEY UPDATE: a child insert's
     KEY SHARE never waits on them. The finalizers take them FOR SHARE.
     """
@@ -81,6 +82,19 @@ def share_controls(tenant_id: UUID, connection_id: UUID, link_id: UUID | None) -
                 "SELECT 1 FROM integrations_clientproviderlink WHERE id = %s FOR SHARE",
                 [link_id],
             )
+
+
+def share_client(client_id: UUID) -> None:
+    """Take the client FOR KEY SHARE at its position (review :2145 condition 2).
+
+    It is the lock a client child's insert takes, moved before work rows and the
+    budget: an outside FOR UPDATE holder makes the protocol wait here, holding none.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT 1 FROM clients_clientcompany WHERE id = %s FOR KEY SHARE",
+            [client_id],
+        )
 
 
 def admit(call: ProviderCall, tenant: Tenant, operation: Operation) -> None:
@@ -167,6 +181,7 @@ def _probe(policy: AdmissionPolicy, call: ProviderCall) -> str:
 
 def uncertain(call: ProviderCall) -> None:
     """Quarantine an ambiguous attempt; never release its maximum exposure."""
+    share_client(call.client_id)
     quarantine(call)
     call.state = CallState.UNCERTAIN
     call.version += 1

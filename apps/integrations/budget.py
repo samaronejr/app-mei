@@ -76,9 +76,16 @@ class BudgetPolicy:
     authority: Callable[[ProviderCall], bool]
 
     def authorize(self, call: ProviderCall) -> bool:
-        """Recheck the held reservation at claim and dispatch, not just enqueue."""
+        """Recheck the held reservation at claim and dispatch, not just enqueue.
+
+        The client comes first: a retry's reservation and a dispatch's barrier are
+        its children, inserted under the budget (review :2145 condition 2).
+        """
+        from apps.integrations.call_state import share_client  # noqa: PLC0415
+
         if not self.authority(call):
             return False
+        share_client(call.client_id)
         if call.state in {CallState.RESERVED, CallState.CLAIMED}:
             lock_budget()
             held = ProviderReservation.objects.filter(
