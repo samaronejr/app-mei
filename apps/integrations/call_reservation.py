@@ -26,6 +26,15 @@ def reserve(tenant_id: UUID, link_id: UUID, request: CallRequest) -> ProviderCal
     assert_no_transaction()
     operation = operation_for(request.operation)
     with tenant_context(tenant_id):
+        candidate = ProviderCall.objects.filter(
+            link_id=link_id, request_key=request.request_key
+        ).first()
+        if (
+            candidate is not None
+            and operation.decision_lock is not None
+            and not operation.decision_lock(candidate)
+        ):
+            return candidate
         tenant, link = lock_controls(tenant_id, link_id)
         existing = (
             ProviderCall.objects.select_for_update()
@@ -97,8 +106,13 @@ def claim(tenant_id: UUID, call_id: UUID) -> Claim | None:
     """Commit one lease; an expired in-flight lease is never another send slot."""
     assert_no_transaction()
     with tenant_context(tenant_id):
-        link_id = ProviderCall.objects.values_list("link_id", flat=True).get(pk=call_id)
-        tenant, link = lock_controls(tenant_id, link_id)
+        candidate = ProviderCall.objects.get(pk=call_id)
+        operation = operation_for(candidate.operation)
+        if operation.decision_lock is not None and not operation.decision_lock(
+            candidate
+        ):
+            return None
+        tenant, link = lock_controls(tenant_id, candidate.link_id)
         call = (
             ProviderCall.objects.select_for_update(skip_locked=True)
             .filter(pk=call_id)
@@ -118,7 +132,6 @@ def claim(tenant_id: UUID, call_id: UUID) -> Claim | None:
             or call.attempts >= MAX_ATTEMPTS
         ):
             return None
-        operation = operation_for(call.operation)
         try:
             admit(call, tenant, operation)
             if call.state == CallState.RETRY and operation.journaled:

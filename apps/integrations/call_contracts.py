@@ -147,6 +147,8 @@ class Operation:
     billing_class: Literal["consulta", "emissao", "incluido_no_plano", "nao_faturada"]
     policy: AdmissionPolicy
     wire_guard: Callable[[Dispatch], AbstractContextManager[None]] | None = None
+    decision_lock: Callable[[ProviderCall], bool] | None = None
+    before_io: Callable[[Dispatch], None] | None = None
 
     @property
     def journaled(self) -> bool:

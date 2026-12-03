@@ -272,10 +272,23 @@ def begin_io(ticket: Claim) -> Dispatch:
     """Authorize once under locks, commit, then durably record intent outside them."""
     assert_no_transaction()
     with tenant_context(ticket.tenant_id):
-        prepared = _prepare(ticket)
+        candidate = ProviderCall.objects.get(
+            pk=ticket.call_id, client_id=ticket.client_id
+        )
+        operation = operation_for(candidate.operation)
+        if operation.decision_lock is not None and not operation.decision_lock(
+            candidate
+        ):
+            prepared: Dispatch | AdmissionDeniedError | StaleClaimError = (
+                AdmissionDeniedError(CallState.AUTHORITY)
+            )
+        else:
+            prepared = _prepare(ticket)
     if isinstance(prepared, (AdmissionDeniedError, StaleClaimError)):
         raise prepared
     dispatch = prepared
+    if operation.before_io is not None:
+        operation.before_io(dispatch)
     if dispatch.journaled:
         provider_journal.append(dispatch.receipt)
     issue_dispatch(dispatch)

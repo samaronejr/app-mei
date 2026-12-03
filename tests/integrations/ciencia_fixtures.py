@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from importlib import import_module
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 from django.utils import timezone
@@ -17,6 +18,8 @@ from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import ActionProposal, ServiceCycle
 from apps.cycles.services.approvals import DecisionResult, approve, propose
+from apps.integrations import call_contracts
+from apps.integrations.call_contracts import CallRequest
 from apps.integrations.call_models import ProviderCall
 from apps.integrations.models import AuthorityRecord
 from apps.obligations.models import Document, FiscalDocument
@@ -55,6 +58,42 @@ def register_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
         from apps.integrations.focus import ciencia_binding  # noqa: PLC0415
 
         monkeypatch.setitem(FISCAL_EFFECTS, manifestation_kind(), ciencia_binding)
+
+
+def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install FC-CIE's complete policy in one step, for this one test.
+
+    Production registers nothing until 22-14; at 22-11 this gives way to the shipped
+    `register()`. Resolved at call time: a parent without the policy installs
+    nothing, and its protocol refuses the unregistered operation on its own.
+    """
+    if find_spec("apps.integrations.focus.ciencia_policy") is None:
+        return
+    from apps.integrations.budget import BudgetPolicy  # noqa: PLC0415
+    from apps.integrations.focus import (  # noqa: PLC0415
+        ciencia_policy,
+        ciencia_recovery,
+    )
+
+    operation = call_contracts.Operation(
+        "FC-CIE",
+        "focus",
+        "v1",
+        "registration",
+        "document_capture",
+        "incluido_no_plano",
+        BudgetPolicy(ciencia_policy.write_authority),
+        decision_lock=ciencia_policy.decision_lock,
+        before_io=ciencia_recovery.before_io,
+    )
+    monkeypatch.setitem(call_contracts._OPERATIONS, "FC-CIE", operation)
+
+
+def request_of(call: ProviderCall) -> CallRequest:
+    """The stored call's own request, as the protocol receives it."""
+    return CallRequest(
+        call.operation, call.request_key, call.request_digest, call.business_effect_key
+    )
 
 
 def outcome(call: Callable[[], object]) -> object:

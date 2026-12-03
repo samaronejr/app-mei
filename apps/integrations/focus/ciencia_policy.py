@@ -1,0 +1,98 @@
+"""Keep R1's authority-first lock order before provider control and call locks."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, cast
+
+from django.utils import timezone
+
+from apps.cycles.models import ActionExecution
+from apps.cycles.services.approvals import revalidate
+from apps.integrations.authority import authority_for
+from apps.integrations.budget_settlement import release
+from apps.integrations.call_models import CallState, ProviderCall
+from apps.obligations.fiscal_dates import CienciaDates
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from apps.obligations.models import FiscalRevision
+
+
+def _admission_end(revision: FiscalRevision) -> datetime:
+    # No guard: R1's rebuild behind the lock refuses an undatable key on this same
+    # locked document, so `from_document` cannot return None here (22-07 answer 5).
+    dates = cast("CienciaDates", CienciaDates.from_document(revision.document))
+    return dates.admission_end
+
+
+def decision_lock(call: ProviderCall) -> bool:
+    """Hold R1 decision locks through reservation, claim, or dispatch-start commit.
+
+    The protocol calls this before tenant/connection/link/call locks, inside its
+    short transaction. Reversing those orders would deadlock with human approval.
+    Invalidations commit before the protocol returns a refusal, without a socket.
+    """
+    if call.proposal_id is None:
+        return False
+    if (
+        call.state in {CallState.CLAIMED, CallState.STARTED}
+        and call.dispatch_started_at is not None
+    ):
+        # claim() can only quarantine this already-started lease, never send again.
+        return True
+    result = revalidate(None, call.proposal_id)
+    revision = call.fiscal_revision
+    if (
+        result.executable
+        and revision is not None
+        and timezone.now() < _admission_end(revision)
+    ):
+        return True
+    current = ProviderCall.objects.select_for_update().get(pk=call.pk)
+    if current.dispatch_started_at is None and current.attempts == 0:
+        release(current)
+        current.state = CallState.CANCELLED
+        current.version += 1
+        current.save(update_fields=["state", "version"])
+    call.state = current.state
+    return False
+
+
+def _referents(call: ProviderCall) -> bool:
+    proposal, revision = call.proposal, call.fiscal_revision
+    if proposal is None or revision is None:
+        return False
+    frozen = json.loads(bytes(proposal.manifest_bytes))
+    binding = frozen["payload"]["binding"]
+    return (
+        call.client_id == proposal.client_id == revision.client_id
+        and call.environment == frozen["payload"]["environment"]
+        and call.environment == call.link.connection.environment
+        and str(call.link_id) == binding["link_id"]
+        and str(call.link.connection_id) == binding["connection_id"]
+        and call.link.provider_company_ref == binding["company_ref"]
+        and any(
+            row["fiscal_revision_id"] == str(revision.pk)
+            and row["semantic_digest"] == revision.semantic_digest
+            and row["chave"] == revision.document.document_key
+            and row["environment"] == call.environment
+            for row in frozen["documents"]
+        )
+        and ActionExecution.objects.filter(
+            proposal=proposal, digest=proposal.digest
+        ).exists()
+    )
+
+
+def write_authority(call: ProviderCall) -> bool:
+    """Repeat exact referents and live authority after the R1 decision fence."""
+    revision = call.fiscal_revision
+    return (
+        _referents(call)
+        and revision is not None
+        and revision.document.current_revision_id == revision.pk
+        and timezone.now() < _admission_end(revision)
+        and authority_for(call.client, "FC-CIE", link=call.link).usable
+    )
