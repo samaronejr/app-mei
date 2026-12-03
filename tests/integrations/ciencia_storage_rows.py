@@ -161,7 +161,8 @@ def fiscal_proposal(
 ) -> ActionProposal:
     """A stored row for this world's document (fiscal unless another kind is given).
 
-    A fiscal row is storable only with cycles 0026 unapplied (the 0024 guard tests).
+    A fiscal row is storable before cycles 0026 and since 0027, which lifts 0026's
+    proposal check.
     """
     return stored_row(
         world.graph,
@@ -247,7 +248,7 @@ def paired_call(world: StorageWorld, operation: str = "FC-CIE") -> ProviderCall:
     """A call bound to an exact proposal and the document's current revision.
 
     The pair constraint binds the operation to both references, never the proposal's
-    kind; cycles 0026 refuses a stored fiscal proposal, so a legacy waiver stands in.
+    kind, so a legacy waiver serves: it is storable in every migration state used here.
     """
     proposal = legacy_proposal(world)
     return provider_call(

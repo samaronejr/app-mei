@@ -36,6 +36,7 @@ __all__ = [
     "read",
     "read_firm",
     "record_epoch",
+    "save_protected",
     "tenant_ids",
 ]
 
@@ -69,6 +70,19 @@ def _save(path: str, raw: bytes) -> None:
     stored = default_storage.save(path, ContentFile(raw))
     if stored != path:
         raise JournalError
+
+
+def save_protected(path: str, raw: bytes) -> None:
+    """Keep bounded recovery bytes and verify the actual stored object before I/O."""
+    assert_no_transaction()
+    if not path.startswith("provider-recovery/") or len(raw) > MAX_RECEIPT_BYTES:
+        raise JournalError
+    try:
+        _save(path, raw)
+        if _bytes(path) != raw:
+            raise JournalError
+    except (OSError, BotoCoreError, ClientError):
+        raise JournalError from None
 
 
 def append(record: JournalRecord | FirmJournalRecord) -> str:
