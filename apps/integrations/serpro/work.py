@@ -21,6 +21,7 @@ from apps.integrations.authority import (
 )
 from apps.integrations.call_contracts import CallResult, Claim
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
+from apps.integrations.call_state import share_client
 from apps.integrations.models import (
     AUTHORITY_CATALOG,
     CODE_NOT_REQUIRED,
@@ -254,6 +255,8 @@ def own_client_result(ticket: Claim) -> None:
         if call.provider != "serpro":
             return
         if call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
+            # The client before the cycle its exception goes on (review :2306).
+            share_client(call.client_id)
             raise_problem(
                 call.client,
                 Problem(
