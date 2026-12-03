@@ -23,6 +23,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.accounts.models import User
+from apps.audit.models import Event as AuditEvent
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.build import BuildError
 from apps.cycles.errors import IllegalTransition, VersionConflict
@@ -31,6 +32,7 @@ from apps.cycles.models import (
     CycleEvent,
     ExceptionInternal,
     ExceptionState,
+    InternalNote,
     ServiceCycle,
 )
 from apps.cycles.models import (
@@ -42,6 +44,7 @@ from apps.cycles.services.exceptions import open_exception, transition_exception
 from apps.integrations import call_dispatch
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.capture import synchronize
+from apps.integrations.focus.ciencia_work import entry_for
 from apps.integrations.models import IntegrationIssue, IssueReason
 from apps.obligations.models import FiscalDocument, FiscalRevision
 from apps.tenants.models import Membership, TenantRole
@@ -62,9 +65,12 @@ from tests.obligations.fiscal_fixtures import COUNTERPART
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from uuid import UUID
 
     from django.test.client import _MonkeyPatchedWSGIResponse
     from pytest_django.fixtures import SettingsWrapper
+
+    from apps.integrations.call_models import ProviderCall
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -746,17 +752,20 @@ def _verified(world: CienciaWorld, keys: int = 1) -> ActionProposal:
 
 
 def _written(world: CienciaWorld) -> list[object]:
-    """Everything a resolution writes: exceptions, entries, records, cycle events."""
+    """Everything a resolution writes: exceptions, entries, records, issues, events."""
     with tenant_context(world.tenant_id):
         exceptions = CycleException.objects.order_by("pk")
         internals = ExceptionInternal.objects.order_by("pk")
         records = CienciaRecord.objects.order_by("pk")
+        issues = IntegrationIssue.objects.order_by("pk")
         return [
             list(exceptions.values_list("state", "version", "due_on", "review_on")),
             list(internals.values_list("manifestation_documents", flat=True)),
             list(records.values_list("resolution", "resolved_by", "resolved_at")),
             list(records.values_list("version", flat=True)),
+            list(issues.values_list("state", "version", "due_on", "evidence_refs")),
             CycleEvent.objects.count(),
+            AuditEvent.objects.count(),
         ]
 
 
@@ -1125,3 +1134,178 @@ def test_a_key_proven_after_its_follow_up_closed_resolves_on_the_newer_one(
     resolved = world.resolve(proposal, 2, OFFICIAL, version=states[1][2])
     assert isinstance(resolved, CycleException), resolved
     assert (resolved.pk, resolved.state) == (states[1][0], ExceptionState.RESOLVED)
+
+
+# 22-09b: an owned key resolves by its record, on its own conclusive evidence, whether
+# its duty sits on the surviving cycle or on one FC-CIE client issue. 22-13 routes it.
+
+RECORD_REFUSED = "Esta chave não possui uma pendência conclusiva aberta."
+
+
+def _without_cycle(world: CienciaWorld, keys: int) -> list[ProviderCall]:
+    """Queue and start `keys` keys, in key order, whose cycle is then gone (D-1)."""
+    world.documents = world.documents[:keys]
+    world.queued()
+    chave = {row.current_revision_id: row.document_key for row in world.documents}
+    calls = sorted(world.calls(), key=lambda row: chave[row.fiscal_revision_id])
+    for call in calls:
+        world.start(call)
+    with tenant_context(world.tenant_id):
+        CienciaRecord.objects.update(cycle_ref=uuid4())
+    return calls
+
+
+def _issues(world: CienciaWorld) -> dict[UUID | None, tuple[str, int, list[str]]]:
+    with tenant_context(world.tenant_id):
+        rows = IntegrationIssue.objects.filter(reason=FOLLOW_UP).values_list(
+            "pk", "state", "version", "evidence_refs"
+        )
+        return {pk: (state, version, refs) for pk, state, version, refs in rows}
+
+
+def test_a_record_resolution_updates_its_cycle_entry_and_closes_it(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _verified(world, 2)
+    monkeypatch.setattr(timezone, "now", lambda: AFTER_DEADLINE)
+    actor = world.graph.actor
+    # Key 2's official event falls on its issue date, before its verified day: the
+    # record's own basis is the issue date.
+    official = {**OFFICIAL, "registered_on": "2026-09-15"}
+    silence = {
+        "outcome": "silence",
+        "confirmed_on": "2026-12-15",
+        "evidence_kind": "professional_attestation",
+        "source": "Consulta oficial de eventos desta chave",
+        "checked_at": "2026-12-16T08:00:00-03:00",
+        "attested_by": str(actor.pk),
+    }
+    steps = [
+        (1, SILENCE, silence, ExceptionState.OPEN, date(2026, 12, 16)),
+        (2, official, official, ExceptionState.RESOLVED, None),
+    ]
+    for index, supplied, stored, state, due_on in steps:
+        before = _record(world, index)
+        resolved = world.resolve_record(before, supplied, version=before.version)
+        assert isinstance(resolved, CienciaRecord), resolved
+        record = _record(world, index)
+        assert (record.resolution, record.resolved_by_id, record.resolved_at) == (
+            stored,
+            actor.pk,
+            AFTER_DEADLINE,
+        )
+        assert record.version == before.version + 1
+        problem, entries = _problem(world)
+        assert [row for row in entries if row["chave"] == key(index)] == [
+            entry_for(record)
+        ]
+        assert (problem.state, problem.due_on) == (state, due_on)
+        with tenant_context(world.tenant_id):
+            events = CycleEvent.objects.filter(
+                type="exception.entry_resolved", payload__record_id=str(record.pk)
+            )
+            audit = AuditEvent.objects.filter(
+                action="integrations.ciencia_entry_resolved", object_id=str(record.pk)
+            )
+            payloads = list(events.values_list("payload", flat=True))
+            audited = list(audit.values_list("actor_id", "object_type", "metadata"))
+        assert payloads == [
+            {
+                "exception_id": str(problem.pk),
+                "record_id": str(record.pk),
+                "outcome": stored["outcome"],
+            }
+        ]
+        assert audited == [(actor.pk, "CienciaRecord", {"outcome": stored["outcome"]})]
+    with tenant_context(world.tenant_id):
+        notes = InternalNote.objects.filter(cycle_id=problem.cycle_id)
+        bodies = list(notes.values_list("body", flat=True))
+    assert bodies == ["Todas as chaves têm resolução conclusiva registrada."]
+
+
+def test_a_resolved_issue_duty_stays_closed_and_a_new_key_opens_another(
+    world: CienciaWorld,
+) -> None:
+    first, second = _without_cycle(world, 2)
+    world.prove(first)
+    record = _record(world, 1)
+    resolved = world.resolve_record(record, OFFICIAL, version=record.version)
+    assert isinstance(resolved, CienciaRecord), resolved
+    closed = _issues(world)
+    assert [(state, refs) for state, _version, refs in closed.values()] == [
+        ("resolvida", [str(record.pk)])
+    ]
+    # Proving key 1 again leaves its resolved duty alone; key 2, proven after that
+    # issue closed, opens a second one and leaves the first untouched.
+    world.prove(first)
+    world.prove(second)
+    later = _record(world, 2)
+    issues = _issues(world)
+    assert _record(world, 1).issue_id == record.issue_id
+    assert issues.pop(record.issue_id) == closed[record.issue_id]
+    assert [(pk, state, refs) for pk, (state, _version, refs) in issues.items()] == [
+        (later.issue_id, "aberta", [str(later.pk)])
+    ]
+    resolved = world.resolve_record(later, OFFICIAL, version=later.version)
+    assert isinstance(resolved, CienciaRecord), resolved
+    assert _issues(world)[later.issue_id][0] == "resolvida"
+
+
+def test_a_record_resolution_refuses_unproven_resolved_stale_and_unscoped_keys(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only key 2 is proven. With no cycle, no later read repeats the portfolio fence.
+    _first, second = _without_cycle(world, 2)
+    world.prove(second)
+    unproven, proven = _record(world, 1), _record(world, 2)
+    outsider = User.objects.create_user(email="outsider@ciencia.test")
+    Membership.objects.create(
+        tenant=world.graph.tenant, user=outsider, role=TenantRole.STAFF_ACCOUNTANT
+    )
+    monkeypatch.setattr(timezone, "now", lambda: AFTER_DEADLINE)
+    before = _written(world)
+    refused = [
+        world.resolve_record(unproven, OFFICIAL, version=unproven.version),
+        world.resolve_record(proven, OFFICIAL, version=proven.version, actor=outsider),
+        world.resolve_record(proven, OFFICIAL, version=proven.version - 1),
+        # Key 2's date is still the conservative issue date.
+        world.resolve_record(proven, SILENCE, version=proven.version),
+    ]
+    assert [type(refusal) for refusal in refused] == [
+        IllegalTransition,
+        Http404,
+        VersionConflict,
+        ValidationError,
+    ]
+    assert str(refused[0]) == RECORD_REFUSED
+    assert _written(world) == before
+    resolved = world.resolve_record(proven, OFFICIAL, version=proven.version)
+    assert isinstance(resolved, CienciaRecord), resolved
+    after = _written(world)
+    twice = world.resolve_record(proven, OFFICIAL, version=resolved.version)
+    assert isinstance(twice, IllegalTransition), twice
+    assert str(twice) == RECORD_REFUSED
+    assert _written(world) == after
+
+
+def test_a_capability_lapse_inside_a_record_resolution_refuses_and_writes_nothing(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (call,) = _without_cycle(world, 1)
+    world.prove(call)
+    record = _record(world, 1)
+    module = resolution()
+    fence = module.load_client
+
+    def then_lapse(user: User, tenant: UUID, client: UUID, *, lock: bool) -> object:
+        # The seat lapses after the portfolio fence, inside the command's lock; with
+        # no cycle, nothing after require_actor checks the actor again.
+        found = fence(user, tenant, client, lock=lock)
+        Membership.objects.filter(tenant_id=tenant, user=user).update(is_active=False)
+        return found
+
+    monkeypatch.setattr(module, "load_client", then_lapse)
+    before = _written(world)
+    refused = world.resolve_record(record, OFFICIAL, version=record.version)
+    assert isinstance(refused, PermissionDenied), refused
+    assert _written(world) == before

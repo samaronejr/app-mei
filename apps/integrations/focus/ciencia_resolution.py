@@ -10,6 +10,7 @@ from django.db import transaction
 from django.http import Http404
 from django.utils import timezone
 
+from apps.audit.services import ObjectRef, record_event
 from apps.clients.maintenance import load_client
 from apps.cycles.capabilities import CYCLES_OPERATE
 from apps.cycles.errors import IllegalTransition
@@ -30,7 +31,13 @@ from apps.cycles.services.cycle import (
 )
 from apps.cycles.services.exceptions import transition_exception
 from apps.integrations.ciencia_models import CienciaRecord
-from apps.integrations.focus.ciencia_work import update_due
+from apps.integrations.focus.ciencia_work import (
+    entry_for,
+    update_due,
+    update_issue,
+)
+from apps.integrations.models import IntegrationIssue
+from apps.obligations.fiscal_dates import CienciaDates
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -208,3 +215,92 @@ def resolve_entry(
                 ),
             )
         return problem
+
+
+def resolve_record(
+    actor: User,
+    record_id: UUID,
+    *,
+    expected_version: int,
+    resolution: dict[str, str],
+) -> CienciaRecord:
+    """Resolve owned recovered work even when its original approval no longer exists."""
+    with transaction.atomic():
+        candidate = CienciaRecord.objects.get(pk=record_id)
+        load_client(actor, tenant_id(), candidate.client_id, lock=True)
+        require_actor(actor, CYCLES_OPERATE)
+        record = CienciaRecord.objects.select_for_update().get(pk=record_id)
+        check_version(record.version, expected_version)
+        if record.confirmed_at is None or record.resolution is not None:
+            message = "Esta chave não possui uma pendência conclusiva aberta."
+            raise IllegalTransition(message)
+        dates = CienciaDates(record.issued_on, record.authorized_on, record.annex_ii)
+        evidence = _evidence(
+            {
+                "authorized_on": record.authorized_on,
+                "general_deadline": dates.general_deadline.isoformat(),
+                "basis_date": record.issued_on.isoformat(),
+            },
+            resolution,
+            actor.pk,
+        )
+        record.resolution = evidence
+        record.resolved_by = actor
+        record.resolved_at = timezone.now()
+        record.version += 1
+        record.save(
+            update_fields=["resolution", "resolved_by", "resolved_at", "version"]
+        )
+        if record.cycle_exception_id is not None:
+            problem = CycleException.objects.select_for_update().get(
+                pk=record.cycle_exception_id, client_id=record.client_id
+            )
+            internal = ExceptionInternal.objects.select_for_update().get(
+                exception=problem
+            )
+            internal.manifestation_documents = [
+                entry_for(record) if row["chave"] == record.document_key else row
+                for row in internal.manifestation_documents
+            ]
+            internal.save(update_fields=["manifestation_documents"])
+            update_due(problem, internal.manifestation_documents)
+            if problem.due_on is None:
+                if problem.state == ExceptionState.OPEN:
+                    problem = transition_exception(
+                        actor,
+                        problem.pk,
+                        ExceptionState.HANDLING,
+                        expected_version=problem.version,
+                    )
+                problem = transition_exception(
+                    actor,
+                    problem.pk,
+                    ExceptionState.RESOLVED,
+                    expected_version=problem.version,
+                    note="Todas as chaves têm resolução conclusiva registrada.",
+                )
+            cycle = load_cycle(actor, problem.cycle_id)
+            emit(
+                cycle,
+                actor,
+                "exception.entry_resolved",
+                aggregate=problem,
+                payload={
+                    "exception_id": str(problem.pk),
+                    "record_id": str(record.pk),
+                    "outcome": evidence["outcome"],
+                },
+            )
+        if record.issue_id is not None:
+            issue = IntegrationIssue.objects.select_for_update().get(
+                pk=record.issue_id, client_id=record.client_id
+            )
+            update_issue(issue)
+        record_event(
+            action="integrations.ciencia_entry_resolved",
+            tenant_id=record.tenant_id,
+            actor=actor,
+            obj=ObjectRef("CienciaRecord", str(record.pk)),
+            metadata={"outcome": evidence["outcome"]},
+        )
+        return record
