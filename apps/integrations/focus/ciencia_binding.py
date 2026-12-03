@@ -1,7 +1,8 @@
-"""Supply Focus's exact client authority and destination to a Ciencia batch."""
+"""Bind a Ciencia batch to Focus's exact authority and destination; queue its calls."""
 
 from __future__ import annotations
 
+import json
 from hashlib import sha256
 from typing import TYPE_CHECKING, cast
 
@@ -9,8 +10,12 @@ from django.utils import timezone
 
 from apps.core.flags import tenant_row_has
 from apps.cycles.effects.build import BuildError, FiscalBinding
+from apps.cycles.effects.manifest import canonicalize
 from apps.integrations.authority import authority_for
+from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.focus.adapter import request_digest
 from apps.integrations.models import ClientProviderLink, ProviderConnection
+from apps.integrations.transport_types import ProviderRequest
 from apps.tenants.models import Tenant
 
 if TYPE_CHECKING:
@@ -18,7 +23,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from apps.cycles.effects.inputs import ProposalInput
-    from apps.cycles.models import ServiceCycle
+    from apps.cycles.models import ActionProposal, ServiceCycle
 
 
 def bind(cycle: ServiceCycle, spec: ProposalInput, now: datetime) -> FiscalBinding:
@@ -97,3 +102,52 @@ def bind(cycle: ServiceCycle, spec: ProposalInput, now: datetime) -> FiscalBindi
             },
         },
     )
+
+
+def registration_request(chave: str) -> ProviderRequest:
+    """Build the only manifestation body the closed FC-CIE route accepts."""
+    return ProviderRequest(subject=chave, body=b'{"tipo":"ciencia"}')
+
+
+def queue_batch(proposal: ActionProposal) -> None:
+    """Persist one unsent registration per approved key inside the R1 transaction."""
+    frozen = json.loads(bytes(proposal.manifest_bytes))
+    binding = frozen["payload"]["binding"]
+    for document in frozen["documents"]:
+        chave = document["chave"]
+        effect_key = sha256(
+            canonicalize(
+                [
+                    str(proposal.tenant_id),
+                    str(proposal.client_id),
+                    document["environment"],
+                    "ciencia",
+                    chave,
+                ]
+            )
+        ).hexdigest()
+        request_key = sha256(
+            canonicalize([str(proposal.pk), proposal.revision, proposal.digest, chave])
+        ).hexdigest()
+        ProviderCall.objects.get_or_create(
+            tenant_id=proposal.tenant_id,
+            client_id=proposal.client_id,
+            request_key=request_key,
+            defaults={
+                "link_id": binding["link_id"],
+                "proposal": proposal,
+                "fiscal_revision_id": document["fiscal_revision_id"],
+                "operation": "FC-CIE",
+                "operation_revision": "v1",
+                "operation_class": "registration",
+                "provider": "focus",
+                "environment": document["environment"],
+                "business_effect_key": effect_key,
+                "request_digest": request_digest(registration_request(chave)),
+                "state": CallState.QUEUED,
+                "connection_version": binding["connection_version"],
+                "link_version": binding["version"],
+                "credential_generation": binding["credential_generation"],
+                "billing_class": "incluido_no_plano",
+            },
+        )

@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import date, timedelta
+from hashlib import sha256
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models.signals import pre_save
 from django.utils import timezone
 
 from apps.authz.approvals import APPROVE, lock_authorities
@@ -32,6 +34,7 @@ from apps.cycles.effects.manifest import (
     ActionKind,
     EffectManifestV1,
     FiscalDocumentEffect,
+    canonicalize,
 )
 from apps.cycles.models import ActionExecution, ActionProposal, Approval, CycleEvent
 from apps.cycles.services.approvals import (
@@ -40,8 +43,11 @@ from apps.cycles.services.approvals import (
     revalidate,
 )
 from apps.delivery.models import OutboundMessage
+from apps.integrations.call_models import ProviderCall
+from apps.integrations.focus.adapter import request_digest
 from apps.integrations.models import AuthorityRecord, ClientProviderLink
 from apps.integrations.models import ProviderConnection as Connection
+from apps.integrations.transport_types import ProviderRequest
 from apps.obligations.models import Document, FiscalDocument, FiscalRevision
 from apps.tenants.models import Tenant
 from tests.cycles.manifest_fixtures import (
@@ -66,6 +72,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from pytest_django.fixtures import SettingsWrapper
+
+    from apps.cycles.effects.manifest import JSONValue
 
 
 def _manifest() -> EffectManifestV1:
@@ -394,10 +402,10 @@ INVALIDATED = {
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("change", list(INVALIDATED))
-def test_execution_invalidates_changed_approved_inputs_without_an_effect(
+def test_execution_invalidates_changed_approved_inputs_before_queuing(
     world: CienciaWorld, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    """The live rebuild's own reason; the kind's executor (22-07) is never reached."""
+    """The live rebuild's own reason, before any marker, message or queued call."""
     proposal = world.approved()
     link = world.capture.link
     if change == "revision":
@@ -431,6 +439,128 @@ def test_execution_invalidates_changed_approved_inputs_without_an_effect(
             "proposal.created",
             "proposal.invalidated",
         ]
+    assert world.calls() == []
+
+
+# 22-07a: an approved batch is only queued, inside the execution transaction.
+
+REGISTRATION = b'{"tipo":"ciencia"}'
+
+
+def _key(*parts: JSONValue) -> str:
+    return sha256(canonicalize(list(parts))).hexdigest()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_executor_queues_one_unsent_registration_per_key(world: CienciaWorld) -> None:
+    link = world.capture.link
+    with tenant_context(world.tenant_id):
+        # Distinct versions: a call that copies the wrong one cannot pass.
+        Connection.objects.filter(pk=link.connection_id).update(version=3)
+        ClientProviderLink.objects.filter(pk=link.pk).update(
+            version=5, credential_generation=7
+        )
+    proposal = world.queued()
+    calls = world.calls()
+    with tenant_context(world.tenant_id):
+        marker = ActionExecution.objects.get(proposal=proposal)
+        events = CycleEvent.objects.filter(aggregate_id=proposal.pk)
+        assert sorted(events.values_list("type", flat=True)) == [
+            "proposal.approved",
+            "proposal.created",
+            "proposal.queued",
+        ]
+    assert marker.action_kind == manifestation_kind()
+    unsent = {
+        "link_id": link.pk,
+        "proposal_id": proposal.pk,
+        "connection_version": 3,
+        "link_version": 5,
+        "credential_generation": 7,
+        "operation": "FC-CIE",
+        "operation_revision": "v1",
+        "operation_class": "registration",
+        "provider": "focus",
+        "environment": "fake",
+        "state": "na_fila",
+        "billing_class": "incluido_no_plano",
+        "attempts": 0,
+        "dispatch_started_at": None,
+    }
+    assert [{name: getattr(call, name) for name in unsent} for call in calls] == [
+        unsent
+    ] * len(world.documents)
+    assert {
+        str(call.fiscal_revision_id): (
+            call.request_key,
+            call.business_effect_key,
+            call.request_digest,
+        )
+        for call in calls
+    } == {
+        str(row.current_revision_id): (
+            _key(
+                str(proposal.pk), proposal.revision, proposal.digest, row.document_key
+            ),
+            _key(
+                str(world.tenant_id),
+                str(proposal.client_id),
+                row.environment,
+                "ciencia",
+                row.document_key,
+            ),
+            request_digest(
+                ProviderRequest(subject=row.document_key, body=REGISTRATION)
+            ),
+        )
+        for row in world.documents
+    }
+    with tenant_context(world.tenant_id):
+        replay = execute(
+            world.graph.staff, proposal.pk, expected_version=proposal.version
+        )
+    assert (replay.executed, replay.replayed) == (True, True)
+    assert [call.pk for call in world.calls()] == [call.pk for call in calls]
+
+
+class EventRefusedError(Exception):
+    """Injected at the queue event, after the marker and every call were written."""
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_failure_after_the_queue_rolls_back_the_marker_and_every_call(
+    world: CienciaWorld,
+) -> None:
+    """The calls exist when the event is written, and its failure takes them back."""
+    proposal = world.approved()
+    seen: list[tuple[int, int]] = []
+
+    def refuse(instance: CycleEvent, **_: object) -> None:
+        if instance.type == "proposal.queued":
+            seen.append(
+                (
+                    ActionExecution.objects.filter(proposal=proposal).count(),
+                    ProviderCall.objects.filter(proposal=proposal).count(),
+                )
+            )
+            raise EventRefusedError
+
+    pre_save.connect(refuse, sender=CycleEvent, weak=False)
+    try:
+        with tenant_context(world.tenant_id):
+            result = outcome(
+                lambda: execute(
+                    world.graph.staff, proposal.pk, expected_version=proposal.version
+                )
+            )
+    finally:
+        pre_save.disconnect(refuse, sender=CycleEvent)
+    assert isinstance(result, EventRefusedError), result
+    assert seen == [(1, len(world.documents))]
+    with tenant_context(world.tenant_id):
+        kept = ActionProposal.objects.get(pk=proposal.pk)
+        assert not ActionExecution.objects.filter(proposal=proposal).exists()
+    assert (kept.state, kept.version) == (proposal.state, proposal.version)
     assert world.calls() == []
 
 

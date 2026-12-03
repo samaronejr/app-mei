@@ -2,15 +2,14 @@
 
 import json
 from dataclasses import dataclass
-from typing import Literal, assert_never
+from typing import assert_never
 from uuid import UUID
 
-from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
 from apps.accounts.models import User
-from apps.cycles.effects.build import initiation_capability
+from apps.cycles.effects.build import FISCAL_EFFECTS, initiation_capability
 from apps.cycles.effects.delivery import message_intent
 from apps.cycles.effects.inputs import ProposalInput
 from apps.cycles.effects.manifest import ActionKind
@@ -177,25 +176,6 @@ def _queue(proposal: ActionProposal, actor: User, spec: ProposalInput) -> None:
         record(message, message.state, actor=actor, code="enqueued")
 
 
-ExecutableKind = Literal[
-    ActionKind.CLIENT_PUBLICATION,
-    ActionKind.EMAIL_NOTICE,
-    ActionKind.REQUEST_WAIVER,
-    ActionKind.CYCLE_COMPLETION,
-]
-
-
-def _executable_kind(kind: ActionKind) -> ExecutableKind:
-    """AXRM-022-SCAFFOLD: refuse the fiscal kind before any execution marker.
-
-    Replaced in 22-07 by the registered Ciencia executor.
-    """
-    if kind == ActionKind.FISCAL_MANIFESTATION:
-        msg = "A ciência da operação ainda não pode ser executada."
-        raise ValidationError(msg, code="fiscal_manifestation_unavailable")
-    return kind
-
-
 def _may_execute(scope: LockedScope, proposal: ActionProposal) -> None:
     scope.require(initiation_capability(proposal.action_kind))
 
@@ -222,11 +202,12 @@ def _before_marker(
 def execute(
     actor: User, proposal_id: UUID, *, expected_version: int
 ) -> ExecutionResult:
-    """Revalidate all four effects under locks held until their durable writes.
+    """Revalidate exact effects under locks held until their durable writes.
 
     One fence decides on the LOCKED row before any write-capable work: it refuses a
     CONFLICT itself, an intent another proposal's receipt holds is refused here, and an
-    exact receipt is replayed without running anything again.
+    exact receipt is replayed without running anything again. A fiscal batch is only
+    queued: one unsent call per key, written in this transaction after its marker.
     """
     locked = _fenced_proposal(actor, proposal_id, expected_version, _may_execute)
     scope, proposal, spec, _decisions, state, _receipt = locked
@@ -242,7 +223,6 @@ def execute(
     require_actor(fresh_actor, initiation_capability(spec.action_kind))
     if not decision.executable:
         return ExecutionResult(proposal, executed=False)
-    kind = _executable_kind(spec.action_kind)
     ActionExecution.objects.create(
         tenant_id=proposal.tenant_id,
         client_id=proposal.client_id,
@@ -251,10 +231,10 @@ def execute(
         proposal_revision=proposal.revision,
         digest=proposal.digest,
         business_intent_key=proposal.business_intent_key,
-        action_kind=kind,
+        action_kind=spec.action_kind,
         executed_by=fresh_actor,
     )
-    match kind:
+    match spec.action_kind:
         case ActionKind.CLIENT_PUBLICATION:
             _publish(proposal)
             _queue(proposal, fresh_actor, spec)
@@ -270,6 +250,8 @@ def execute(
             )
         case ActionKind.CYCLE_COMPLETION:
             apply_completion(fresh_actor, proposal, spec)
+        case ActionKind.FISCAL_MANIFESTATION:
+            FISCAL_EFFECTS[spec.action_kind].queue_batch(proposal)
         case unknown:
             assert_never(unknown)
     proposal.version += 1
@@ -280,7 +262,11 @@ def execute(
         cycle_id=proposal.cycle_id,
         actor=fresh_actor,
         type="proposal.queued"
-        if spec.action_kind is ActionKind.EMAIL_NOTICE
+        if spec.action_kind
+        in {
+            ActionKind.EMAIL_NOTICE,
+            ActionKind.FISCAL_MANIFESTATION,
+        }
         else "proposal.executed",
         aggregate_type="ActionProposal",
         aggregate_id=proposal.pk,

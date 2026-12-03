@@ -68,6 +68,7 @@ from tests.cycles.completion_fixtures import (
 )
 from tests.cycles.publication_fixtures import publication_graph
 from tests.cycles.test_approval_revocation import reviewable
+from tests.integrations.ciencia_fixtures import manifestation_kind
 from tests.integrations.ciencia_storage_rows import (
     RowShape,
     legacy_proposal,
@@ -464,6 +465,30 @@ def test_a_wrong_legacy_kind_marker_on_a_waiver_is_a_conflict_not_a_replay(
             graph.actor, proposal.pk, expected_version=proposal.version
         ).proposal
     marker(approved, action_kind=ActionKind.EMAIL_NOTICE)
+    before = _markers(approved)
+    outcome, statements = _attempt(
+        world.tenant_id,
+        lambda: execute(graph.staff, approved.pk, expected_version=approved.version),
+    )
+    assert isinstance(outcome, MarkerConflict), outcome
+    _no_dml(statements)
+    assert _markers(approved) == before
+    with tenant_context(world.tenant_id):
+        request = EvidenceRequest.objects.get(pk=world.capture.setup.request.pk)
+    assert request.state != RequestState.WAIVED
+
+
+def test_a_fiscal_marker_on_a_legacy_waiver_is_a_conflict_not_a_replay(
+    world: StorageWorld,
+) -> None:
+    """22-07a lets the fiscal marker be stored: the waiver still refuses it."""
+    proposal = legacy_proposal(world)
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        approved = approve(
+            graph.actor, proposal.pk, expected_version=proposal.version
+        ).proposal
+    marker(approved, action_kind=manifestation_kind())
     before = _markers(approved)
     outcome, statements = _attempt(
         world.tenant_id,

@@ -82,6 +82,10 @@ class FiscalEffect(Protocol):
         """Read the locked client authority and exact provider destination."""
         ...
 
+    def queue_batch(self, proposal: ActionProposal) -> None:
+        """Persist one unsent call per approved key, in the execution transaction."""
+        ...
+
 
 # By action kind: empty in production until 22-14; tests register through a fixture.
 FISCAL_EFFECTS: dict[str, FiscalEffect] = {}
