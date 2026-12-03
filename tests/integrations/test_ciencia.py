@@ -17,8 +17,9 @@ import pytest
 from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
-from apps.cycles.models import CycleEvent, ExceptionInternal
+from apps.cycles.models import CycleEvent, ExceptionInternal, InternalNote
 from apps.cycles.models import Exception as CycleException
+from apps.cycles.services.exceptions import transition_exception
 from apps.integrations import call_dispatch
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.models import AuthorityRecord
@@ -289,3 +290,43 @@ def test_professional_annex_ii_note_shortens_the_unconditional_followup(
     assert entries[0]["deadline"] == "2026-09-25"
     assert entries[0]["general_deadline"] == "2026-12-14"
     assert entries[0]["deadline_rule"] == "annex_ii_minimum"
+
+
+def test_staff_records_the_external_conclusive_resolution_without_a_provider_write(
+    world: CienciaWorld,
+) -> None:
+    world.documents = world.documents[:1]
+    proposal = world.registered()
+    actor = world.graph.actor
+    followup, _rows = _entries(world)
+    with tenant_context(world.tenant_id):
+        handling = transition_exception(
+            actor, followup.pk, "em_tratamento", expected_version=followup.version
+        )
+    evidence = {
+        "outcome": "official_event",
+        "event": "confirmacao",
+        "registered_on": "2026-09-20",
+        "protocol": "891170005150285",
+    }
+    resolved = world.resolve(proposal, 1, evidence, version=handling.version)
+    assert isinstance(resolved, CycleException), resolved
+    assert resolved.state == "resolvida"
+    _resolved, entries = _entries(world)
+    assert (entries[0]["resolution"], entries[0]["resolved_by"]) == (
+        evidence,
+        str(actor.pk),
+    )
+    assert entries[0]["resolved_at"] == START.isoformat()
+    with tenant_context(world.tenant_id):
+        record = CienciaRecord.objects.get(document_key=key(1))
+        notes = InternalNote.objects.filter(cycle_id=resolved.cycle_id)
+        bodies = list(notes.values_list("body", flat=True))
+    assert (record.resolution, record.resolved_by_id, record.resolved_at) == (
+        evidence,
+        actor.pk,
+        START,
+    )
+    assert bodies == [
+        "Todas as chaves têm resolução conclusiva registrada individualmente."
+    ]
