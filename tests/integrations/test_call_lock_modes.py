@@ -1,9 +1,12 @@
-"""45-call-lifecycle D-i-1a: the finalizer's controls are shared (AXRM-045).
+"""45-call-lifecycle D-i-1: the controls' lock modes, and the finalizers' (AXRM-045).
 
 (c) races a receipt's client-cause 403 finalization against another receipt's
 dispatch barrier (ub (c), architect (c), barrier form). The holder probe pins the
 mode: a finalization times out at the tenant row an admission holds (review :2535).
-Each witness ends with the shared check (:2145, :2306).
+The two edge witnesses hold the connection in the controls, or in the firm `_lock`,
+while a firm issue is inserted beside it (architect (f), no ub label). The termo
+cell records the firm finalizer and its restore (D-i-1b). Each witness ends with
+the shared check (:2145, :2306).
 """
 
 from __future__ import annotations
@@ -11,15 +14,26 @@ from __future__ import annotations
 import base64
 import json
 from typing import TYPE_CHECKING, Final
+from uuid import UUID, uuid4
 
 import pytest
 from django.db import connection
+from django.test import override_settings
 
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
-from apps.integrations import call_protocol, call_reservation
-from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations import (
+    call_protocol,
+    call_reservation,
+    firm_calls,
+    provider_replay,
+)
+from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
+from apps.integrations.models import FirmAuthorization, ProviderConnection
 from apps.integrations.serpro import payments
+from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
+from apps.integrations.serpro.models import FirmIntegrationIssue
+from apps.integrations.serpro.work import PROC_MISSING, own_firm_condition
 from apps.obligations.models import FederalPayment
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
@@ -29,21 +43,30 @@ from tests.integrations.lock_order_support import (
     BUDGET,
     RETURNED,
     Gate,
+    Lock,
+    LockRecorder,
     Recorder,
     Session,
     deadlocked,
+    edge,
     finalizer,
+    judge,
     lock_on,
+    owners_with_keep,
+    r2,
+    r3,
     race,
 )
 from tests.integrations.pagtoweb_support import World, world
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from uuid import UUID
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["world"]
+
+ISSUE: Final = rf'^\s*INSERT INTO "?{FirmIntegrationIssue._meta.db_table}"?'
+CONNECTION: Final = {"connection": ("after", lock_on(ProviderConnection))}
 
 
 def _receipts(world: World, *numbers: str) -> list[UUID]:
@@ -161,7 +184,166 @@ def test_finalize_times_out_at_the_tenant_an_admission_holds(
     assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
 
 
-# D-i-1a's cell in Part A's caller x cut table (review :1988, F-2 condition 2).
+def _open_firm_issue(world: World) -> Callable[[], object]:
+    """The firm-issue insert outside the controls (`own_firm_condition`)."""
+
+    def open_issue() -> None:
+        with tenant_context(world.termo.tenant.pk):
+            connection = ProviderConnection.objects.get(pk=world.termo.connection.pk)
+            own_firm_condition(connection, PROC_MISSING, ["lock-order-edge"])
+
+    return open_issue
+
+
+def _issues(world: World) -> list[str]:
+    with tenant_context(world.termo.tenant.pk):
+        return list(FirmIntegrationIssue.objects.values_list("reason", flat=True))
+
+
+def test_a_firm_issue_opens_beside_held_controls(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a receipt's dispatch start holding the controls, after its connection.
+    [payment] = _receipts(world, "DAS000000000045")
+    recorder = _bound(world, monkeypatch, payment)
+    world.script(_receipt_reply())  # sent only where the issue cannot open first
+    held = Gate("receipt", CONNECTION, pause=True)
+    held.at(monkeypatch, call_protocol, "begin_io", armed=True)
+    insert = Gate("MainThread", {"insert": ("before", ISSUE)})
+    # When a firm issue is inserted beside it, under a 2 s lock_timeout.
+    outcome = recorder.run(
+        "edge",
+        lambda: edge(
+            (Session("receipt", _emit(world, payment)), held),
+            _open_firm_issue(world),
+            insert,
+        ),
+    )
+    recorder.settle()
+    # Then the insert never waits on the connection's mutex, and the dispatch is
+    # refused on the block that issue names.
+    assert (held.fired, insert.fired) == ("connection", "insert")
+    assert outcome == {"actor": RETURNED, "receipt": RETURNED}
+    assert _issues(world) == [PROC_MISSING]
+    assert _states(world) == [CallState.AUTHORITY]
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
+
+
+def _termo(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Recorder, Callable[[], object]]:
+    """The firm's termo sent again, and a recorder bound to its new firm call."""
+    termo, connection = world.termo, world.termo.connection.pk
+    with tenant_context(termo.tenant.pk):
+        version = ProviderConnection.objects.get().version
+        old = list(FirmAuthorization.objects.values_list("pk", flat=True))
+    calls = FirmProviderCall.objects
+
+    def key() -> str:
+        sent = calls.exclude(authorization__in=old).values_list("request_key")
+        return next((found for (found,) in sent), "")
+
+    recorder = Recorder(
+        monkeypatch,
+        termo.tenant.pk,
+        key,
+        lambda: set(calls.exclude(authorization__in=old).values_list("pk", flat=True)),
+    )
+    world.script(pagtoweb_support.termo_reply())
+    submission = TermoSubmission(
+        connection, termo.document.pk, version, termo.parties, world.gateway.origin
+    )
+    return (
+        recorder,
+        lambda: submit_termo(termo.actor, termo.tenant.pk, submission).state,
+    )
+
+
+def test_a_firm_issue_opens_beside_a_held_firm_lock(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a termo submission's firm reservation holding its `_lock`.
+    recorder, submit = _termo(world, monkeypatch)
+    held = Gate("termo", CONNECTION, pause=True)
+    held.at(monkeypatch, firm_calls, "_lock", armed=True)
+    insert = Gate("MainThread", {"insert": ("before", ISSUE)})
+    # When a firm issue is inserted beside it, under a 2 s lock_timeout.
+    outcome = recorder.run(
+        "edge",
+        lambda: edge((Session("termo", submit), held), _open_firm_issue(world), insert),
+    )
+    recorder.settle()
+    # Then the insert never waits on the connection's mutex, and the termo is sent.
+    assert (held.fired, insert.fired) == ("connection", "insert")
+    assert outcome == {"actor": RETURNED, "termo": RETURNED}
+    assert _issues(world) == [PROC_MISSING]
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
+
+
+def test_the_firm_finalizer_shares_its_controls(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a recorder on `firm_finalize` and `_restore_firm` (R2, R3; :2145).
+    locks = LockRecorder()
+    locks.watch(monkeypatch, firm_calls, "firm_finalize")
+    locks.watch(monkeypatch, provider_replay, "_restore_firm")
+    recorder, submit = _termo(world, monkeypatch)
+    # When the termo is sent again, and the journal is replayed after a restore.
+    recorder.run("submit", submit)
+    with override_settings(PROVIDERS_PAUSED=True):
+        recorder.run("replay", lambda: provider_replay.reconcile(uuid4()))
+    recorder.settle()
+    # Then the firm finalizer took tenant and connection FOR SHARE before its row,
+    # and no restore took the connection FOR UPDATE.
+    [finalized], restored = locks.calls["firm_finalize"], locks.calls["_restore_firm"]
+    faults = [*r2(finalized, 2), *r3(finalized)]
+    faults += [fault for each in restored for fault in r3(each)]
+    assert faults == []
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", CallState.SUCCESS), ("returned", 0)],
+        sends=1,
+    )
+
+
+# D-i-1's cells in Part A's caller x cut table (review :1988, F-2 condition 2).
 CELLS: Final = {
+    ("claim-contention", "receipt"): test_a_firm_issue_opens_beside_held_controls,
+    ("claim-contention", "termo"): test_a_firm_issue_opens_beside_a_held_firm_lock,
     ("settlement-contention", "receipt"): test_c_finalize_meets_a_dispatch_barrier,
+    ("settlement-contention", "termo"): test_the_firm_finalizer_shares_its_controls,
 }
+GOOD: Final = [
+    Lock(1, "tenants_tenant", "SHARE"),
+    Lock(2, "integrations_providerconnection", "SHARE"),
+    Lock(3, "integrations_clientproviderlink", "SHARE"),
+    Lock(4, "integrations_providercall", "UPDATE"),
+]
+NEGATIVES: Final = {
+    # negative: (the rule that must reject it, the acquisitions)
+    "missing controls": (r2, [GOOD[3]]),
+    "late controls": (r2, [GOOD[3], *GOOD[:3]]),
+    "wrong mode": (r2, [Lock(1, "tenants_tenant", "NO KEY UPDATE"), *GOOD[1:]]),
+    "connection FOR UPDATE": (
+        r3,
+        [*GOOD, Lock(2, "integrations_providerconnection", "UPDATE")],
+    ),
+    "owners and keep": (
+        owners_with_keep,
+        [
+            *GOOD,
+            Lock(6, "clients_clientcompany", "UPDATE", "owner"),
+            Lock(5, "obligations_fiscalsituationreport", "UPDATE", "keep"),
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("negative", sorted(NEGATIVES))
+def test_the_recorder_rejects_each_negative(negative: str) -> None:
+    # Given a finalization in the order, and one way each rule can be broken.
+    # Then the order passes, and the rule it breaks rejects each negative
+    # (self-tests, no red credit; :2145 condition 4).
+    rule, locks = NEGATIVES[negative]
+    assert judge(GOOD) == []
+    assert rule(locks) != []

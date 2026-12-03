@@ -25,7 +25,7 @@ from apps.integrations import call_protocol, firm_calls, provider_replay
 from apps.integrations.budget_models import ProviderBudget
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
 from apps.integrations.models import FirmAuthorization, ProviderConnection
-from apps.integrations.serpro import payments, pgmei, sitfis_tasks
+from apps.integrations.serpro import payments, pgmei, reauthentication, sitfis_tasks
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
 from apps.obligations.models import FederalPayment
 from tests.fakes.provider import Reply
@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pytest_django.fixtures import SettingsWrapper
+
+    from apps.integrations.call_contracts import CallResult, Claim
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["guide_world", "world"]
@@ -122,6 +124,38 @@ def _receipt(world: World, monkeypatch: pytest.MonkeyPatch) -> tuple[Recorder, A
     )
     world.script(Reply(status=401))
     return recorder, lambda: payments.emit_payment_receipt(tenant, das.pk, actor)
+
+
+def _see_the_reopen(monkeypatch: pytest.MonkeyPatch, recorder: Recorder) -> None:
+    """Capture just before the real reopen, so it is judged at its own boundary."""
+
+    def reopened(ticket: Claim, result: CallResult) -> bool:
+        recorder.capture("reopen", "schedule_client_retry")
+        return reauthentication.schedule_client_retry(ticket, result)
+
+    monkeypatch.setattr(call_protocol, "schedule_client_retry", reopened)
+
+
+def _moved_at_a_replay(retry: Snapshot, target: UUID) -> dict[str, list[Snapshot]]:
+    """Finished rows a declared replay moves to attempt 2 (review :2365).
+
+    `in held`: a first 401 whose observations hold no attempt 2. `first and`: a
+    refusal, which is no first 401, whose observations do.
+    """
+    one = next(r for k, r in retry.observations.items() if k[0] == target)
+    two = {(target, uuid4(), "result"): {**one, "attempt_number": 2}}
+    tails: dict[str, list[Snapshot]] = {}
+    for clause, state, observations in (
+        ("in held", CallState.FAILED, retry.observations),
+        ("first and", CallState.AUTHORITY, {**retry.observations, **two}),
+    ):
+        row = {**retry.calls[target], "state": state}
+        base = replace(
+            retry, calls={**retry.calls, target: row}, observations=observations
+        )
+        moved = replace(base, calls={**base.calls, target: {**row, "attempts": 2}})
+        tails[clause] = [base, moved, replace(moved, kind="pass", label="replay")]
+    return tails
 
 
 @pytest.mark.parametrize("refusal", sorted(REFUSED))
@@ -327,6 +361,8 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
     monkeypatch.setitem(vars(task), "apply_async", vars(task).pop("apply_async"))
     _refuse_the_retry(monkeypatch, settings, "moved")
     recorder, emit = _receipt(world, monkeypatch)
+    # The real reopen, seen at a boundary of its own, pins REOPEN's names (:2365).
+    _see_the_reopen(monkeypatch, recorder)
     recorder.run("emit", emit)
     recorder.run("redeliver", emit)
     tenant, report, before = str(world.termo.tenant.pk), str(uuid4()), timezone.now()
@@ -401,6 +437,10 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
         assert fault in found, (*changes, *declared)
     # A first 401 rewritten in place at attempt 1, its state alone, is an I3 fault.
     assert "I3" in faults([*at(send, **was)[: send + 1], replace(retry, **unsure)])
+    # At a declared resolver a first 401 moves only to an attempt its observations
+    # hold, and a finished row that is no first 401 never moves (:2365).
+    for clause, tail in _moved_at_a_replay(retry, target).items():
+        assert "I3" in faults(tail, resolvers={"replay"}), clause
 
 
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
@@ -428,17 +468,14 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"B", "C", "D-i-1b", "D-i-2", "D-ii", "E", "F", "G"})
+LATER: Final = frozenset({"B", "C", "D-i-2", "D-ii", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "receipt"): test_a_receipt_refused_after_its_401_survives_the_replay,
     ("restore", "guide"): test_a_guide_finished_after_its_401_survives_the_replay,
     ("restore", "termo"): test_a_termo_refused_after_its_401_survives_the_replay,
     ("claim-contention", "guide"): "D-ii",  # guide_admission's client lock (K6)
     ("claim-contention", "sitfis"): "D-ii",  # the report lock (K7)
-    ("claim-contention", "receipt"): "D-i-1b",  # the controls' connection (K1)
-    ("claim-contention", "termo"): "D-i-1b",  # the firm `_lock`'s connection (K1)
-    **modes.CELLS,  # D-i-1a: finalize's shared controls (K2)
-    ("settlement-contention", "termo"): "D-i-1b",  # firm_finalize (K3)
+    **modes.CELLS,  # D-i-1: the controls' modes (K1), the finalizers' (K2, K3)
     ("lease-expiry", "termo"): "C",  # C6 (i)
     **{("renewal-401", c): "N/A: only SP-TERMO renews a termo" for c in CLIENTS},
     **{("termo-uncertain-item", c): "N/A: a firm submission's item" for c in CLIENTS},
