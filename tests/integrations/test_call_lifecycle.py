@@ -1,11 +1,13 @@
-"""45-call-lifecycle Parts A and B-1: replay never rewrites a finished call (AXRM-045).
+"""45-call-lifecycle Parts A and B: replay never rewrites a finished call (AXRM-045).
 
 Witnesses drive real callers past a complete first 401 and its refused or answered
 retry, replay the journal (review :882) and end with `assert_call_invariants`; its
 self-test and the caller x cut table follow (:666, :667, :720; :1988, F-2). B-1
 (:3506): a 403's owner, live or on restore, keeps a human decision made after the
 403's dispatch (C2), and a SITFIS retry vetoed before its first byte survives the
-replay of its first 401 (the unopened replay edge, :2420).
+replay of its first 401 (the unopened replay edge, :2420). B-2 (:3506, :3643): a
+worker dying at a second 401, or at the termo's result, leaves it owned where it was
+finalized or restored (C3, :2270), and a late 403 is owned by its cause (C4).
 """
 
 from __future__ import annotations
@@ -75,6 +77,7 @@ if TYPE_CHECKING:
 
     from apps.integrations.call_contracts import CallResult, Claim
     from apps.integrations.call_dispatch import Adapter, Dispatch
+    from apps.integrations.firm_calls import FirmDispatch
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["clock", "guide_world", "report_world", "world"]
@@ -672,17 +675,29 @@ def _at_the_403(
     firm: bool,
     decide: Callable[[], None] | None,
     restored: bool,
+    late: str = "",
 ) -> None:
     """Decide between the 403's dispatch start and its journaled result (:3506);
-    a restored 403's worker dies before finalizing it."""
+    a restored 403's worker dies before finalizing it. A `late` reply finds its
+    claim superseded by a restore, its lease lapsed, or its call moved on (C4)."""
     module, prefix = (firm_calls, "firm_") if firm else (call_protocol, "")
-    names = (f"{prefix}record_result", f"{prefix}finalize")
-    record, final = (getattr(module, name) for name in names)
+    names = (f"{prefix}record_result", f"{prefix}finalize", f"{prefix}claim")
+    record, final, claim = (getattr(module, name) for name in names)
+    rows = FirmProviderCall.objects if firm else ProviderCall.objects
 
-    def recorded(dispatch: object, result: CallResult) -> None:
+    def recorded(dispatch: Dispatch | FirmDispatch, result: CallResult) -> None:
         if decide is not None and result.http_status == 403:
             decide()
+        if late == "superseded":
+            _replay()  # its restore advances the epoch before the reply is journaled
         record(dispatch, result)
+        ticket = dispatch.claim
+        if late in {"lapsed", "moved on"}:
+            with tenant_context(ticket.tenant_id):
+                lapsed = timezone.now() - timedelta(seconds=1)
+                rows.filter(pk=ticket.call_id).update(lease_until=lapsed)
+        if late == "moved on":
+            claim(ticket.tenant_id, ticket.call_id)  # it quarantines the call
 
     def finalized(ticket: object, result: CallResult, *rest: object) -> bool:
         if restored and result.http_status == 403:
@@ -825,6 +840,148 @@ def test_a_vetoed_retry_after_its_401_survives_the_replay(
     )
 
 
+def _die_finalizing(
+    monkeypatch: pytest.MonkeyPatch, *, firm: bool, restored: bool
+) -> None:
+    """The worker dies right after finalizing the call's last result, any reply but
+    a first 401; or right before (`restored`), so the journal restores it."""
+    module, name = (
+        (firm_calls, "firm_finalize") if firm else (call_protocol, "finalize")
+    )
+    real, seen = getattr(module, name), list[object]()
+
+    def finalized(ticket: object, result: CallResult, *rest: object) -> bool:
+        last = result.http_status != 401 or bool(seen)
+        seen.append(result)
+        if last and restored:
+            raise SystemExit
+        done = bool(real(ticket, result, *rest))
+        if last:
+            raise SystemExit
+        return done
+
+    monkeypatch.setattr(module, name, finalized)
+
+
+TWICE: Final = (Reply(status=401), Reply(status=401))
+# The second 401's work: an issue where the client has no open cycle, else an
+# exception on it (`raise_problem`); the firm's for the termo (scope C3).
+AUTH_WORK: Final = {
+    "page": "issue:autenticacao_serpro_recusada:aberta",
+    "receipt": "issue:autenticacao_serpro_recusada:aberta",
+    "guide": AUTH_FAILED,
+    "sitfis": AUTH_FAILED,
+}
+DIED: Final = {
+    # case: (caller, its replies, whether the journal restores the last, the work)
+    **{
+        f"{caller} {how}": (caller, TWICE, how == "restored", work)
+        for caller, work in AUTH_WORK.items()
+        for how in ("finalized", "restored")
+    },
+    "termo 401 twice": (
+        "termo",
+        TWICE,
+        False,
+        "firm-issue:autenticacao_serpro_recusada:aberta",
+    ),
+    "termo 403": (
+        "termo",
+        (pagtoweb_support.denied(code=TERMO_403),),
+        False,
+        FIRM_ISSUE,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(DIED))
+def test_a_worker_dying_at_its_last_result_leaves_it_owned(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Given a call answered 401 twice, or the termo's answered 403, whose worker
+    # dies right after finalizing that last result, or right before, so that the
+    # journal restores it (C3; the firm hook's window, :2270).
+    caller, replies, restored, work = DIED[case]
+    fixture, drive = DRIVERS[caller]
+    world = request.getfixturevalue(fixture)
+    if caller == "guide":
+        recorder, emit = drive(world, monkeypatch, *replies)
+    else:
+        recorder, emit = drive(world, monkeypatch, replies[0])
+        world.script(*replies[1:])
+    _die_finalizing(monkeypatch, firm=caller == "termo", restored=restored)
+    recorder.run("emit", emit)
+    # When the journal is replayed after a restore.
+    recorder.run("replay", _replay)
+    recorder.settle()
+    # Then that result was owned once, in the transaction that recorded it.
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("raised", "SystemExit", ""), ("returned", int(restored))],
+        sends=len(replies),
+        owned=frozenset({work}),
+    )
+
+
+LATE: Final = {
+    # case: (caller, the 403's code, or "" for a 401, whether its owner was decided
+    # after its dispatch, and how the reply comes late)
+    "page lapsed": ("page", CLIENT_403, False, "lapsed"),
+    "page lapsed, re-verified": ("page", CLIENT_403, True, "lapsed"),
+    "receipt superseded": ("receipt", CLIENT_403, False, "superseded"),
+    "receipt moved on": ("receipt", CLIENT_403, False, "moved on"),
+    "receipt lapsed, a 401": ("receipt", "", False, "lapsed"),
+    "guide lapsed": ("guide", PLATFORM_403, False, "lapsed"),
+    "sitfis lapsed": ("sitfis", TERMO_403, False, "lapsed"),
+    "termo lapsed": ("termo", TERMO_403, False, "lapsed"),
+    "termo superseded": ("termo", PLATFORM_403, False, "superseded"),
+    "termo moved on": ("termo", TERMO_403, False, "moved on"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(LATE))
+def test_a_late_403_is_owned_by_its_cause(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Given a caller's 403, or a 401, whose claim a restore superseded, whose lease
+    # lapsed, or whose call a claim quarantined before it finalized (C4); in one
+    # row its owner was decided after its dispatch (C2).
+    caller, code, decided, late = LATE[case]
+    fixture, drive = DRIVERS[caller]
+    world = request.getfixturevalue(fixture)
+    reply = pagtoweb_support.denied(code=code) if code else Reply(status=401)
+    recorder, emit = drive(world, monkeypatch, reply)
+    # A 401 has no owner: the client's authority stands, as after a decision.
+    decide, stands = DECISIONS[code or CLIENT_403]
+    firm, chosen = caller == "termo", (lambda: decide(world)) if decided else None
+    _at_the_403(monkeypatch, firm=firm, decide=chosen, restored=False, late=late)
+    ended = recorder.run("emit", emit)
+    recorder.settle()
+    # Then a 403 was owned by its cause unless decided after its dispatch, and the
+    # call stays uncertain, owned as such.
+    assert stands(world) is (decided or not code)
+    work = {f"{'firm-' * firm}issue:chamada_provedor_incerta:aberta"}
+    if code == TERMO_403:
+        work.add(FIRM_ISSUE)
+    # Each caller's own end: a consultation or a guide outcome reads uncertain.
+    end = {
+        "receipt": (recorder.trace[-1].target, CallState.UNCERTAIN),
+        "sitfis": ("aguardando",),
+        "termo": (CallState.UNCERTAIN,),
+    }.get(caller, (ended,))
+    # A report queues its own continuation after an uncertain emission.
+    queued = next(snap for snap in recorder.trace if snap.kind == "pass").queued
+    task = sitfis_tasks.advance_situation_report_task.name
+    assert [entry[0] for entry in queued] == [task] * (caller == "sitfis")
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", *end)],
+        sends=1,
+        owned=frozenset(work),
+        queued={0: queued},
+    )
+
+
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
@@ -850,7 +1007,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"B-2", "C", "E", "F", "G"})
+LATER: Final = frozenset({"C", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -861,6 +1018,11 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
         ("restored-403-after-a-decision", c): test_a_403_owner_keeps_a_later_decision
         for c in CALLERS
     },
+    **{
+        ("second-401-death", c): test_a_worker_dying_at_its_last_result_leaves_it_owned
+        for c in CALLERS
+    },
+    **{("late-403", c): test_a_late_403_is_owned_by_its_cause for c in CALLERS},
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
     ("lease-expiry", "termo"): "C",  # C6 (i)

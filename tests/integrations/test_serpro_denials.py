@@ -4735,16 +4735,18 @@ def test_a_receipt_403_is_owned_by_the_transaction_that_finalizes_it(
     world: World, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
     # Given a DAS receipt SERPRO refuses with this code, whose worker stops right
-    # after the refusal is finalized, before its post-call hook runs.
+    # after the refusal is finalized.
     das = _das(world)
-    work = import_module("apps.integrations.serpro.work")
+    protocol = import_module("apps.integrations.call_protocol")
+    finalize = protocol.finalize
 
-    def stop(*_args: object) -> None:
+    def stop(*args: Any) -> None:  # noqa: ANN401
+        finalize(*args)
         raise SystemExit
 
     world.script(denied(code=code))
     with monkeypatch.context() as patch:
-        patch.setattr(work, "own_client_result", stop)
+        patch.setattr(protocol, "finalize", stop)
         with pytest.raises(SystemExit):
             payments.emit_payment_receipt(
                 world.termo.tenant.pk, das.pk, world.termo.actor.pk
@@ -4767,24 +4769,25 @@ def test_a_repair_before_the_post_call_hook_stays_repaired(
     world: World, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
     # Given a DAS receipt SERPRO refuses with this code, and staff repair what it
-    # named after the refusal is finalized, before the worker's post-call hook.
+    # named right after the refusal is finalized, before the worker returns.
     das = _das(world)
     tenant, actor = world.termo.tenant.pk, world.termo.actor
-    work = import_module("apps.integrations.serpro.work")
-    hook = work.own_client_result
+    protocol = import_module("apps.integrations.call_protocol")
+    finalize = protocol.finalize
 
-    def repaired_first(ticket: Any) -> None:  # noqa: ANN401
+    def repaired_after(*args: Any) -> bool:  # noqa: ANN401
+        finalized = bool(finalize(*args))
         _repair(world, code)
-        hook(ticket)
+        return finalized
 
     world.script(denied(code=code))
     with monkeypatch.context() as patch:
-        patch.setattr(work, "own_client_result", repaired_first)
+        patch.setattr(protocol, "finalize", repaired_after)
         call = payments.emit_payment_receipt(tenant, das.pk, actor.pk)
     assert call is not None
     assert (call.state, call.provider_code) == ("negada", code)
-    # Then the hook owns nothing again: the repair holds, and still holds once
-    # the same receipt is redelivered.
+    # Then nothing owns it again: the repair holds, and still holds once the same
+    # receipt is redelivered.
     assert _owners(world) == REPAIRED
     assert payments.emit_payment_receipt(tenant, das.pk, actor.pk) == call
     assert _owners(world) == REPAIRED

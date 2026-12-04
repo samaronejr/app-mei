@@ -12,7 +12,9 @@ cases self-test the recorder (D-i-2). Each witness ends with the shared check
 sibling, meet at the client; a page is kept beside a held consultation; and each
 consumer names client and consultation only in their modes (K6, K7). D-ii-2: a
 refused page owns its work before the budget, and the statement cases judge the
-multi-row rule (K10; :2974, :3250).
+multi-row rule (K10; :2974, :3250). B-2 (:3643): the firm finalizer owns a termo
+403 itself, and a termo accepted meanwhile waits at the connection the owner reads
+the termo head under.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from __future__ import annotations
 import base64
 import json
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -60,7 +62,7 @@ from apps.integrations.models import (
     IssueReason,
     ProviderConnection,
 )
-from apps.integrations.serpro import authorization, payments
+from apps.integrations.serpro import authorization, payments, work
 from apps.integrations.serpro import tasks as serpro_tasks
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
 from apps.integrations.serpro.models import (
@@ -74,6 +76,7 @@ from apps.integrations.serpro.work import (
     CLIENT_ABSENT,
     PROC_MISSING,
     own_firm_condition,
+    own_firm_result,
 )
 from apps.obligations import federal
 from apps.obligations.models import FederalPayment, FiscalSituationReport
@@ -123,6 +126,7 @@ __all__ = ["world"]
 ISSUE: Final = rf'^\s*INSERT INTO "?{FirmIntegrationIssue._meta.db_table}"?'
 CONNECTION: Final = {"connection": ("after", lock_on(ProviderConnection))}
 TERMO_019: Final = "AcessoNegado-ICGERENCIADOR-019"
+FIRM: Final = "firm-issue:autorizacao_procurador_ausente:aberta"
 
 
 def _receipts(world: World, *numbers: str) -> list[UUID]:
@@ -424,7 +428,7 @@ def test_a_firm_issue_opens_beside_held_controls(
 
 
 def _termo(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, reply: Reply | None = None
 ) -> tuple[Recorder, Callable[[], object]]:
     """The firm's termo sent again, and a recorder bound to its new firm call."""
     termo, connection = world.termo, world.termo.connection.pk
@@ -443,7 +447,7 @@ def _termo(
         key,
         lambda: set(calls.exclude(authorization__in=old).values_list("pk", flat=True)),
     )
-    world.script(pagtoweb_support.termo_reply())
+    world.script(pagtoweb_support.termo_reply() if reply is None else reply)
     submission = TermoSubmission(
         connection, termo.document.pk, version, termo.parties, world.gateway.origin
     )
@@ -474,10 +478,24 @@ def test_a_firm_issue_opens_beside_a_held_firm_lock(
     assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
 
 
+FIRM_ENDS: Final = {
+    # reply: (the reply, the call's end, the work its owner takes inside the finalizer)
+    "accepted": (pagtoweb_support.termo_reply(), CallState.SUCCESS, set()),
+    "refused": (pagtoweb_support.denied(code=TERMO_019), CallState.DENIED, {FIRM}),
+    "reset": (
+        Reply(reset=True),
+        CallState.UNCERTAIN,
+        {"firm-issue:chamada_provedor_incerta:aberta"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FIRM_ENDS))
 def test_the_firm_finalizer_shares_its_controls(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # Given a recorder on every firm transaction and `_restore_firm` (:2145).
+    # Given a recorder on every firm transaction and `_restore_firm` (:2145), its
+    # owner phased, and the termo accepted, refused 403/019 or reset (:3643).
     locks = LockRecorder()
     for owner, name in (
         (authorization, "firm_reserve"),
@@ -487,7 +505,10 @@ def test_the_firm_finalizer_shares_its_controls(
         (provider_replay, "_restore_firm"),
     ):
         locks.watch(monkeypatch, owner, name)
-    recorder, submit = _termo(world, monkeypatch)
+    owned = locks.phased("owner", own_firm_result)
+    monkeypatch.setattr(firm_calls, "own_firm_result", owned)
+    reply, state, work = FIRM_ENDS[case]
+    recorder, submit = _termo(world, monkeypatch, reply)
     # When the termo is sent again, and the journal is replayed after a restore.
     recorder.run("submit", submit)
     with override_settings(PROVIDERS_PAUSED=True):
@@ -495,12 +516,109 @@ def test_the_firm_finalizer_shares_its_controls(
     recorder.settle()
     # Then the firm finalizer took tenant and connection FOR SHARE before its row,
     # and every transaction kept the order: no connection FOR UPDATE (R1, R3-R5).
+    # Its result was owned inside it: a 403 before the reservation, an
+    # uncertainty issue after it.
     [finalized] = locks.calls["firm_finalize"]
     assert (r2(finalized, 2), faults(locks)) == ([], {})
+    assert ("owner" in {lock.phase for lock in finalized}) is bool(work)
     assert_call_invariants(
         recorder.trace,
-        passes=[("returned", CallState.SUCCESS), ("returned", 0)],
+        passes=[("returned", state), ("returned", 0)],
         sends=1,
+        owned=frozenset(work),
+        resolvers={"replay"},
+    )
+
+
+# The modes this transaction holds on a table, from `pg_locks` for its own pid.
+HELD: Final = (
+    "SELECT l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation"
+    " WHERE l.pid = pg_backend_pid() AND l.granted AND c.relname = %s"
+)
+
+
+def test_a_termo_accepted_meanwhile_waits_at_the_connection_its_owner_reads_under(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a newer termo sent and accepted, its worker about to record the
+    # acceptance (the connection FOR UPDATE), and the termo sent again, refused
+    # 403/019, its owner paused right after reading the termo head (:3643).
+    termo, tenant = world.termo, world.termo.tenant.pk
+    with tenant_context(tenant):
+        version = ProviderConnection.objects.get().version
+    accepted, refused = (
+        TermoSubmission(
+            termo.connection.pk,
+            termo.document.pk,
+            version + bump,
+            termo.parties,
+            world.gateway.origin,
+        )
+        for bump in (0, 1)
+    )
+    world.script(
+        pagtoweb_support.termo_reply(), pagtoweb_support.denied(code=TERMO_019)
+    )
+
+    def bound() -> str:  # the refused call, once its 403 is recorded
+        found = FirmProviderCall.objects.filter(provider_code=TERMO_019)
+        return next(iter(found.values_list("request_key", flat=True)), "")
+
+    recorder = Recorder(
+        monkeypatch,
+        tenant,
+        bound,
+        lambda: set(FirmProviderCall.objects.values_list("pk", flat=True)),
+    )
+    sent, held = Gate("accept", pause=True), Gate("termo", pause=True)
+    ready = Gate("accept")  # armed once the acceptance's worker has sent
+    perform, read, modes = firm_calls.firm_perform, work._accepted_since, list[str]()
+
+    def performed(*args: Any) -> object:  # noqa: ANN401
+        result = perform(*args)
+        ready.points = {"connection": ("before", lock_on(ProviderConnection))}
+        sent.hit("sent")  # the acceptance's worker, holding nothing
+        return result
+
+    def accepted_since(*args: Any) -> bool:  # noqa: ANN401
+        accepted = read(*args)
+        with connection.cursor() as cursor:
+            cursor.execute(HELD, [ProviderConnection._meta.db_table])
+            modes.extend(mode for (mode,) in cursor.fetchall())
+        held.hit("read")
+        return bool(accepted)
+
+    monkeypatch.setattr(authorization, "firm_perform", performed)
+    monkeypatch.setattr(work, "_accepted_since", accepted_since)
+
+    def accept() -> object:
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '2s'")
+        return submit_termo(termo.actor, tenant, accepted)
+
+    # When the acceptance takes the connection, under a 2 s lock_timeout, while the
+    # owner holds what it read the head under.
+    outcome = recorder.run(
+        "probe",
+        lambda: race(
+            (
+                Session("termo", lambda: submit_termo(termo.actor, tenant, refused)),
+                held,
+            ),
+            (Session("accept", accept, ready), ready),
+            sent,
+            hold=True,
+        ),
+    )
+    recorder.settle()
+    # Then the owner read under the connection's row lock, the finalizer's FOR
+    # SHARE, and the acceptance timed out at exactly that lock: they serialize.
+    assert (sent.fired, held.fired, ready.fired) == ("sent", "read", "connection")
+    assert modes == ["RowShareLock"]
+    timed_out = ("raised", "OperationalError", "55P03")
+    assert outcome == {"termo": RETURNED, "accept": timed_out}
+    assert_call_invariants(
+        recorder.trace, passes=[("returned", outcome)], sends=1, owned=frozenset({FIRM})
     )
 
 
@@ -708,7 +826,7 @@ def test_each_consumer_names_client_and_consultation_no_key(
 
 
 # D-i's cells in Part A's caller x cut table (review :1988, F-2 condition 2).
-CELLS: Final = {
+CELLS: Final[dict[tuple[str, str], Callable[..., None]]] = {
     ("claim-contention", "page"): test_each_page_transaction_keeps_the_order,
     ("claim-contention", "receipt"): test_a_firm_issue_opens_beside_held_controls,
     ("claim-contention", "termo"): test_a_firm_issue_opens_beside_a_held_firm_lock,

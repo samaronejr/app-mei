@@ -52,7 +52,6 @@ from apps.integrations.models import (
     ProviderConnection,
 )
 from apps.integrations.platform_models import OperatorAlert, SerproPlatformHold
-from apps.integrations.serpro import work
 from apps.integrations.serpro.models import (
     FirmIntegrationIssue,
     FirmProviderReservation,
@@ -539,7 +538,7 @@ def protocol(monkeypatch: pytest.MonkeyPatch, caller: object) -> LockRecorder:
     """A recorder on every transaction of a caller's protocol run (:2306).
 
     The caller's reserve and claim, perform's retry claim, each dispatch start and
-    finalization (its owner step and keep phased), and the second 401's owner.
+    finalization (its owner step, the second 401's too, and keep phased).
     """
     locks = LockRecorder()
     for owner, name in (
@@ -547,7 +546,6 @@ def protocol(monkeypatch: pytest.MonkeyPatch, caller: object) -> LockRecorder:
         (caller, "claim"),
         (call_protocol, "claim"),
         (call_protocol, "begin_io"),
-        (work, "own_client_result"),
     ):
         locks.watch(monkeypatch, owner, name)
     locks.watch(monkeypatch, call_protocol, "finalize", keep_at=2)
