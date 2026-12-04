@@ -290,6 +290,21 @@ def authority_for(
     return decision
 
 
+def lock_client(client_id: UUID, *, share: bool = False) -> ClientCompany:
+    """Take the client at its one position (review :2145, :2974), in one of two modes.
+
+    FOR NO KEY UPDATE is its mutex: authority appends, guide decisions and PAGTOWEB
+    openings serialize on it, and a child insert's KEY SHARE never waits on it (K6).
+    `share` takes FOR KEY SHARE, the lock a child insert takes, moved before work
+    rows and the budget: an outside FOR UPDATE holder makes the protocol wait here,
+    holding none (:2306 point 1).
+    """
+    if share:
+        sql = "SELECT * FROM clients_clientcompany WHERE id = %s FOR KEY SHARE"
+        return ClientCompany.objects.raw(sql, [client_id])[0]
+    return ClientCompany.objects.select_for_update(no_key=True).get(pk=client_id)
+
+
 def client_owner(client: ClientCompany) -> User | None:
     """Return the engagement's responsible, else the firm fallback owner (or None)."""
     engagement = (
@@ -449,7 +464,7 @@ def _locked_head(
 ) -> tuple[ClientCompany, AuthorityRecord | None]:
     """Scope, lock, version, then authority -- every refusal precedes every write."""
     load_visible_client(actor, client_id)
-    client = ClientCompany.objects.select_for_update().get(pk=client_id)
+    client = lock_client(client_id)
     head = head_record(client.pk, service)
     if (head.version if head else 0) != expected_version:
         raise IntegrationConflictError(STALE_MESSAGE)
@@ -642,7 +657,7 @@ def record_authority_denial(
         raise ValueError(message)
     on = _today(today)
     with transaction.atomic():
-        locked = ClientCompany.objects.select_for_update().get(pk=client.pk)
+        locked = lock_client(client.pk)
         head = head_record(locked.pk, service)
         if head is not None and head.status == AuthorityStatus.AUSENTE_DETECTADA:
             return head

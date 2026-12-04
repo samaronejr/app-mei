@@ -12,6 +12,7 @@ from django.utils import timezone
 
 from apps.core.tasks import PlatformTask
 from apps.core.tenancy import tenant_context
+from apps.integrations.authority import lock_client
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.budget_pricing import BudgetDeniedError, microbrl, price
 from apps.integrations.call_contracts import CallResult, Reservation
@@ -81,11 +82,9 @@ class BudgetPolicy:
         The client comes first: a retry's reservation and a dispatch's barrier are
         its children, inserted under the budget (review :2145 condition 2).
         """
-        from apps.integrations.call_state import share_client  # noqa: PLC0415
-
         if not self.authority(call):
             return False
-        share_client(call.client_id)
+        lock_client(call.client_id, share=True)
         if call.state in {CallState.RESERVED, CallState.CLAIMED}:
             lock_budget()
             held = ProviderReservation.objects.filter(

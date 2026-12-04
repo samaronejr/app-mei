@@ -32,6 +32,7 @@ from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
 from tests.integrations import pagtoweb_support, pgmei_support
 from tests.integrations import test_call_lock_modes as modes
+from tests.integrations import test_call_lock_order as order
 from tests.integrations.lifecycle_support import (
     Recorder,
     Snapshot,
@@ -446,8 +447,8 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
-# owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii, B, C, E, F, G (plan :1341; review
-# :1988, :2145, :2306, :2535).
+# owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii-1, D-ii-2, B, C, E, F, G (plan :1341;
+# review :1988, :2145, :2306, :2535, :2974).
 CUTS: Final = {
     "restore": "B",  # the page and SITFIS restore controls (scope section 4)
     "second-401-death": "B",  # C3
@@ -455,8 +456,8 @@ CUTS: Final = {
     "restored-403-after-a-decision": "B",  # C2
     "renewal-401": "C",  # C5
     "termo-uncertain-item": "C",  # C6
-    "claim-contention": "D-ii",  # the guide's client lock (K6), SITFIS's report (K7)
-    "settlement-contention": "D-ii",  # consumer settlement (K6-K10)
+    "claim-contention": "D-ii-1",  # every caller's cell below (K1, K6, K7)
+    "settlement-contention": "D-ii-2",  # consumer settlement (K5, K8-K10)
     "lease-expiry": "E",  # C8, with every cut down to scanner-off
     "busy": "E",
     "link-lost": "E",
@@ -468,12 +469,13 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"B", "C", "D-ii", "E", "F", "G"})
+LATER: Final = frozenset({"B", "C", "D-ii-2", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "receipt"): test_a_receipt_refused_after_its_401_survives_the_replay,
     ("restore", "guide"): test_a_guide_finished_after_its_401_survives_the_replay,
     ("restore", "termo"): test_a_termo_refused_after_its_401_survives_the_replay,
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
+    **order.CELLS,  # D-ii-1: the guide's client (K6), SITFIS's reports (K7)
     ("lease-expiry", "termo"): "C",  # C6 (i)
     **{("renewal-401", c): "N/A: only SP-TERMO renews a termo" for c in CLIENTS},
     **{("termo-uncertain-item", c): "N/A: a firm submission's item" for c in CLIENTS},

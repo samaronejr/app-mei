@@ -1,4 +1,4 @@
-"""Two-session races, and the finalizers' lock recorder (AXRM-045, D-i-1a, D-i-1b).
+"""Two-session races, and the lock recorder (AXRM-045, D-i-1a to D-ii-1).
 
 A race runs two real entry points on two connections to the worst interleaving their
 lock order allows (review :2145 condition 3). X runs to its pause and holds the
@@ -11,16 +11,17 @@ is an event or a lock, each bounded, so no sleep decides an outcome.
 every table a locking SELECT locks, an insert's and a second update's KEY SHARE on
 their immediate foreign keys' parents, and the budget lock; a ROLLBACK TO SAVEPOINT
 drops what it undid (D-i-2, :2804). It judges R1 (never go back), R2 (the
-finalizers' controls FOR SHARE, before the call row), R3 (no connection or link FOR
-UPDATE), R4 (call rows), R5 (the budget last), and that the owner step and `keep`
-never both act in one finalization.
+finalizers' controls FOR SHARE, before the call row), R3 (no connection, link,
+report, query or client FOR UPDATE), R4 (call rows), R5 (the budget last), no
+upgrade of a held lock (D-ii-1, :2974), and that the owner step and `keep` never
+both act in one finalization.
 """
 
 from __future__ import annotations
 
 import re
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Any, Final
@@ -60,7 +61,7 @@ from apps.tenants.models import Tenant
 from tests.integrations import lifecycle_support
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     import pytest
     from django.db.models import Model
@@ -107,6 +108,10 @@ SAVEPOINT: Final = re.compile(
     r'^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) "?(\w+)'
 )
 CONTROLS: Final = [(1, "SHARE"), (2, "SHARE"), (3, "SHARE")]
+# Row lock modes, weakest first; KEY SHARE may be raised to SHARE or NO KEY UPDATE,
+# which no other KEY SHARE holder waits for, and to nothing stronger.
+STRENGTH: Final = ("KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE")
+RAISED: Final = {("KEY SHARE", "SHARE"), ("KEY SHARE", "NO KEY UPDATE")}
 
 
 def lock_on(model: type[Model]) -> str:
@@ -451,6 +456,13 @@ class LockRecorder:
 
         monkeypatch.setattr(owner, name, watched)
 
+    @contextmanager
+    def everything(self) -> Iterator[list[Lock]]:
+        """This thread's every statement as one list: R3 judges each one alone."""
+        parents()
+        with connection.execute_wrapper(self):
+            yield self.current
+
     def phased(self, phase: str, real: Callable[..., Any]) -> Callable[..., Any]:
         """Tag what `real` acquires with `phase` (the owner step, or keep)."""
 
@@ -503,12 +515,49 @@ def r2(locks: list[Lock], controls: int = 3) -> list[str]:
 
 
 def r3(locks: list[Lock]) -> list[str]:
-    """R3 (connection and link): a mutex mode, never FOR UPDATE, in the protocol."""
+    """R3: connection, link, report, query and client never FOR UPDATE (K1, K6, K7).
+
+    Their mutex modes conflict with no KEY SHARE: a child insert never waits on them.
+    """
     return [
         f"R3: {lock.table} FOR UPDATE"
         for lock in locks
-        if lock.position in {2, 3} and lock.mode == "UPDATE"
+        if lock.position in {2, 3, 5, 6} and lock.mode == "UPDATE"
     ]
+
+
+def upgrades(locks: list[Lock]) -> list[str]:
+    """No held table is locked again in a stronger mode its hold conflicts with.
+
+    Two sessions holding it would each wait for the other: the client-403 upgrade,
+    the receipt's KEY SHARE then FOR UPDATE (:2306 point 4, :2900). One table's rows
+    are one hold, as in `first`.
+    """
+    held: dict[str, str] = {}
+    found = []
+    for lock in locks:
+        if not lock.position or lock.mode not in STRENGTH:
+            continue
+        was = held.get(lock.table, lock.mode)
+        stronger = STRENGTH.index(lock.mode) > STRENGTH.index(was)
+        if lock.wait and stronger and (was, lock.mode) not in RAISED:
+            found.append(f"upgrade: {lock.table} {was} to {lock.mode}")
+        held[lock.table] = max(was, lock.mode, key=STRENGTH.index)
+    return found
+
+
+def recorded(locks: LockRecorder) -> Iterator[Lock]:
+    """Every acquisition of every recorded transaction."""
+    return (lock for calls in locks.calls.values() for each in calls for lock in each)
+
+
+def named(locks: Iterable[Lock], *positions: int) -> set[tuple[str, str]]:
+    """Each table at `positions`, in each row lock mode a statement named it in."""
+    return {
+        (lock.table, lock.mode)
+        for lock in locks
+        if lock.position in positions and lock.mode in STRENGTH and not lock.via
+    }
 
 
 def first(locks: list[Lock]) -> Iterator[tuple[Lock, int, list[Lock]]]:
@@ -587,8 +636,8 @@ def owners_with_keep(locks: list[Lock]) -> list[str]:
 
 
 def conform(locks: list[Lock]) -> list[str]:
-    """Every protocol transaction's rules: R1, R3, R4 and R5."""
-    return [*r1(locks), *r3(locks), *r4(locks), *r5(locks)]
+    """Every protocol transaction's rules: R1, R3, R4, R5 and no upgrade."""
+    return [*r1(locks), *r3(locks), *r4(locks), *r5(locks), *upgrades(locks)]
 
 
 def judge(locks: list[Lock], controls: int = 3) -> list[str]:

@@ -16,12 +16,12 @@ from apps.cycles.services.exceptions import ExceptionReason
 from apps.integrations.authority import (
     OPERATION_REQUIREMENTS,
     Problem,
+    lock_client,
     raise_problem,
     record_authority_denial,
 )
 from apps.integrations.call_contracts import CallResult, Claim
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
-from apps.integrations.call_state import share_client
 from apps.integrations.models import (
     AUTHORITY_CATALOG,
     CODE_NOT_REQUIRED,
@@ -256,7 +256,7 @@ def own_client_result(ticket: Claim) -> None:
             return
         if call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
             # The client before the cycle its exception goes on (review :2306).
-            share_client(call.client_id)
+            lock_client(call.client_id, share=True)
             raise_problem(
                 call.client,
                 Problem(

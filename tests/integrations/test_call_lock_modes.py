@@ -8,14 +8,17 @@ while a firm issue is inserted beside it (architect (f), no ub label). The termo
 cell records the firm finalizer and its restore (D-i-1b). The receipt, page and
 restore cells record every transaction of a run under R1-R5, and the statement
 cases self-test the recorder (D-i-2). Each witness ends with the shared check
-(:2145, :2306).
+(:2145, :2306). D-ii-1 (:2974): two client-403 owners, and architect (d)'s
+sibling, meet at the client; a page is kept beside a held consultation; and each
+consumer names client and consultation only in their modes (K6, K7).
 """
 
 from __future__ import annotations
 
 import base64
 import json
-from typing import TYPE_CHECKING, Final
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -31,8 +34,14 @@ from apps.integrations import (
     firm_calls,
     provider_replay,
 )
+from apps.integrations.authority import head_record, revoke_authority
 from apps.integrations.budget import BUDGET_LOCK
 from apps.integrations.budget_models import ProviderReservation
+from apps.integrations.call_contracts import (
+    CLAIM_SITE,
+    AdmissionDeniedError,
+    CallRequest,
+)
 from apps.integrations.call_models import (
     CallState,
     FirmProviderCall,
@@ -41,15 +50,28 @@ from apps.integrations.call_models import (
     ProviderEffectBarrier,
 )
 from apps.integrations.models import (
+    AuthorityRecord,
+    AuthorityStatus,
     FirmAuthorization,
     IntegrationIssue,
     IssueReason,
     ProviderConnection,
 )
 from apps.integrations.serpro import authorization, payments
+from apps.integrations.serpro import tasks as serpro_tasks
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
-from apps.integrations.serpro.models import FirmIntegrationIssue, PaymentQuery
-from apps.integrations.serpro.work import PROC_MISSING, own_firm_condition
+from apps.integrations.serpro.models import (
+    FirmIntegrationIssue,
+    PaymentPage,
+    PaymentQuery,
+    PaymentQueryState,
+)
+from apps.integrations.serpro.pagtoweb import PAGE_OPERATION, PAGE_SIZE
+from apps.integrations.serpro.work import (
+    CLIENT_ABSENT,
+    PROC_MISSING,
+    own_firm_condition,
+)
 from apps.obligations.models import FederalPayment, FiscalSituationReport
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
@@ -70,6 +92,7 @@ from tests.integrations.lock_order_support import (
     finalizer,
     judge,
     lock_on,
+    named,
     owners_with_keep,
     protocol,
     r1,
@@ -78,13 +101,16 @@ from tests.integrations.lock_order_support import (
     r4,
     r5,
     race,
+    recorded,
 )
-from tests.integrations.pagtoweb_support import World, world
+from tests.integrations.pagtoweb_support import WINDOW, World, world
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from django.db.models import Model
+
+    from apps.integrations.serpro.pagtoweb import PageAdapter
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["world"]
@@ -166,6 +192,144 @@ def test_c_finalize_meets_a_dispatch_barrier(
     assert outcome == {"dispatch": RETURNED, "finalize": RETURNED}
     assert _states(world) == [CallState.DENIED, CallState.SUCCESS]
     assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
+
+
+def test_two_client_403_owners_meet_at_the_client(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given one client's two receipts, both answered 403/022: each finalization
+    # holds its receipt's KEY SHARE on the client before its owner locks the client
+    # to append the absence (:2306 point 4; :2974).
+    first, second = _receipts(world, "DAS000000000045", "DAS000000000046")
+    recorder = _bound(world, monkeypatch, first)
+    world.script(pagtoweb_support.denied(), pagtoweb_support.denied())
+    client = {"client": ("before", lock_on(ClientCompany))}
+    held = Gate("first", client, pause=True)
+    held.at(monkeypatch, call_protocol, "finalize", armed=True)
+    y0, ready = finalizer(monkeypatch, client)
+    # When the second owner locks the client the first one is about to lock.
+    outcome = recorder.run(
+        "race",
+        lambda: race(
+            (Session("first", _emit(world, first)), held),
+            (Session("finalize", _emit(world, second)), ready),
+            y0,
+        ),
+    )
+    recorder.settle()
+    # Then neither owner waited for the other's key: both receipts are denied, and
+    # the client's absence is appended once.
+    assert (held.fired, ready.fired) == ("client", "client")
+    assert outcome == {"first": RETURNED, "finalize": RETURNED}
+    assert _states(world) == [CallState.DENIED, CallState.DENIED]
+    with tenant_context(world.termo.tenant.pk):
+        absent = AuthorityRecord.objects.filter(
+            status=AuthorityStatus.AUSENTE_DETECTADA
+        )
+        assert absent.count() == 1
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
+
+
+def _unused_page(world: World) -> tuple[PaymentQuery, Callable[[], object]]:
+    """A consultation's first page, reserved, then refused at its claim for the
+    client's absent authority; that refusal rolled back, so the page stays reserved
+    until its settlement releases it (architect (d), its sibling)."""
+    tenant = world.termo.tenant.pk
+    with tenant_context(tenant):
+        client = ClientCompany.objects.get(pk=world.termo.client.pk)
+        query = payments.open_payment_query(client, WINDOW, actor=None, nonce="d")
+    key = payments._page_key(query, 0)
+    request = CallRequest(PAGE_OPERATION, key, key, key)
+    row = call_protocol.reserve(tenant, query.link_id, request)
+    error = AdmissionDeniedError(CallState.AUTHORITY, reason=CLIENT_ABSENT)
+    refusal = error.at(CLAIM_SITE, retry=False, call_id=row.pk)
+    return query, lambda: payments._refused(query, 0, key, refusal, runner=uuid4())
+
+
+def _ended(world: World, query: PaymentQuery) -> tuple[str, str]:
+    with tenant_context(world.termo.tenant.pk):
+        page = ProviderCall.objects.get(request_key=payments._page_key(query, 0))
+        return PaymentQuery.objects.get(pk=query.pk).state, page.state
+
+
+def test_d_a_refused_page_and_a_receipt_finalize_meet_at_the_client(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a receipt about to finalize, and a refused page's settlement holding the
+    # budget once it released its unused page, before `_still_absent` locks the
+    # client (architect (d), its sibling; :2974).
+    [payment] = _receipts(world, "DAS000000000045")
+    recorder = _bound(world, monkeypatch, payment)
+    query, settle = _unused_page(world)
+    world.script(_receipt_reply())
+    refused = Gate("refused", {"budget": ("after", BUDGET)}, pause=True)
+    y0, ready = finalizer(monkeypatch, {"budget": ("before", BUDGET)})
+    # When the finalization, holding its receipt's KEY SHARE on the client, reaches
+    # that budget.
+    outcome = recorder.run(
+        "race",
+        lambda: race(
+            (Session("refused", settle, refused), refused),
+            (Session("finalize", _emit(world, payment)), ready),
+            y0,
+        ),
+    )
+    recorder.settle()
+    # Then the settlement's client lock never waited for that key: the consultation
+    # ends sem procuracao, its page released, and the receipt is kept.
+    assert (refused.fired, ready.fired) == ("budget", "budget")
+    assert outcome == {"refused": RETURNED, "finalize": RETURNED}
+    assert _states(world) == [CallState.SUCCESS]
+    assert _ended(world, query) == (PaymentQueryState.SEM_PROCURACAO, "cancelada")
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
+
+
+PAGE: Final = rf'^\s*INSERT INTO "?{PaymentPage._meta.db_table}"?'
+
+
+def _keep_next_page(world: World, query: PaymentQuery) -> Callable[[], object]:
+    """A page call's keep of the consultation's next page (`payments._keeper`)."""
+    adapter = cast("PageAdapter", SimpleNamespace(records=()))
+
+    def keep() -> None:
+        with tenant_context(world.termo.tenant.pk):
+            call = ProviderCall.objects.get(request_key=payments._page_key(query, 0))
+            payments._keeper(query, 1, adapter)(call)
+
+    return keep
+
+
+def test_a_page_is_kept_beside_a_held_consultation(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a refused page's settlement holding its consultation (K7; :2974).
+    query, settle = _unused_page(world)
+    key = payments._page_key(query, 0)
+    calls = ProviderCall.objects
+    recorder = Recorder(
+        monkeypatch,
+        world.termo.tenant.pk,
+        lambda: key,
+        lambda: set(calls.filter(request_key=key).values_list("pk", flat=True)),
+    )
+    held = Gate("refused", {"query": ("after", lock_on(PaymentQuery))}, pause=True)
+    insert = Gate("MainThread", {"insert": ("before", PAGE)})
+    # When the consultation's next page is kept, under a 2 s lock_timeout.
+    outcome = recorder.run(
+        "edge",
+        lambda: edge(
+            (Session("refused", settle, held), held),
+            _keep_next_page(world, query),
+            insert,
+        ),
+    )
+    recorder.settle()
+    # Then the keep never waits on the consultation's mutex, and the settlement
+    # ends it sem procuracao.
+    assert (held.fired, insert.fired) == ("query", "insert")
+    assert outcome == {"actor": RETURNED, "refused": RETURNED}
+    assert _ended(world, query) == (PaymentQueryState.SEM_PROCURACAO, "cancelada")
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
 
 
 def test_finalize_times_out_at_the_tenant_an_admission_holds(
@@ -347,8 +511,9 @@ def test_each_receipt_transaction_keeps_the_order(
     # When the receipt is emitted.
     emitted = recorder.run("emit", _emit(world, payment))
     recorder.settle()
-    # Then each transaction took the client before the budget (R1, R5).
+    # Then each transaction took the client before the budget (R1, R5), sharing it.
     assert faults(locks) == {}
+    assert named(recorded(locks), 6) == {(CLIENT, "KEY SHARE")}
     assert isinstance(emitted, ProviderCall)
     assert _states(world) == [CallState.SUCCESS]
     passes = [("returned", emitted.pk, CallState.SUCCESS)]
@@ -418,6 +583,90 @@ def test_the_restore_owns_each_attempt_before_it_settles_any(
         sends=2,
         owned=frozenset({"firm-issue:autorizacao_procurador_ausente:aberta"}),
     )
+
+
+CLIENT: Final = ClientCompany._meta.db_table
+QUERY: Final = PaymentQuery._meta.db_table
+
+
+def _revoke(world: World, _: pytest.MonkeyPatch) -> Callable[[], object]:
+    """Staff revoke the client's PAGTOWEB authority (`_locked_head`)."""
+    client, tenant = world.termo.client.pk, world.termo.tenant.pk
+
+    def revoke() -> object:
+        with tenant_context(tenant):
+            head = head_record(client, "pagtoweb")
+            assert head is not None
+            return revoke_authority(
+                world.termo.actor,
+                client,
+                service="pagtoweb",
+                expected_version=head.version,
+            )
+
+    return revoke
+
+
+def _request(world: World, monkeypatch: pytest.MonkeyPatch) -> Callable[[], object]:
+    """Staff ask for a consultation; its run, enqueued on commit, is held here."""
+    held = SimpleNamespace(delay=lambda *_: None)
+    monkeypatch.setattr(serpro_tasks, "run_payment_query_task", held)
+
+    def request() -> object:
+        with tenant_context(world.termo.tenant.pk):
+            return payments.queue_payment_consultation(
+                world.termo.actor,
+                world.termo.client.pk,
+                WINDOW,
+                expected_latest=None,
+                nonce="modes",
+            )
+
+    return request
+
+
+def _consult(world: World, _: pytest.MonkeyPatch) -> Callable[[], object]:
+    """A scheduled consultation of two pages, the first one full."""
+    world.script(
+        pagtoweb_support.page(pagtoweb_support.darfs(PAGE_SIZE)),
+        pagtoweb_support.page([pagtoweb_support.item("DAS000000000045")]),
+    )
+    return world.consult
+
+
+def _refused_page(world: World, _: pytest.MonkeyPatch) -> Callable[[], object]:
+    return _unused_page(world)[1]
+
+
+MODES: Final = {
+    # case: (the entry point, given the world; what it names at 5 and 6)
+    "staff authority": (_revoke, {(CLIENT, "NO KEY UPDATE")}),
+    "staff consultation": (_request, {(CLIENT, "NO KEY UPDATE")}),
+    "scheduled consultation": (
+        _consult,
+        {(CLIENT, "NO KEY UPDATE"), (CLIENT, "KEY SHARE"), (QUERY, "NO KEY UPDATE")},
+    ),
+    "refused page": (
+        _refused_page,
+        {(CLIENT, "NO KEY UPDATE"), (QUERY, "NO KEY UPDATE")},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MODES))
+def test_each_consumer_names_client_and_consultation_no_key(
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Given a staff command or a consultation step that takes the client or the
+    # consultation as its mutex (K6, K7; :2974).
+    entry, modes = MODES[case]
+    action = entry(world, monkeypatch)
+    # When it runs, every statement recorded.
+    with LockRecorder().everything() as locks:
+        action()
+    # Then it never locked either FOR UPDATE (R3), only in their modes.
+    assert r3(locks) == []
+    assert named(locks, 5, 6) == modes
 
 
 # D-i's cells in Part A's caller x cut table (review :1988, F-2 condition 2).
@@ -507,6 +756,7 @@ def _recorded(*statements: Statement) -> list[Lock]:
 CONNECTED: Final = ProviderConnection._meta.db_table
 SAVE: Final = _save(ProviderCall, **KEY, link_id=ROW, retry_of_id=None)
 RECEIPT: Final = _insert(ProviderCallAttempt, **KEY, call_id=ROW)
+REPORT: Final = _lock(FiscalSituationReport, "FOR NO KEY UPDATE")
 CONFORMING: Final[dict[str, list[Statement]]] = {
     "a joined row outside OF": [
         _lock(ProviderCall, f'FOR UPDATE OF "{ProviderCall._meta.db_table}"', CONNECTED)
@@ -527,18 +777,17 @@ CONFORMING: Final[dict[str, list[Statement]]] = {
         *(('ROLLBACK TO SAVEPOINT "s1"', []), ('RELEASE SAVEPOINT "s1"', [])),
     ],
     "a call row that never waits": [
-        _lock(FiscalSituationReport),
+        REPORT,
         _lock(ProviderCall, "FOR UPDATE SKIP LOCKED"),
     ],
-    "a call row in _resolve_call": [
-        *(_lock(FiscalSituationReport), "_resolve_call", _lock(ProviderCall)),
-    ],
+    "a call row in _resolve_call": [REPORT, "_resolve_call", _lock(ProviderCall)],
     "an uncertainty issue after the budget": [
         ADVISORY,
         _lock(IntegrationIssue, "FOR UPDATE", "", IssueReason.CHAMADA_PROVEDOR_INCERTA),
     ],
-    "the receipt before keep": [
-        *(_lock(ProviderCall), RECEIPT, "keep", _lock(FiscalSituationReport)),
+    "the receipt before keep": [_lock(ProviderCall), RECEIPT, "keep", REPORT],
+    "the receipt's key, then the client's mutex": [
+        *(_lock(ProviderCall), RECEIPT, _lock(ClientCompany, "FOR NO KEY UPDATE")),
     ],
 }
 REJECTED: Final[
@@ -573,6 +822,17 @@ REJECTED: Final[
     "the receipt before a body row": (
         r1,
         [_lock(ProviderCall), RECEIPT, _lock(FiscalSituationReport)],
+    ),
+    "a client FOR UPDATE": (r3, [_lock(ClientCompany)]),
+    "a report FOR UPDATE": (r3, [_lock(FiscalSituationReport)]),
+    "a consultation FOR UPDATE": (r3, [_lock(PaymentQuery)]),
+    "a key raised to FOR UPDATE": (
+        conform,
+        [_lock(ServiceCycle, "FOR KEY SHARE"), _lock(ServiceCycle)],
+    ),
+    "a share raised to NO KEY UPDATE": (
+        conform,
+        [_lock(Tenant, "FOR SHARE"), _lock(Tenant, "FOR NO KEY UPDATE")],
     ),
 }
 
