@@ -4829,9 +4829,17 @@ def test_the_hold_keeps_its_first_cause_and_each_cause_raises_one_alert(
     call_command("serpro_platform_hold", stdout=out)
     assert out.getvalue().splitlines() == ["serpro_hold=none"]
     with django_capture_on_commit_callbacks(execute=True):
-        alerts.hold_serpro("credencial_plataforma", PLATFORM_016)
-        alerts.hold_serpro("servico_nao_elegivel", service)
-        alerts.hold_serpro("credencial_plataforma", "AcessoNegado-ICGERENCIADOR-045")
+        alerts.hold_serpro(
+            "credencial_plataforma", PLATFORM_016, dispatched_at=timezone.now()
+        )
+        alerts.hold_serpro(
+            "servico_nao_elegivel", service, dispatched_at=timezone.now()
+        )
+        alerts.hold_serpro(
+            "credencial_plataforma",
+            "AcessoNegado-ICGERENCIADOR-045",
+            dispatched_at=timezone.now(),
+        )
     # One error-level event per new alert, each with its fixed fingerprint.
     assert [(m, kw["level"], kw["fingerprint"]) for m, kw in sentry_events] == [
         (f"operator_alert:serpro_{c}", "error", ["operator-alert", f"serpro_{c}"])
@@ -4860,7 +4868,7 @@ def test_the_hold_keeps_its_first_cause_and_each_cause_raises_one_alert(
         f"alert=provedor_indisponivel code= since={other.raised_at.isoformat()}",
     ]
     # And a lifted hold is set again by the next platform denial.
-    alerts.hold_serpro("servico_nao_elegivel", service)
+    alerts.hold_serpro("servico_nao_elegivel", service, dispatched_at=timezone.now())
     assert alerts.serpro_held()
     # An alert row carries codes only, never provider text.
     with pytest.raises(IntegrityError), transaction.atomic():

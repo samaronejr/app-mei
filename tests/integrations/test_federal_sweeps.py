@@ -284,7 +284,11 @@ def test_a_platform_hold_runs_nothing_and_shows_as_held(
     # Given SERPRO held for every firm after a platform 403 (AXRM-045).
     assert importlib.util.find_spec("apps.integrations.operator_alerts") is not None
     alerts = importlib.import_module("apps.integrations.operator_alerts")
-    alerts.hold_serpro("credencial_plataforma", "AcessoNegado-ICGERENCIADOR-016")
+    alerts.hold_serpro(
+        "credencial_plataforma",
+        "AcessoNegado-ICGERENCIADOR-016",
+        dispatched_at=timezone.now(),
+    )
     world.script(page([]))
     # Then the sweep opens nothing and names the hold, never an operator pause.
     assert fire(DAY) == 0

@@ -5,9 +5,11 @@ each pass's return or exception, and the final settle, its target bound by a key
 from the caller's input; `assert_call_invariants` judges the trace (review :1988,
 F-2). I1: each send under its ticket's live lease. I2: one slot per attempt, none
 reserved once finished, budgets equal to their slots. I3 (D5, :2233): a finished
-call changes only by a lease release, its first 401's reopen or, at a pass declared
-a resolver, an uncertain call's resolution or a first 401's replayed attempt.
-I4: one call per key. And the lifecycle outcome, with its continuations (:698, :720).
+call changes only by a lease release, its first 401's reopen, replay's rewind of a
+first 401 to the unopened SITFIS retry its journal proves (:3506) or, at a pass
+declared a resolver, an uncertain call's resolution or a first 401's replayed
+attempt. I4: one call per key. And the lifecycle outcome, with its continuations
+(:698, :720).
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from apps.integrations.call_models import CallState, FirmProviderCall, ProviderC
 from apps.integrations.call_models import FirmProviderCallAttempt as FirmAttempt
 from apps.integrations.call_models import ProviderCallAttempt as Attempt
 from apps.integrations.call_state import current_epoch
+from apps.integrations.call_unopened import UNOPENED_RESULT
 from apps.integrations.models import IntegrationIssue
 from apps.integrations.serpro.models import FirmIntegrationIssue
 from apps.integrations.serpro.models import FirmProviderReservation as FirmSlot
@@ -55,6 +58,15 @@ RELEASE: Final = {"fence", "lease_owner", "lease_until", "version", "updated_at"
 # writes: its second attempt then runs on an unfinished call (reauthentication.py).
 FIRST_401: Final = (CallState.FAILED, 1, 401, "serpro_401")
 REOPEN: Final = {"state", "next_attempt_at", "version", "updated_at"}
+# U4's replay analogue (:2420, :3506): replay over a first 401 whose journal ends in an
+# unopened SITFIS attempt N rewinds it to RETRY at N - 1, its lease cleared. What
+# `_restore` changes there, measured on its real writer (the SITFIS restore cell).
+REWOUND: Final = {
+    *("state", "http_status", "provider_code", "response_digest", "version"),
+    *("fence", "lease_owner", "lease_until", "x_request_tag", "next_attempt_at"),
+    *("dispatch_started_at", "finalized_at", "reserved_microbrl"),
+}
+VETOED: Final = ("attempt_number", "outcome", "http_status", "provider_code")
 # What `reserve` and `firm_reserve` compare to find one intent.
 INTENT: Final = (
     *("id", "request_key", "request_digest", "business_effect_key", "link_id"),
@@ -255,6 +267,31 @@ def _i2(snap: Snapshot, where: str, faults: list[str]) -> None:
             faults.append(f"I2 {where}: budget {balance} is not its slots {sums}")
 
 
+def _rewound(snap: Snapshot, pk: UUID, row: Row) -> bool:
+    """A SITFIS retry at RETRY, its lease cleared, that the journal proves unopened:
+    the unopened result for attempt N under the replayed tag, and no slot for N."""
+    attempt, code = row.get("attempts", 0) + 1, UNOPENED_RESULT.provider_code
+    veto = (attempt, UNOPENED_RESULT.state, None, code)
+    proven = any(
+        key[:3] == (pk, row.get("x_request_tag"), "result")
+        and tuple(seen[name] for name in VETOED) == veto
+        for key, seen in snap.observations.items()
+    )
+    slotted = any(
+        (slot["call_id"], slot["attempt_number"]) == (pk, attempt)
+        for slot in snap.slots
+    )
+    shape = (row.get(k) for k in ("operation", "state", "lease_owner", "lease_until"))
+    retry = (*shape, row.get("provider_code")) == (
+        "SP-SIT-R",
+        CallState.RETRY,
+        None,
+        None,
+        code,
+    )
+    return retry and proven and not slotted
+
+
 def _i3(
     before: Snapshot, after: Snapshot, where: str, faults: list[str], resolving: bool
 ) -> None:
@@ -281,10 +318,11 @@ def _i3(
         first = shape == FIRST_401
         reopened = first and changed <= REOPEN and new.get("state") == CallState.RETRY
         moved = first and "attempts" in changed and (pk, new.get("attempts")) in held
+        rewound = first and changed <= REWOUND and _rewound(after, pk, new)
         # Only a pass declared a resolver (D5's replay or reconciliation) resolves an
         # uncertain call, or takes a first 401 to a later attempt its journal holds.
         resolved = resolving and (old["state"] == CallState.UNCERTAIN or moved)
-        if changed and not (released or reopened or resolved):
+        if changed and not (released or reopened or resolved or rewound):
             faults.append(f"I3 {where}: finished call {pk} rewrote {sorted(changed)}")
         slots = [
             [s for s in snap.slots if s["call_id"] == pk] for snap in (before, after)
