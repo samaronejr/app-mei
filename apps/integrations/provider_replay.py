@@ -378,6 +378,16 @@ def reconcile(restore_ref: UUID) -> int:
         for (tid, _), firm_rows in firm_groups.items():
             with tenant_context(tid):
                 restored += _restore_firm(firm_rows)
+        # Domain recovery reads protected objects outside protocol transactions.
+        # Every call exists first, so a recovered read can name its original write.
+        callbacks = dict.fromkeys(
+            operation_for(record.operation).recover
+            for record in records
+            if operation_for(record.operation).recover is not None
+        )
+        for callback in callbacks:
+            if callback is not None:
+                callback(records)
         return restored
     finally:
         with connection.cursor() as cursor:

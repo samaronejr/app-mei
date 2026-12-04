@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
     from apps.integrations.call_dispatch import Dispatch
     from apps.integrations.call_models import ProviderCall
+    from apps.integrations.journal_schema import JournalRecord
 
 HTTP_STATUS_MIN: Final = 100
 HTTP_STATUS_MAX: Final = 599
@@ -149,6 +150,7 @@ class Operation:
     wire_guard: Callable[[Dispatch], AbstractContextManager[None]] | None = None
     decision_lock: Callable[[ProviderCall], bool] | None = None
     before_io: Callable[[Dispatch], None] | None = None
+    recover: Callable[[list[JournalRecord]], None] | None = None
 
     @property
     def journaled(self) -> bool:
