@@ -43,6 +43,8 @@ from apps.cycles.scanning import FakeScanner
 from apps.cycles.services.approvals import approve
 from apps.cycles.services.exceptions import open_exception, transition_exception
 from apps.integrations import call_dispatch
+from apps.integrations.call_models import CallState
+from apps.integrations.call_protocol import claim
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.capture import synchronize
 from apps.integrations.focus.ciencia_work import entry_for
@@ -60,6 +62,7 @@ from tests.integrations.ciencia_fixtures import (
     ciencia_world,
     install_ciencia,
     outcome,
+    provider_state,
     register_ciencia,
     resolution,
 )
@@ -436,16 +439,25 @@ def _record(world: CienciaWorld, index: int) -> CienciaRecord:
         return CienciaRecord.objects.get(document_key=key(index))
 
 
+@pytest.mark.parametrize("reset", [False, True])
 def test_every_registered_or_reconciled_key_has_a_duty_despite_legacy_waiver_input(
-    world: CienciaWorld,
+    world: CienciaWorld, settings: SettingsWrapper, reset: bool
 ) -> None:
     _assessment(world, annex_ii=False, legacy_required=False)
     world.documents = world.documents[:1]
-    world.registered()
+    if reset:  # 22-10b: a reset POST is reconciled by its exact GET (ref :260-:266)
+        world.queued()
+        with FakeFocus((Reply(reset=True), provider_state())) as fake:
+            settings.FOCUS_FAKE_ORIGIN = fake.origin
+            world.post(world.calls()[0])
+            assert world.reconcile(world.calls()[0]) is True
+    else:
+        world.registered()
+    deadline = "2026-12-15" if reset else "2026-12-14"  # P1's issue date until 22-11
     problem, entries = _problem(world)
-    assert problem.due_on == date(2026, 12, 14)
-    assert entries[0]["deadline"] == "2026-12-14"
-    assert entries[0].get("general_deadline") == "2026-12-14"
+    assert problem.due_on == date.fromisoformat(deadline)
+    assert entries[0]["deadline"] == deadline
+    assert entries[0].get("general_deadline") == deadline
     assert entries[0].get("required", True) is True
     assert "resolution" in entries[0]
     assert entries[0]["resolution"] is None
@@ -1459,3 +1471,24 @@ def test_a_capability_lapse_inside_a_record_resolution_refuses_and_writes_nothin
     refused = world.resolve_record(record, OFFICIAL, version=record.version)
     assert isinstance(refused, PermissionDenied), refused
     assert _written(world) == before
+
+
+def test_crash_after_post_outlives_approval_and_still_reconciles_without_another_post(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ref :762-:795; 22-10a's start stands for the POST that crashed (P1)."""
+    world.documents = world.documents[:1]
+    world.queued()
+    (call,) = world.calls()
+    world.start(call)
+    monkeypatch.setattr(timezone, "now", lambda: ADMISSION_END + timedelta(minutes=2))
+    assert claim(world.tenant_id, call.pk) is None  # quarantined past the window
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert world.reconcile(call) is True
+    assert [request.method for request in fake.requests] == ["GET"]
+    assert [(row.state, row.attempts) for row in world.calls()] == [
+        (CallState.RECONCILED, 1)
+    ]
+    problem, entries = _problem(world)
+    assert (problem.due_on, entries[0]["chave"]) == (date(2026, 12, 15), key(1))

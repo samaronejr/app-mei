@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import io
 import json
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from django.core.files.storage import default_storage
+from django.db import DatabaseError
+from django.utils import timezone
 
 from apps.clients.models import Engagement
 from apps.core.tenancy import tenant_context
 from apps.integrations import call_dispatch, provider_journal
-from apps.integrations.call_models import ProviderCall
+from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.call_protocol import begin_io, claim, reserve
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest
 from apps.integrations.focus.ciencia_binding import registration_request
+from apps.integrations.journal_schema import JournalError
 from tests.fakes.focus import FakeFocus
-from tests.integrations.capture_fixtures import key
+from tests.integrations.capture_fixtures import START, key
 from tests.integrations.ciencia_fixtures import (
     CienciaWorld,
     ciencia_world,
@@ -67,9 +71,11 @@ def _claimed(world: CienciaWorld, **stored: str) -> tuple[ProviderCall, Claim]:
     return call, ticket
 
 
-def _no_permit(world: CienciaWorld, ticket: Claim) -> None:
+def _no_permit(
+    world: CienciaWorld, ticket: Claim, refusal: type[Exception] = JournalError
+) -> None:
     started = outcome(lambda: begin_io(ticket))
-    assert isinstance(started, provider_journal.JournalError), started
+    assert isinstance(started, refusal), started
     assert provider_journal.read(world.tenant_id) == []
     assert call_dispatch._ISSUED == {}
 
@@ -126,11 +132,14 @@ def test_recovery_is_verified_before_the_post_permit_is_issued(
     ]
 
 
-@pytest.mark.parametrize("failure", ["write", "readback"])
+@pytest.mark.parametrize("failure", ["write", "readback", "record"])
 def test_unverified_recovery_never_authorizes_a_post(
-    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch, failure: str
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    _call, ticket = _claimed(world)
+    call, ticket = _claimed(world)
     save = default_storage.save
     read = default_storage.open
 
@@ -147,9 +156,31 @@ def test_unverified_recovery_never_authorizes_a_post(
             return io.BytesIO(b"{}")
         return read(name, mode)
 
-    monkeypatch.setattr(default_storage, "save", broken_save)
-    monkeypatch.setattr(default_storage, "open", broken_read)
-    _no_permit(world, ticket)
+    def unrecorded(**_: object) -> object:
+        message = "synthetic record write failure"  # storage, before the record
+        raise DatabaseError(message)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(default_storage, "save", broken_save)
+        broken.setattr(default_storage, "open", broken_read)
+        if failure == "record":
+            broken.setattr(CienciaRecord.objects, "get_or_create", unrecorded)
+            _no_permit(world, ticket, DatabaseError)
+        else:
+            _no_permit(world, ticket)
+    # Gate review :4163: the failed check left the call started; the next claim
+    # quarantines it. Its exact GET reconciles it, or, with no record, nothing is
+    # read and it stays uncertain; never a POST (22-10b).
+    monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
+    assert claim(world.tenant_id, call.pk) is None
+    recorded = failure != "record"
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert world.reconcile(call) is recorded
+    assert [request.method for request in fake.requests] == ["GET"] * recorded
+    state = CallState.RECONCILED if recorded else CallState.UNCERTAIN
+    assert [(row.state, row.attempts) for row in world.calls()] == [(state, 1)]
+    assert len(world.calls(operation="FC-CIE-R")) == recorded
 
 
 @pytest.mark.parametrize("unbound", ["request_digest", "business_effect_key"])
@@ -193,7 +224,7 @@ def test_the_read_recovery_is_verified_before_its_permit_is_issued(
     monkeypatch.setattr(call_dispatch, "issue_dispatch", require_recovery)
     with FakeFocus((provider_state(),)) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        assert outcome(lambda: world.read(call)) is True
+        assert world.reconcile(call) is True
     (read,) = world.calls(operation="FC-CIE-R")
     cycle = world.capture.setup.cycle
     with tenant_context(world.tenant_id):

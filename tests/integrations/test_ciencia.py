@@ -11,11 +11,14 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
+from itertools import count
 from typing import TYPE_CHECKING
 
 import pytest
 from django.core.files.storage import default_storage
+from django.db import transaction
 from django.utils import timezone
 
 from apps.clients.models import ClientCompany
@@ -24,11 +27,21 @@ from apps.cycles.models import CycleEvent, ExceptionInternal, InternalNote
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.services.exceptions import transition_exception
 from apps.integrations import call_dispatch, call_protocol, provider_journal
-from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.budget_models import ProviderReservation
+from apps.integrations.call_models import (
+    CallState,
+    ProviderCall,
+    ProviderCallAttempt,
+    ProviderEffectBarrier,
+)
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.adapter import request_digest
-from apps.integrations.focus.capture_lock import SharedTokenRateLimiter
-from apps.integrations.focus.capture_wire import digest, response_key
+from apps.integrations.focus.capture_lock import (
+    CaptureLockLostError,
+    SharedTokenRateLimiter,
+    token_guard,
+)
+from apps.integrations.focus.capture_wire import company_token, digest, response_key
 from apps.integrations.models import (
     AuthorityRecord,
     ClientProviderLink,
@@ -39,8 +52,11 @@ from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
 from tests.integrations.capture_fixtures import START, key
 from tests.integrations.ciencia_fixtures import (
+    AUTHORIZATION_AT,
     FOLLOW_UP,
     CienciaWorld,
+    accepted,
+    ciencia_api,
     ciencia_world,
     install_ciencia,
     outcome,
@@ -359,10 +375,10 @@ def test_staff_records_the_external_conclusive_resolution_without_a_provider_wri
     ]
 
 
-# 22-10a: the exact historical read. `CienciaWorld.read` stands for 22-10b's
-# `reconcile_ciencia` up to its GET (it reads and never confirms), `uncertain` for
-# a crash after the start and `post` for 22-11's POST; each resolves the new module
-# at call time, so a parent fails on these assertions.
+# 22-10a: the exact historical read, driven by 22-10b's `reconcile_ciencia`
+# (`CienciaWorld.reconcile`); `uncertain` stands for a crash after the start and
+# `post` for 22-11's POST. Each resolves the module at call time, so a parent fails
+# on these assertions.
 
 
 def _readback(body: object) -> object:
@@ -457,7 +473,7 @@ def test_an_uncertain_write_is_read_back_by_its_exact_get_only(
     monkeypatch.setattr(SharedTokenRateLimiter, "acquire", lambda *_: next(once, False))
     with FakeFocus((provider_state(),)) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        assert outcome(lambda: world.read(call)) is True
+        assert world.reconcile(call) is True
     cnpj = world.graph.client.cnpj
     assert [(request.method, request.path) for request in fake.requests] == [
         ("GET", f"/v2/nfes_recebidas/{key(1)}?cnpj={cnpj}&completa=1")
@@ -488,16 +504,16 @@ def test_an_uncertain_write_is_read_back_by_its_exact_get_only(
     assert (record.read_call_id, record.read_sequence, record.verified_at) == (
         read.pk,
         1,
-        None,
+        read.finalized_at,
     )
-    assert (original.state, original.attempts) == (CallState.UNCERTAIN, 1)
+    assert (original.state, original.attempts) == (CallState.RECONCILED, 1)
     journal = provider_journal.read(world.tenant_id)
     assert sorted(
         (row.result and row.result.state for row in journal if row.call_id == read.pk),
         key=str,
     ) == [None, CallState.SUCCESS]
     # A read is never itself a write to reconcile.
-    assert isinstance(outcome(lambda: world.read(read)), ProviderCall.DoesNotExist)
+    assert isinstance(world.reconcile(read), ProviderCall.DoesNotExist)
 
 
 @pytest.mark.parametrize("reading", ["absent", "different_key", "different_client"])
@@ -515,7 +531,7 @@ def test_get_without_attributable_ciencia_never_certifies_or_reposts(
     }[reading]
     with FakeFocus((observed,)) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        assert outcome(lambda: world.read(call)) is False
+        assert world.reconcile(call) is False
     assert [request.method for request in fake.requests] == ["GET"]
     (read,) = world.calls(operation="FC-CIE-R")
     assert (read.state, read.provider_code) == (
@@ -595,7 +611,7 @@ def test_a_read_off_its_historical_target_is_refused_before_any_byte(
     monkeypatch.setattr(call_protocol, "claim", claim_after_edit)
     with FakeFocus((provider_state(),)) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        assert outcome(lambda: world.read(call)) is False
+        assert world.reconcile(call) is False
     assert fake.requests == []
     (read,) = world.calls(operation="FC-CIE-R")
     assert (read.state, read.attempts, read.dispatch_started_at) == (
@@ -646,7 +662,7 @@ def test_a_read_no_longer_owned_or_exact_at_its_send_sends_no_byte(
     monkeypatch.setattr(call_protocol, "perform", perform_after)
     with FakeFocus((provider_state(),)) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        result = outcome(lambda: world.read(call))
+        result = world.reconcile(call)
     refusal, state = expected
     assert fake.requests == []
     assert repr(result).startswith(refusal), result
@@ -662,13 +678,13 @@ def test_an_unsuccessful_read_is_never_reused_and_a_pending_one_is(
     replies = (Reply(reset=True), provider_state(manifestation=None), provider_state())
     with FakeFocus(replies) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        assert outcome(lambda: world.read(call)) is False  # 1: reset, uncertain
+        assert world.reconcile(call) is False  # 1: reset, uncertain
         monkeypatch.setattr(SharedTokenRateLimiter, "acquire", lambda *_: False)
-        assert outcome(lambda: world.read(call)) is False  # 2: pending, unsent
+        assert world.reconcile(call) is False  # 2: pending, unsent
         monkeypatch.setattr(SharedTokenRateLimiter, "acquire", acquire)
-        assert outcome(lambda: world.read(call)) is False  # 2 again: unattributable
-        assert outcome(lambda: world.read(call)) is True  # 3: attributable
-        assert outcome(lambda: world.read(call)) is True  # 3 again, without a GET
+        assert world.reconcile(call) is False  # 2 again: unattributable
+        assert world.reconcile(call) is True  # 3: attributable
+        assert world.reconcile(call) is True  # 3 again, without a GET
     assert [request.method for request in fake.requests] == ["GET"] * 3
     reads = world.calls(operation="FC-CIE-R")
     assert {read.request_key: (read.state, read.attempts) for read in reads} == {
@@ -682,6 +698,7 @@ def test_an_unsuccessful_read_is_never_reused_and_a_pending_one_is(
     assert record.read_call_id == next(
         read.pk for read in reads if read.request_key == _read_key(call, 3)
     )
+    assert world.calls()[0].state == CallState.RECONCILED  # only by the third read
 
 
 def test_a_write_that_failed_its_own_start_is_never_read(
@@ -698,6 +715,338 @@ def test_a_write_that_failed_its_own_start_is_never_read(
     assert call_protocol.claim(world.tenant_id, call.pk) is None
     with FakeFocus((provider_state(),)) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        refused = outcome(lambda: world.read(call))
+        refused = world.reconcile(call)
     assert fake.requests == []
     assert type(refused).__name__ == "JournalError", refused
+
+
+@pytest.mark.parametrize(
+    ("reply", "state"),
+    [(Reply(body=b"{}"), CallState.UNCERTAIN), (accepted(), CallState.SUCCESS)],
+    ids=["unconfirmed", "registered"],
+)
+def test_the_adapter_settles_a_ciencia_post_by_its_event_contract(
+    world: CienciaWorld, settings: SettingsWrapper, reply: Reply, state: str
+) -> None:
+    world.documents = world.documents[:1]
+    world.queued()
+    (call,) = world.calls()
+    with FakeFocus((reply,)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        result = outcome(lambda: world.post(call))
+    assert getattr(result, "state", result) == state
+    assert [request.method for request in fake.requests] == ["POST"]
+    assert world.calls()[0].state == state
+    assert [
+        (row.result.state, row.result.http_status)
+        for row in provider_journal.read(world.tenant_id)
+        if row.result is not None
+    ] == [(state, 200)]
+
+
+# 22-10b: confirmation by exact GET, through the real `reconcile_ciencia`. `post`
+# stands for 22-11's POST; P1's import-verified day stays until 22-11 (answer 2).
+
+
+def _ticking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every reading of the clock is a later instant, so each row keeps its own."""
+    ticks = count(1)
+    monkeypatch.setattr(
+        timezone, "now", lambda: START + timedelta(microseconds=next(ticks))
+    )
+
+
+def _posted(world: CienciaWorld, monkeypatch: pytest.MonkeyPatch) -> ProviderCall:
+    world.documents = world.documents[:1]
+    world.queued()
+    _ticking(monkeypatch)
+    return world.calls()[0]
+
+
+def _record(call: ProviderCall) -> CienciaRecord:
+    with tenant_context(call.tenant_id):
+        return CienciaRecord.objects.get(call=call)
+
+
+def _due(world: CienciaWorld) -> list[date | None]:
+    with tenant_context(world.tenant_id):
+        return list(
+            CycleException.objects.filter(reason_code=FOLLOW_UP).values_list(
+                "due_on", flat=True
+            )
+        )
+
+
+ATTEMPT = ("attempt_id", "attempt_number", "fence", "outcome", "http_status")
+SETTLED = ("provider_code", "billed", "response_digest", "settled_microbrl")
+
+
+def test_reset_after_post_stays_uncertain_without_retry_then_get_reconciles(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = _posted(world, monkeypatch)
+    with FakeFocus((Reply(reset=True), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert getattr(world.post(call), "state", None) == CallState.UNCERTAIN
+        uncertain, before = world.calls()[0], _record(call)
+        assert world.reconcile(call) is True
+        assert world.reconcile(call) is True  # reconciled: no second GET, no POST
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    (read,) = world.calls(operation="FC-CIE-R")
+    original, record = world.calls()[0], _record(call)
+    assert (original.state, original.provider_code, original.attempts) == (
+        CallState.RECONCILED,
+        "ciencia_por_get",
+        1,
+    )
+    assert original.version == uncertain.version + 1
+    assert (record.confirmed_at, record.verified_at, record.authorized_on) == (
+        read.finalized_at,
+        read.finalized_at,
+        date(2026, 9, 16),
+    )
+    assert (record.read_call_id, record.version) == (read.pk, before.version + 1)
+    with tenant_context(world.tenant_id):
+        attempts = list(
+            ProviderCallAttempt.objects.filter(
+                call=call, observation="reconciliation"
+            ).values_list(*ATTEMPT, *SETTLED)
+        )
+        reservations = ProviderReservation.objects.filter(call=call)
+        held = list(reservations.values_list("state", flat=True))
+        events = CycleEvent.objects.filter(type="ciencia_registrada").count()
+        keys = [
+            row["chave"]
+            for internal in ExceptionInternal.objects.filter(
+                exception__reason_code=FOLLOW_UP
+            )
+            for row in internal.manifestation_documents
+        ]
+        barriers = ProviderEffectBarrier.objects.filter(call=call).count()
+    expected = (read.pk, 1, original.fence, CallState.RECONCILED, 200)
+    assert attempts == [(*expected, "ciencia_por_get", "nao", read.response_digest, 0)]
+    # Focus settles every attempt unbilled; one event, one duty and one barrier.
+    assert (held, events, keys, barriers) == (["released"], 1, [key(1)], 1)
+    assert _due(world) == [date(2026, 12, 15)]
+
+
+def test_a_registered_post_is_verified_by_its_later_get_without_settling_again(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = _posted(world, monkeypatch)
+    token = company_token(world.capture.link)
+    assert token is not None
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert getattr(world.post(call), "state", None) == CallState.SUCCESS
+        posted, before = world.calls()[0], _record(call)
+        assert world.reconcile(call) is True
+        with token_guard(token):  # verified: true with the token held, and no I/O
+            assert world.reconcile(call) is True
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    (read,) = world.calls(operation="FC-CIE-R")
+    original, record = world.calls()[0], _record(call)
+    assert (original.state, original.version) == (CallState.SUCCESS, posted.version)
+    assert (before.confirmed_at is not None, before.verified_at) == (True, None)
+    assert (record.confirmed_at, record.verified_at, record.authorized_on) == (
+        before.confirmed_at,
+        read.finalized_at,
+        date(2026, 9, 16),
+    )
+    assert (record.version, record.cycle_exception_id) == (
+        before.version + 1,
+        before.cycle_exception_id,
+    )
+    with tenant_context(world.tenant_id):
+        assert not ProviderCallAttempt.objects.filter(observation="reconciliation")
+    assert _due(world) == [date(2026, 12, 15)]  # the GET's day replaced the issue date
+
+
+@pytest.mark.parametrize(
+    "dates",
+    [
+        (None, AUTHORIZATION_AT, date(2026, 9, 16)),
+        (date(2026, 9, 17), AUTHORIZATION_AT, date(2026, 9, 16)),
+        (date(2026, 9, 17), None, date(2026, 9, 17)),
+        (None, None, None),
+    ],
+    ids=["read-day", "read-day-first", "known-day-kept", "no-day"],
+)
+def test_the_reads_authorization_day_dates_the_duty_and_an_absent_one_keeps_it(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    dates: tuple[date | None, str | None, date | None],
+) -> None:
+    known, observed, day = dates
+    call = _uncertain(world, monkeypatch)
+    with tenant_context(world.tenant_id):  # as a later full XML sets it (P4)
+        CienciaRecord.objects.update(authorized_on=known)
+    with FakeFocus((provider_state(authorized_at=observed),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert world.reconcile(call) is True
+    assert _record(call).authorized_on == day
+    assert _due(world) == [(day or date(2026, 9, 15)) + timedelta(days=90)]
+
+
+def _verified_meanwhile(world: CienciaWorld, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another confirmation lands between the command's check and its read."""
+    api = ciencia_api()
+    token = vars(api).get("company_token")
+
+    def confirm_first(link: ClientProviderLink) -> str | None:
+        with tenant_context(world.tenant_id):
+            CienciaRecord.objects.update(verified_at=START)
+        assert token is not None
+        found: str | None = token(link)
+        return found
+
+    monkeypatch.setattr(api, "company_token", confirm_first, raising=False)
+
+
+GUARDS: dict[str, tuple[bool | type[RuntimeError], str]] = {
+    "in-flight": (False, CallState.STARTED),
+    "reconciled": (True, CallState.RECONCILED),
+    "in-transaction": (RuntimeError, CallState.QUEUED),
+    "no-token": (False, CallState.UNCERTAIN),
+    "token-held": (False, CallState.UNCERTAIN),
+    "verified-meanwhile": (True, CallState.UNCERTAIN),
+}
+
+
+@pytest.mark.parametrize("guard", list(GUARDS))
+def test_reconciliation_settles_its_preconditions_without_any_io(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    guard: str,
+) -> None:
+    expected, state = GUARDS[guard]
+    world.documents = world.documents[:1]
+    world.queued()
+    (call,) = world.calls()
+    if state == CallState.STARTED:  # its lease is live: the POST may be in flight
+        world.start(call)
+    elif state != CallState.QUEUED:
+        world.uncertain(call, monkeypatch)
+    token = company_token(world.capture.link)
+    assert token is not None
+    with tenant_context(world.tenant_id):
+        if guard == "reconciled":  # the call's state alone answers
+            ProviderCall.objects.filter(pk=call.pk).update(state=state)
+        elif guard == "no-token":  # no company secret outside the fake environment
+            ProviderConnection.objects.update(environment="homologacao")
+    if guard == "verified-meanwhile":
+        _verified_meanwhile(world, monkeypatch)
+    held = token_guard(token) if guard == "token-held" else nullcontext()
+    atomic = transaction.atomic() if guard == "in-transaction" else nullcontext()
+    with FakeFocus((provider_state(),)) as fake, held, atomic:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        result = world.reconcile(call)
+    assert (result if isinstance(expected, bool) else type(result)) is expected, result
+    assert (fake.requests, world.calls(operation="FC-CIE-R")) == ([], [])
+    assert world.calls()[0].state == state
+
+
+@pytest.mark.parametrize("evidence", ["failed-read", "moved-target", "the-write"])
+def test_only_the_records_own_successful_read_confirms_it(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+) -> None:
+    """The evidence changes between the GET and its confirmation (a wrapper seam)."""
+    if evidence == "the-write":
+        call = _posted(world, monkeypatch)
+        replies = (accepted(), provider_state())
+    else:
+        call = _uncertain(world, monkeypatch)
+        unattributable = provider_state(manifestation=None)
+        replies = (
+            unattributable if evidence == "failed-read" else provider_state(),
+            provider_state(),
+        )
+    api = ciencia_api()
+    keep = vars(api).get("keep_confirmation")
+
+    def swapped(tenant_id: UUID, original: UUID, read: UUID, proof: object) -> None:
+        with tenant_context(tenant_id):
+            if evidence == "failed-read":  # the record's earlier read, which failed
+                read = ProviderCall.objects.get(request_key=_read_key(call, 1)).pk
+            elif evidence == "the-write":  # the registered write itself
+                read = original
+            else:  # a newer read took the record over
+                CienciaRecord.objects.update(read_call=None)
+        assert keep is not None
+        keep(tenant_id, original, read, proof)
+
+    with FakeFocus(replies) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        if evidence == "the-write":
+            world.post(call)
+        elif evidence == "failed-read":
+            assert world.reconcile(call) is False
+        before = world.calls()[0].state
+        with monkeypatch.context() as seam:
+            seam.setattr(api, "keep_confirmation", swapped, raising=False)
+            refused = world.reconcile(call)
+        assert (_record(call).verified_at, world.calls()[0].state) == (None, before)
+        assert world.reconcile(call) is True  # by its own read: no further GET
+    moved = evidence == "moved-target"
+    assert isinstance(refused, ValueError if moved else ProviderCall.DoesNotExist)
+    assert not moved or str(refused) == "ciencia_read_target_changed"
+    assert len(fake.requests) == 2
+    assert _record(call).verified_at is not None
+
+
+def test_a_read_whose_guard_was_lost_after_the_get_confirms_nothing(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token's session is lost after the GET (as test_capture_sweep.py:195)."""
+    call = _uncertain(world, monkeypatch)
+    perform = call_protocol.perform
+
+    def perform_then_lose(ticket: Claim, adapter: CienciaAdapter) -> CallResult:
+        result = perform(ticket, adapter)
+        adapter.guard.connection.close()
+        return result
+
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with monkeypatch.context() as lost:
+            lost.setattr(call_protocol, "perform", perform_then_lose)
+            refused = world.reconcile(call)
+        assert (_record(call).verified_at, world.calls()[0].state) == (
+            None,
+            CallState.UNCERTAIN,
+        )
+        assert world.reconcile(call) is True  # a held guard confirms the stored read
+    assert isinstance(refused, CaptureLockLostError), refused
+    assert [request.method for request in fake.requests] == ["GET"]
+    assert world.calls()[0].state == CallState.RECONCILED
+
+
+def test_a_read_that_crashed_after_its_start_is_never_trusted_and_read_anew(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = _uncertain(world, monkeypatch)
+
+    def crash(*_: object) -> bool:
+        message = "simulated_after_get"
+        raise RuntimeError(message)
+
+    with FakeFocus((provider_state(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with monkeypatch.context() as crashed:
+            crashed.setattr(call_protocol, "finalize", crash)
+            assert isinstance(world.reconcile(call), RuntimeError)
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=2))
+        assert world.reconcile(call) is False  # the lapsed read is quarantined, unsent
+        assert world.reconcile(call) is True  # and the next ordinal reads again
+    assert [request.method for request in fake.requests] == ["GET", "GET"]
+    reads = world.calls(operation="FC-CIE-R")
+    assert [(read.request_key, read.state) for read in reads] == [
+        (_read_key(call, 1), CallState.UNCERTAIN),
+        (_read_key(call, 2), CallState.SUCCESS),
+    ]
+    assert world.calls()[0].state == CallState.RECONCILED
