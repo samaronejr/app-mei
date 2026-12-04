@@ -246,12 +246,14 @@ def test_worker_death_after_a_final_success_is_linked_by_the_daily_sweep(
         assert not EvidenceLink.objects.filter(
             request__cycle=guide_world.cycle
         ).exists()
-    # When the firm's daily evaluator runs, then the guide is linked, once.
+    # When the firm's daily evaluator runs on two days, then once each run and its
+    # settlements commit, the guide is linked, once (K11: they settle after commit).
     monkeypatch.setattr(pgmei, "settle_guide", original)
     tenant = Tenant.objects.get(pk=guide_world.tenant_id)
+    for _ in range(2):
+        with tenant_context(guide_world.tenant_id):
+            pgmei.evaluate_guide_conditions(tenant, timezone.localdate())
     with tenant_context(guide_world.tenant_id):
-        pgmei.evaluate_guide_conditions(tenant, timezone.localdate())
-        pgmei.evaluate_guide_conditions(tenant, timezone.localdate())
         links = EvidenceLink.objects.filter(request__cycle=guide_world.cycle)
         assert links.count() == 1
         assert links.get().submitted_by_id == guide_world.owner.pk

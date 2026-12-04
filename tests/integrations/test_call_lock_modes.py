@@ -10,7 +10,9 @@ restore cells record every transaction of a run under R1-R5, and the statement
 cases self-test the recorder (D-i-2). Each witness ends with the shared check
 (:2145, :2306). D-ii-1 (:2974): two client-403 owners, and architect (d)'s
 sibling, meet at the client; a page is kept beside a held consultation; and each
-consumer names client and consultation only in their modes (K6, K7).
+consumer names client and consultation only in their modes (K6, K7). D-ii-2: a
+refused page owns its work before the budget, and the statement cases judge the
+multi-row rule (K10; :2974, :3250).
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from django.test import override_settings
 
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
+from apps.cycles.models import Exception as CycleException
 from apps.cycles.models import ServiceCycle
 from apps.integrations import (
     call_protocol,
@@ -72,6 +75,7 @@ from apps.integrations.serpro.work import (
     PROC_MISSING,
     own_firm_condition,
 )
+from apps.obligations import federal
 from apps.obligations.models import FederalPayment, FiscalSituationReport
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
@@ -104,6 +108,7 @@ from tests.integrations.lock_order_support import (
     recorded,
 )
 from tests.integrations.pagtoweb_support import WINDOW, World, world
+from tests.integrations.sitfis_support import _open_cycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -587,6 +592,7 @@ def test_the_restore_owns_each_attempt_before_it_settles_any(
 
 CLIENT: Final = ClientCompany._meta.db_table
 QUERY: Final = PaymentQuery._meta.db_table
+CYCLES: Final = ServiceCycle._meta.db_table
 
 
 def _revoke(world: World, _: pytest.MonkeyPatch) -> Callable[[], object]:
@@ -653,6 +659,38 @@ MODES: Final = {
 }
 
 
+def test_a_refused_page_owns_its_work_before_the_budget(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a refused page's settlement: its receipt resolves the page's call (R4's
+    # named exception), and `_finish` releases the unused page and owns the absence,
+    # revoked since, on an open cycle (K10; :2974).
+    _open_cycle(world.termo, world.termo.actor)
+    query, settle = _unused_page(world)
+    _revoke(world, monkeypatch)()
+    key = payments._page_key(query, 0)
+    calls = ProviderCall.objects
+    recorder = Recorder(
+        monkeypatch,
+        world.termo.tenant.pk,
+        lambda: key,
+        lambda: set(calls.filter(request_key=key).values_list("pk", flat=True)),
+    )
+    locks = LockRecorder()
+    resolve = locks.phased("_resolve_call", federal._resolve_call)
+    monkeypatch.setattr(federal, "_resolve_call", resolve)
+    # When it runs, each transaction recorded.
+    with locks.transactions() as found:
+        recorder.run("settle", settle)
+    recorder.settle()
+    # Then it owned the client's absence before the budget, and took the unused
+    # page without waiting for its row (R4, R5).
+    assert [each for each in map(conform, found) if each] == []
+    assert any(lock.table == CYCLES for each in found for lock in each)
+    assert _ended(world, query) == (PaymentQueryState.SEM_PROCURACAO, "cancelada")
+    assert_call_invariants(recorder.trace, passes=[("returned", query)], sends=0)
+
+
 @pytest.mark.parametrize("case", sorted(MODES))
 def test_each_consumer_names_client_and_consultation_no_key(
     world: World, monkeypatch: pytest.MonkeyPatch, case: str
@@ -676,6 +714,10 @@ CELLS: Final = {
     ("claim-contention", "termo"): test_a_firm_issue_opens_beside_a_held_firm_lock,
     ("settlement-contention", "receipt"): test_c_finalize_meets_a_dispatch_barrier,
     ("settlement-contention", "termo"): test_the_firm_finalizer_shares_its_controls,
+    (
+        "settlement-contention",
+        "page",
+    ): test_a_refused_page_owns_its_work_before_the_budget,
 }
 GOOD: Final = [
     Lock(1, "tenants_tenant", "SHARE"),
@@ -728,6 +770,15 @@ def _lock(
     table = model._meta.db_table
     sql = f'SELECT 1 FROM "{table}"{join} WHERE "id" = %s {tail}'  # noqa: S608 - fed to the recorder, never run
     return sql, [ROW, *values]
+
+
+OTHER: Final = uuid4()
+
+
+def _other(model: type[Model], tail: str = "FOR UPDATE") -> Statement:
+    """A locking SELECT of another row of `model` (the multi-row rule, :3250)."""
+    sql = f'SELECT 1 FROM "{model._meta.db_table}" WHERE "id" = %s {tail}'  # noqa: S608 - fed to the recorder, never run
+    return sql, [OTHER]
 
 
 def _insert(model: type[Model], **row: object) -> Statement:
@@ -789,6 +840,11 @@ CONFORMING: Final[dict[str, list[Statement]]] = {
     "the receipt's key, then the client's mutex": [
         *(_lock(ProviderCall), RECEIPT, _lock(ClientCompany, "FOR NO KEY UPDATE")),
     ],
+    "a held row locked again, and its key": [
+        *(_lock(ClientCompany, "FOR KEY SHARE"), _lock(ServiceCycle)),
+        *(_lock(ClientCompany, "FOR KEY SHARE"), _insert(CycleException, **KEY)),
+    ],
+    "another row of a held table": [_lock(ServiceCycle), _other(ServiceCycle)],
 }
 REJECTED: Final[
     dict[str, tuple[Callable[[list[Lock]], list[str]], list[Statement]]]
@@ -833,6 +889,28 @@ REJECTED: Final[
     "a share raised to NO KEY UPDATE": (
         conform,
         [_lock(Tenant, "FOR SHARE"), _lock(Tenant, "FOR NO KEY UPDATE")],
+    ),
+    "another client after the cycle": (
+        r1,
+        [
+            *(_lock(ClientCompany, "FOR KEY SHARE"), _lock(ServiceCycle)),
+            _other(ClientCompany, "FOR KEY SHARE"),
+        ],
+    ),
+    "another blocking call row after the report": (
+        r4,
+        [_lock(ProviderCall), REPORT, _other(ProviderCall)],
+    ),
+    "another cycle after the budget": (
+        r5,
+        [_lock(ServiceCycle), ADVISORY, _other(ServiceCycle)],
+    ),
+    "another row raised behind a stronger hold": (
+        conform,
+        [
+            *(_lock(ServiceCycle), _other(ServiceCycle, "FOR KEY SHARE")),
+            _other(ServiceCycle),
+        ],
     ),
 }
 

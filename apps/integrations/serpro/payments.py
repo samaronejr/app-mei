@@ -409,7 +409,6 @@ def _finish(
     query.settlement_owner = None
     query.settlement_until = None
     query.save()
-    _release_unused(query)
     # Nothing settles a finished consultation any more: its kept pages go.
     PaymentPage.objects.filter(query_id=query.pk).delete()
     record_event(
@@ -447,6 +446,7 @@ def _finish(
                         service=AuthorityService.PAGTOWEB,
                     ),
                 )
+    _release_unused(query)  # the budget last (K10, review :2145)
     logger.info(
         "PAGTOWEB consultation finished",
         extra={"state": state, "code": code, "pages": query.pages_fetched},
@@ -459,12 +459,13 @@ def _release_unused(query: PaymentQuery) -> None:
 
     Such a page (its runner yielded, or died before the claim) will never be sent
     once the consultation is final; its reservation goes back to the firm's cap in
-    this same transaction. A claimed page is left alone: it is the protocol's.
+    this same transaction. A claimed or held page is left alone: the protocol's (R4).
     """
     keys = list(page_numbers(query))
-    for call in ProviderCall.objects.select_for_update().filter(
+    unused = ProviderCall.objects.select_for_update(skip_locked=True).filter(
         client_id=query.client_id, request_key__in=keys, state=CallState.RESERVED
-    ):
+    )
+    for call in unused.order_by("pk"):
         release(call)
         call.state = CallState.CANCELLED
         call.provider_code = UNUSED_PAGE

@@ -10,35 +10,51 @@ ub (a1), (a2), (b), (b3) and (b'), and (f), which is architect (e); the notice
 witness (:2145 condition 2) has neither consult's label. D-ii-1 (:2974): ub (k)
 and (e) meet at the client's mutex, a review is inserted beside held reports, and
 the report run and the guide click name client, report and consultation only in
-their modes (K6, K7).
+their modes (K6, K7). D-ii-2 (:2974, :3250): the consumers own their work before
+the budget, ub (h) and a keep adopting its report meet a client owner at the cycle,
+a stalled report's owner shares the client before a notice's cycle, a budget alert
+waits in its own transaction after commit (and ub (g), K5's killer), and the daily
+task runs each evaluator in its own transaction (K11).
 """
 
 from __future__ import annotations
 
 import hashlib
+from contextlib import suppress
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
 
 import pytest
+from django.db.models import F
+from django.utils import timezone
 
 from apps.audit.models import Event
 from apps.audit.services import ObjectRef, record_event
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
+from apps.cycles.evidence import EvidenceLink
+from apps.cycles.models import (
+    CycleEvent,
+    FederalReportReview,
+    ServiceCycle,
+)
 from apps.cycles.models import Exception as CycleException
-from apps.cycles.models import FederalReportReview, ServiceCycle
 from apps.cycles.services.federal_review import (
     record_federal_report_review,
     report_input_digest,
 )
+from apps.cycles.tasks import open_exceptions_for_tenant
 from apps.delivery.notice_authority import NoticeOrigin, lock_notice_scope
 from apps.integrations import call_finalization, call_protocol, call_reservation
+from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.call_contracts import AdmissionDeniedError, CallRequest
 from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.models import ClientProviderLink, IntegrationIssue, IssueReason
 from apps.integrations.serpro import pgmei, work
 from apps.integrations.serpro import tasks as serpro_tasks
+from apps.integrations.serpro.adapter import SerproAdapter
 from apps.integrations.serpro.codec import build_request
 from apps.integrations.serpro.models import PaymentQuery
 from apps.integrations.serpro.work import own_recorded_denial
@@ -55,6 +71,7 @@ from tests.integrations.lock_order_support import (
     LockRecorder,
     Recorder,
     Session,
+    conform,
     deadlocked,
     edge,
     faults,
@@ -82,6 +99,8 @@ from tests.integrations.sitfis_support import (
 if TYPE_CHECKING:
     from collections.abc import Callable
     from uuid import UUID
+
+    from pytest_django.fixtures import SettingsWrapper
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["clock", "guide_world", "world"]
@@ -232,6 +251,8 @@ FINALIZE: Final = {
         "owner",
         {"firm-issue:autorizacao_procurador_ausente:aberta"},
     ),
+    # The platform's: its owner holds SERPRO and raises the operator alert (:2900).
+    "platform-403": (denied_403("AcessoNegado-ICGERENCIADOR-021"), "owner", set()),
 }
 
 
@@ -551,8 +572,14 @@ def test_f_a_staff_payments_request_and_a_guide_claim_meet_at_the_link(
     assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
 
 
-def _reserved_guide(world: World, label: str) -> ProviderCall:
+def _reserved_guide(world: World | GuideWorld, label: str) -> ProviderCall:
     """A guide reserved for the open cycle, its request recorded first."""
+    request = _guide_request(world, label)
+    return call_protocol.reserve(world.tenant_id, world.link.pk, request)
+
+
+def _guide_request(world: World | GuideWorld, label: str) -> CallRequest:
+    """A paid guide's request for the open cycle, recorded first."""
     key = _sha(f"{label}:{world.link.pk}")
     with tenant_context(world.tenant_id):
         record_event(
@@ -562,8 +589,7 @@ def _reserved_guide(world: World, label: str) -> ProviderCall:
             obj=ObjectRef("ServiceCycle", str(world.cycle.pk)),
             metadata={"request_key": key},
         )
-    request = CallRequest("SP-DAS", key, _sha(key), key)
-    return call_protocol.reserve(world.tenant_id, world.link.pk, request)
+    return CallRequest("SP-DAS", key, _sha(key), key)
 
 
 CLIENT: Final = ClientCompany._meta.db_table
@@ -763,8 +789,417 @@ def test_a_guide_click_names_the_client_in_its_two_modes(
     assert named(locks, 6) == {(CLIENT, "NO KEY UPDATE"), (CLIENT, "KEY SHARE")}
 
 
-# D-ii-1's cells in Part A's caller x cut table (review :1988, F-2; :2974).
-CELLS: Final = {
+CYCLE: Final = lock_on(ServiceCycle)
+CYCLES: Final = ServiceCycle._meta.db_table
+EVENT: Final = rf'^\s*INSERT INTO "?{CycleEvent._meta.db_table}"?'
+
+
+def _refusing(world: World) -> tuple[FiscalSituationReport, Any, Callable[[], object]]:
+    """A report's reserved protocol call refused for the client's authority, and its
+    `_refused`: it releases the call and owns the report's failure on the cycle."""
+    mod = sitfis()
+    report = world.request()
+    step = mod._decide(world.tenant_id, report.pk)
+    assert step is not None
+    row = call_protocol.reserve(world.tenant_id, step.link_id, _request(step))
+    error = AdmissionDeniedError(CallState.AUTHORITY, reason="autorizacao_ausente")
+    return (
+        report,
+        step,
+        lambda: mod._refused(world.tenant_id, report.pk, step, error, row.pk),
+    )
+
+
+def _second_reserved(world: World) -> tuple[FiscalSituationReport, Any]:
+    """A report's first emission due while another runner reserved its second: that
+    emission's keep adopts the report and cancels the second (`_adopt`)."""
+    mod = sitfis()
+    world.script(protocol_reply(30_000))
+    report = world.advance(world.request())
+    world.clock.advance(seconds=30)
+    step = mod._decide(world.tenant_id, report.pk)
+    assert step is not None
+    second = replace(step, key=mod.emission_request_key(report.pk, 2), attempt=2)
+    call_protocol.reserve(world.tenant_id, second.link_id, _request(second))
+    return report, step
+
+
+def _bare_owner(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    step: Any,  # noqa: ANN401 - sitfis' private step
+) -> tuple[Session, Gate]:
+    """A call of the report's client with no keep, answered 403/022: its owner
+    appends the absence and pauses holding the open cycle (ub (h)'s bare finalize)."""
+    other = replace(step, key=_sha(f"lock-order-owner:{world.link.pk}"))
+    owner = Gate("owner", {"cycle": ("after", CYCLE)}, pause=True)
+    owner.at(monkeypatch, work, "record_authority_denial", armed=True)
+
+    def perform() -> object:
+        row = call_protocol.reserve(world.tenant_id, other.link_id, _request(other))
+        ticket = call_protocol.claim(world.tenant_id, row.pk)
+        assert ticket is not None
+        transport = sitfis()._transport(other.environment)
+        adapter = SerproAdapter(transport, other.parties, other.data)
+        return call_protocol.perform(ticket, adapter)
+
+    return Session("owner", perform), owner
+
+
+def test_h_a_refused_report_and_a_client_owner_meet_at_the_cycle(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a 403/022 owner holding the open cycle, and `_refused` over a report's
+    # reserved protocol call (ub (h), architect (g); :2974).
+    report, step, refused = _refusing(world)
+    keys = sitfis()._call_keys(report)
+    recorder = Recorder(
+        monkeypatch, world.tenant_id, lambda: keys[0], lambda: _keyed(*keys)
+    )
+    world.script(denied_403())
+    owner = _bare_owner(world, monkeypatch, step)
+    ready = Gate("refused", {"budget": ("after", BUDGET), "cycle": ("before", CYCLE)})
+    # When `_refused` holds the budget (parent) or reaches the cycle (head).
+    outcome = recorder.run(
+        "race", lambda: race(owner, (Session("refused", refused, ready), ready))
+    )
+    recorder.settle()
+    # Then it waited at the cycle with the budget free: the report is denied with
+    # its call released, and the owner's call is denied.
+    assert (owner[1].fired, ready.fired) == (
+        "cycle",
+        "budget" if deadlocked(outcome) else "cycle",
+    )
+    assert outcome == {"owner": RETURNED, "refused": RETURNED}
+    assert _reports(world, report) == (
+        "negado",
+        [CallState.CANCELLED, CallState.DENIED],
+    )
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
+
+
+def test_an_adopting_keep_and_a_client_owner_meet_at_the_cycle(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an emission about to finalize its PDF, its keep adopting the report over
+    # a second emission another runner reserved, and a 403/022 owner of the same
+    # client holding the open cycle (:3250 condition 1).
+    mod = sitfis()
+    report, step = _second_reserved(world)
+    keys = mod._call_keys(report)
+    recorder = Recorder(
+        monkeypatch, world.tenant_id, lambda: step.key, lambda: _keyed(*keys)
+    )
+    world.script(report_reply(), denied_403())
+    y0, ready = finalizer(
+        monkeypatch, {"budget": ("after", BUDGET), "event": ("before", EVENT)}
+    )
+    owner = _bare_owner(world, monkeypatch, step)
+    emit = Session("finalize", lambda: mod._run(world.tenant_id, report.pk, step))
+    # When the keep holds the budget (parent) or records the emission on the cycle.
+    outcome = recorder.run("race", lambda: race(owner, (emit, ready), y0))
+    recorder.settle()
+    # Then it wrote its work before the budget: the report is emitted, the second
+    # emission cancelled and released, and the owner's call denied.
+    assert (owner[1].fired, ready.fired) == (
+        "cycle",
+        "budget" if deadlocked(outcome) else "event",
+    )
+    assert outcome == {"owner": RETURNED, "finalize": RETURNED}
+    assert world.reload(report).state == "emitido"
+    assert [call.state for call in world.calls("SP-SIT-R")] == [
+        CallState.CANCELLED,
+        CallState.SUCCESS,
+        CallState.DENIED,
+    ]
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
+
+
+def test_notice_a_notice_and_a_stalled_report_owner_meet_at_the_client(
+    world: World,
+) -> None:
+    # Given a stalled report's owner about to open its failure on the open cycle,
+    # and a notice holding the client row before that cycle (:2145 condition 2). It
+    # makes no provider call, so it ends without the shared check, as a mode cell.
+    mod = sitfis()
+    report = world.request()
+    notice = Gate("notice", {"client": ("after", lock_on(ClientCompany))}, pause=True)
+    client = ("before", lock_on(ClientCompany))
+    ready = Gate("stalled", {"cycle": ("after", CYCLE), "client": client})
+    origin = NoticeOrigin("notice", world.termo.client.pk, world.cycle.pk)
+
+    def scope() -> object:
+        with tenant_context(world.tenant_id):
+            return lock_notice_scope(world.termo.actor, origin)
+
+    stalled = Session(
+        "stalled", lambda: mod.own_stalled_report(world.tenant_id, report.pk), ready
+    )
+    # When the owner holds the cycle (parent) or reaches the client (head).
+    outcome = race((Session("notice", scope, notice), notice), (stalled, ready))
+    # Then it waited at the client: the notice commits, and the report's failure
+    # is owned once on the cycle.
+    assert (notice.fired, ready.fired) == (
+        "client",
+        "cycle" if deadlocked(outcome) else "client",
+    )
+    assert outcome == {"notice": RETURNED, "stalled": RETURNED}
+    with tenant_context(world.tenant_id):
+        owned = CycleException.objects.filter(reason_code=mod.REPORT_FAILED)
+        assert owned.count() == 1
+
+
+def _near_cap(world: World, guides: int = 4) -> None:
+    """The open cycle moved to this month, where an alert materializes (ub (g)), and
+    `guides` guides reserved: a fifth crosses 80% of the budget, a seventh its cap."""
+    start = timezone.now().date().replace(day=1)
+    end = (start + timedelta(days=31)).replace(day=1) - timedelta(days=1)
+    with tenant_context(world.tenant_id):
+        cycle = ServiceCycle.objects.filter(pk=world.cycle.pk)
+        cycle.update(period_start=start, period_end=end)
+    for number in range(guides):
+        _reserved_guide(world, f"lock-order-cap-{number}")
+
+
+def _alerts(world: World) -> list[str]:
+    with tenant_context(world.tenant_id):
+        return list(IntegrationIssue.objects.values_list("reason", flat=True))
+
+
+def test_a_budget_alert_waits_for_a_held_cycle_after_commit(world: World) -> None:
+    # Given the open cycle held, and a reservation about to cross 80% of the budget
+    # (the alert witness, architect section 7; :2145 condition 6). Its reservations
+    # are left reserved, so it ends without the shared check, as a mode cell.
+    _near_cap(world)
+    request, later = _guide_request(world, "alert"), _guide_request(world, "later")
+    held = Gate("holder", {"cycle": ("after", CYCLE)}, pause=True)
+
+    def hold() -> None:
+        with tenant_context(world.tenant_id):
+            ServiceCycle.objects.select_for_update().get(pk=world.cycle.pk)
+
+    bound = ("before", r"^SET LOCAL lock_timeout")
+    alert = Gate("MainThread", {"bound": bound, "cycle": ("before", CYCLE)})
+    tenant, link = world.tenant_id, world.link.pk
+    # When the reservation crosses 80%, under a 2 s lock_timeout.
+    outcome = edge(
+        (Session("holder", hold, held), held),
+        lambda: call_protocol.reserve(tenant, link, request),
+        alert,
+    )
+    # Then it committed: its alert ran in its own transaction under its own bound,
+    # gave up at the held cycle and raised nothing (K5).
+    assert outcome == {"actor": RETURNED, "holder": RETURNED}
+    assert (held.fired, alert.fired, _alerts(world)) == ("cycle", "bound", [])
+    # When the next reservation crosses it, no row held, the alert opens (residual).
+    call_protocol.reserve(tenant, link, later)
+    assert _alerts(world) == [IssueReason.COTA_PROVEDOR_PROXIMA]
+
+
+def test_g_a_budget_alert_and_a_refused_report_meet_after_commit(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given `_refused` holding the open cycle as it owns a refused report's failure,
+    # and a reservation over 80% about to take the budget (ub (g): K5's killer, with
+    # no red credit, :2974).
+    _near_cap(world)
+    report, _, refused = _refusing(world)
+    keys = sitfis()._call_keys(report)
+    recorder = Recorder(
+        monkeypatch, world.tenant_id, lambda: keys[0], lambda: _keyed(*keys)
+    )
+    held = Gate("refused", {"cycle": ("after", CYCLE)}, pause=True)
+    ready = Gate("reserve", {"budget": ("after", BUDGET)})
+    request = _guide_request(world, "lock-order-g")
+
+    def reserve() -> object:
+        return call_protocol.reserve(world.tenant_id, world.link.pk, request)
+
+    # When the reservation holds the budget, and `_refused` goes on to release.
+    outcome = recorder.run(
+        "race",
+        lambda: race(
+            (Session("refused", refused, held), held),
+            (Session("reserve", reserve, ready), ready),
+        ),
+    )
+    recorder.settle()
+    # Then the alert waited until the reservation committed: both commit, the report
+    # is denied with its call released, and the alert is open.
+    assert (held.fired, ready.fired) == ("cycle", "budget")
+    assert outcome == {"refused": RETURNED, "reserve": RETURNED}
+    assert _reports(world, report) == ("negado", [CallState.CANCELLED])
+    assert _alerts(world) == [IssueReason.COTA_PROVEDOR_PROXIMA]
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
+
+
+def _stalled(world: World) -> Callable[[], object]:
+    report = world.request()
+    return lambda: sitfis().own_stalled_report(world.tenant_id, report.pk)
+
+
+def _over(guides: int) -> Callable[[World], Callable[[], object]]:
+    """A reservation over 80% of the budget, or refused at its cap: its alert."""
+
+    def given(world: World) -> Callable[[], object]:
+        _near_cap(world, guides)
+        request = _guide_request(world, "lock-order-over")
+
+        def reserve() -> None:
+            with suppress(BudgetDeniedError):
+                call_protocol.reserve(world.tenant_id, world.link.pk, request)
+
+        return reserve
+
+    return given
+
+
+CONSUMERS: Final[dict[str, Callable[[World], Callable[[], object]]]] = {
+    # case: the entry point, given the world (K5, K8, condition 2; :2974)
+    "refused report": lambda world: _refusing(world)[2],
+    "stalled report": _stalled,
+    "alert": _over(4),
+    "quota": _over(6),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CONSUMERS))
+def test_each_consumer_owns_its_work_before_the_budget(world: World, case: str) -> None:
+    # Given a consumer's step, an owner of client work, or a reservation's alert.
+    action = CONSUMERS[case](world)
+    # When it runs, each transaction recorded where it runs: an alert's after commit.
+    with LockRecorder().transactions() as found:
+        action()
+    # Then each shared the client before its cycles and took the budget last, row
+    # by row (R1-R5), and the work on the cycle was recorded.
+    assert [each for each in map(conform, found) if each] == []
+    assert any(lock.table == CYCLES for each in found for lock in each)
+
+
+def test_an_adopting_keep_owns_its_work_before_the_budget(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an emission's keep about to adopt its report over a second emission
+    # another runner reserved (K8; :2974).
+    mod = sitfis()
+    report, _ = _second_reserved(world)
+    locks = protocol(monkeypatch, mod)
+    world.script(report_reply())
+    # When the report advances: its emission is reserved, claimed, sent and kept.
+    world.advance(report)
+    # Then the keep wrote the ending and its work before the budget (R1-R5).
+    assert faults(locks) == {}
+    assert world.reload(report).state == "emitido"
+
+
+def test_a_vetoed_retry_owns_its_guide_before_the_budget(
+    guide_world: GuideWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: SettingsWrapper,
+) -> None:
+    # Given a guide answered 401, its retry's claim refused by a pause: the click
+    # cancels the sent guide, owns it and releases its slot (K9; :2974).
+    world = guide_world
+    recorder = _guide(world, monkeypatch)
+    real = call_protocol.claim
+
+    def paused(tenant_id: UUID, call_id: UUID) -> object:
+        settings.SERPRO_PAUSED = True
+        return real(tenant_id, call_id)
+
+    monkeypatch.setattr(call_protocol, "claim", paused)
+    # When the click runs, each transaction recorded.
+    with (
+        FakeSerpro((Reply(status=401),)) as peer,
+        LockRecorder().transactions() as found,
+    ):
+        recorder.run(
+            "click",
+            lambda: pgmei.obtain_das_guide(
+                world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
+            ),
+        )
+    recorder.settle()
+    # Then the guide was owned before its slot was released (R5), and every other
+    # transaction kept the order.
+    assert [each for each in map(conform, found) if each] == []
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("raised", "GuideRefused", "provedor_pausado")],
+        sends=1,
+        owned=frozenset({"exception:guia_das_nao_obtida:aberta"}),
+    )
+
+
+def _second_client(world: GuideWorld) -> UUID:
+    """Another client of the firm on its SERPRO connection, with no open cycle and
+    no authority: the daily owns work for two clients (the multi-row rule)."""
+    tenant = world.termo.tenant
+    with tenant_context(tenant.pk):
+        client = ClientCompany.objects.create(
+            tenant=tenant, legal_name="Segunda", cnpj="11444777000161", status="active"
+        )
+        ClientProviderLink.objects.create(
+            tenant=tenant,
+            client=client,
+            connection_id=world.link.connection_id,
+            provider_company_ref="lock-order-daily",
+            status="ativa",
+        )
+    return client.pk
+
+
+def _die(*_: object, **__: object) -> str:
+    raise SystemExit
+
+
+def test_the_daily_task_runs_each_evaluator_in_its_own_transaction(
+    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two clients' SERPRO links lacking authority, one with an open cycle and
+    # a certificate about to expire, a guide refused at its claim, and another whose
+    # settlement died after its success: the cycle rules and the provider and guide
+    # evaluators all have work.
+    world = guide_world
+    second = _second_client(world)
+    real = pgmei.settle_guide
+    monkeypatch.setattr(pgmei, "settle_guide", _die)
+    with FakeSerpro((pgmei_support.das_reply(),)) as peer, pytest.raises(SystemExit):
+        pgmei.obtain_das_guide(
+            world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
+        )
+    monkeypatch.setattr(pgmei, "settle_guide", real)
+    refused = _reserved_guide(world, "lock-order-daily")
+    with tenant_context(world.tenant_id):
+        moved = ClientProviderLink.objects.filter(pk=world.link.pk)
+        moved.update(version=F("version") + 1)
+        expiring = ClientCompany.objects.filter(pk=world.termo.client.pk)
+        expiring.update(certificate_expires_on=timezone.localdate() + timedelta(10))
+    with pytest.raises(AdmissionDeniedError):
+        call_protocol.claim(world.tenant_id, refused.pk)
+    # When the daily task runs, each transaction recorded where it runs.
+    with LockRecorder().transactions() as found:
+        open_exceptions_for_tenant(str(world.tenant_id))
+    # Then each kept the order row by row: every client shared before any cycle,
+    # and each guide settled in its own, after its evaluator committed (K11).
+    assert [each for each in map(conform, found) if each] == []
+    with tenant_context(world.tenant_id):
+        owned = set(CycleException.objects.values_list("reason_code", flat=True))
+        issues = IntegrationIssue.objects.filter(client_id=second)
+        linked = EvidenceLink.objects.filter(request__cycle=world.cycle).count()
+        assert set(issues.values_list("reason", flat=True)) == {
+            IssueReason.AUTORIZACAO_AUSENTE
+        }
+    assert linked == 1
+    assert {
+        "certificado_vencendo",
+        pgmei.GUIDE_NOT_OBTAINED,
+        IssueReason.AUTORIZACAO_AUSENTE,
+    } <= owned
+
+
+# D-ii's cells in Part A's caller x cut table (review :1988, F-2; :2974).
+CELLS: Final[dict[tuple[str, str], Callable[..., None]]] = {
     (
         "claim-contention",
         "guide",
@@ -773,4 +1208,12 @@ CELLS: Final = {
         "claim-contention",
         "sitfis",
     ): test_a_review_is_recorded_beside_the_next_reports_admission,
+    (
+        "settlement-contention",
+        "guide",
+    ): test_a_vetoed_retry_owns_its_guide_before_the_budget,
+    (
+        "settlement-contention",
+        "sitfis",
+    ): test_h_a_refused_report_and_a_client_owner_meet_at_the_cycle,
 }

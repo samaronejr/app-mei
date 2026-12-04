@@ -1,4 +1,4 @@
-"""Two-session races, and the lock recorder (AXRM-045, D-i-1a to D-ii-1).
+"""Two-session races, and the lock recorder (AXRM-045, D-i-1a to D-ii-2).
 
 A race runs two real entry points on two connections to the worst interleaving their
 lock order allows (review :2145 condition 3). X runs to its pause and holds the
@@ -14,7 +14,10 @@ drops what it undid (D-i-2, :2804). It judges R1 (never go back), R2 (the
 finalizers' controls FOR SHARE, before the call row), R3 (no connection, link,
 report, query or client FOR UPDATE), R4 (call rows), R5 (the budget last), no
 upgrade of a held lock (D-ii-1, :2974), and that the owner step and `keep` never
-both act in one finalization.
+both act in one finalization. D-ii-2's multi-row rule (:2900, :3250) judges each
+row a statement names, not a table's first; `transactions()` splits a thread's
+statements where each transaction begins, so after-commit work is judged where it
+runs.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Final
 
 from django.db import connection, connections, transaction
+from psycopg.pq import TransactionStatus
 
 from apps.clients.models import ClientCompany
 from apps.cycles.models import CycleEvent, ServiceCycle
@@ -100,6 +104,12 @@ LOCK: Final = re.compile(
 # A locking SELECT without OF locks every table it reads from or joins, never its
 # WHERE clause's subqueries.
 LOCKED: Final = re.compile(r'\b(?:FROM|JOIN) "?(\w+)"?')
+# The row a locking SELECT names: an id its WHERE compares (after a tenant filter).
+KEY: Final = re.compile(
+    r'\bWHERE\b.*?(?:"(\w+)"\."id"|(?<![\w.])"?id"?) = %s', re.DOTALL
+)
+# A second save's parent its own row names, a key the save did not set (F2).
+STORED: Final = "?"
 INSERT: Final = re.compile(r'^\s*INSERT INTO "?(\w+)"? \(([^)]*)\)')
 UPDATE: Final = re.compile(
     r'^\s*UPDATE "?(\w+)"? SET (.*) WHERE "?\w+"?\."?id"? = %s$', re.DOTALL
@@ -309,7 +319,8 @@ class Lock:
     """One acquisition: the order's position, the statement's table, mode and phase.
 
     `wait` is False under SKIP LOCKED or NOWAIT, which never wait. `via` names the
-    child table whose immediate foreign key took this KEY SHARE on its parent.
+    child table whose immediate foreign key took this KEY SHARE on its parent. `row`
+    is the id the statement names, or None when it may lock any rows.
     """
 
     position: int
@@ -318,25 +329,33 @@ class Lock:
     phase: str = "body"
     wait: bool = True
     via: str = ""
+    row: str | None = None
+
+
+Parent = tuple[str, tuple[str, ...], str | None]
 
 
 @cache
-def parents() -> dict[str, tuple[tuple[str, tuple[str, ...]], ...]]:
-    """The live schema's immediate foreign keys by child: each parent, its columns.
+def parents() -> dict[str, tuple[Parent, ...]]:
+    """The live schema's immediate foreign keys by child: each parent, its columns,
+    and the column that holds the parent row's id.
 
     A deferred key is checked at commit, outside the order (:2145 condition 4).
     """
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT c.conrelid::regclass::text, c.confrelid::regclass::text,"
-            " array_agg(a.attname::text ORDER BY a.attnum) FROM pg_constraint c"
-            " JOIN pg_attribute a ON a.attrelid = c.conrelid"
-            " AND a.attnum = ANY (c.conkey)"
+            " array_agg(a.attname::text),"
+            " max(a.attname::text) FILTER (WHERE f.attname = 'id')"
+            " FROM pg_constraint c"
+            " CROSS JOIN LATERAL unnest(c.conkey, c.confkey) AS k(child, parent)"
+            " JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.child"
+            " JOIN pg_attribute f ON f.attrelid = c.confrelid AND f.attnum = k.parent"
             " WHERE c.contype = 'f' AND NOT c.condeferred GROUP BY c.oid"
         )
-        keys: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
-        for child, parent, columns in cursor.fetchall():
-            keys.setdefault(child, []).append((parent, tuple(columns)))
+        keys: dict[str, list[Parent]] = {}
+        for child, parent, columns, row in cursor.fetchall():
+            keys.setdefault(child, []).append((parent, tuple(columns), row))
     return {child: tuple(found) for child, found in keys.items()}
 
 
@@ -356,8 +375,11 @@ class LockRecorder:
     calls: dict[str, list[list[Lock]]] = field(default_factory=dict)
     phase: str = "body"
     current: list[Lock] = field(default_factory=list)
-    written: set[tuple[str, object]] = field(default_factory=set)
-    marks: list[tuple[str, int, set[tuple[str, object]]]] = field(default_factory=list)
+    # Each row this transaction wrote, with the values it wrote.
+    written: dict[tuple[str, object], dict[str, object]] = field(default_factory=dict)
+    marks: list[tuple[str, int, dict[tuple[str, object], dict[str, object]]]] = field(
+        default_factory=list
+    )
 
     def __call__(
         self,
@@ -375,24 +397,36 @@ class LockRecorder:
             mode, named, skip = found.groups()
             head = sql.split(" WHERE ", maxsplit=1)[0]
             tables = re.findall(r"\w+", named) if named else LOCKED.findall(head)
+            key = KEY.search(sql)
             for table in tables:
-                lock = Lock(position(table, values), table, mode, self.phase, not skip)
-                self.current.append(lock)
+                row = None
+                if key and (key[1] or tables[0]) == table:
+                    row = str(values[sql[: key.end()].count("%s") - 1])
+                at = position(table, values)
+                self.current.append(
+                    Lock(at, table, mode, self.phase, not skip, row=row)
+                )
         elif found := INSERT.match(sql):
             self.inserted(found[1], found[2], values)
         elif found := UPDATE.match(sql):
             self.updated(found[1], found[2], values)
         elif re.search(BUDGET, sql) and values == [BUDGET_LOCK]:
-            self.current.append(Lock(10, "240110", "ADVISORY", self.phase))
+            self.current.append(Lock(10, "240110", "ADVISORY", self.phase, row=""))
         return execute(sql, params, many, context)
 
     def inserted(self, table: str, columns: str, values: list[object]) -> None:
         """An insert acquires its table, and each row's set keys their parents."""
         names = re.findall(r"\w+", columns)
-        self.current.append(Lock(position(table, values), table, "INSERT", self.phase))
-        for start in range(0, len(values), len(names) or 1):
-            row = dict(zip(names, values[start : start + len(names)], strict=False))
-            self.written.add((table, row.get("id")))
+        rows = [
+            dict(zip(names, values[start : start + len(names)], strict=False))
+            for start in range(0, len(values), len(names) or 1)
+        ]
+        new = rows[0].get("id") if len(rows) == 1 else None
+        new = None if new is None else str(new)
+        at = position(table, values)
+        self.current.append(Lock(at, table, "INSERT", self.phase, row=new))
+        for row in rows:
+            self.written[table, row.get("id")] = row
             self.keyed(table, row)
 
     def updated(self, table: str, assignments: str, values: list[object]) -> None:
@@ -400,29 +434,33 @@ class LockRecorder:
         names = re.findall(r'"(\w+)" = %s', assignments)
         if len(names) != len(values) - 1:
             return  # not a plain save: its row and values are unknown
-        row = (table, values[-1])
+        row, saved = (table, values[-1]), dict(zip(names, values, strict=False))
         if row in self.written:
-            self.keyed(table, dict(zip(names, values, strict=False)), absent=True)
-        self.written.add(row)
+            saved = {**self.written[row], **saved}
+            self.keyed(table, saved, absent=True)
+        self.written[row] = saved
 
     def keyed(
         self, table: str, row: Mapping[str, object], absent: object = None
     ) -> None:
         """KEY SHARE on each immediate foreign key's parent whose columns are all set.
 
-        An insert's absent column is NULL; a save's keeps its stored, set value.
+        An insert's absent column is NULL; a save's keeps its stored, set value,
+        which the recorder cannot read (STORED).
         """
-        for parent, columns in parents().get(table, ()):
+        for parent, columns, key in parents().get(table, ()):
             if all(row.get(column, absent) is not None for column in columns):
-                at = POSITIONS.get(parent, 0)
-                self.current.append(
-                    Lock(at, parent, "KEY SHARE", self.phase, via=table)
+                at, value = POSITIONS.get(parent, 0), row.get(key or "", absent)
+                held = (
+                    STORED if value is True else None if value is None else str(value)
                 )
+                lock = Lock(at, parent, "KEY SHARE", self.phase, via=table, row=held)
+                self.current.append(lock)
 
     def savepoint(self, verb: str, name: str) -> None:
         """ROLLBACK TO drops what was taken and written since; RELEASE forgets it."""
         if verb == "SAVEPOINT":
-            self.marks.append((name, len(self.current), set(self.written)))
+            self.marks.append((name, len(self.current), dict(self.written)))
             return
         found = [index for index, mark in enumerate(self.marks) if mark[0] == name]
         if not found:
@@ -432,7 +470,7 @@ class LockRecorder:
             del self.marks[found[-1] :]
         else:
             del self.current[size:]
-            self.written = set(written)
+            self.written = dict(written)
 
     def watch(
         self,
@@ -449,7 +487,7 @@ class LockRecorder:
             if keep_at is not None and len(args) > keep_at and args[keep_at]:
                 keep = self.phased("keep", args[keep_at])
                 args = (*args[:keep_at], keep, *args[keep_at + 1 :])
-            self.current, self.written, self.marks = [], set(), []
+            self.current, self.written, self.marks = [], {}, []
             self.calls.setdefault(name, []).append(self.current)
             with connection.execute_wrapper(self):
                 return real(*args, **kwargs)
@@ -462,6 +500,27 @@ class LockRecorder:
         parents()
         with connection.execute_wrapper(self):
             yield self.current
+
+    @contextmanager
+    def transactions(self) -> Iterator[list[list[Lock]]]:
+        """This thread's every transaction, one list each (D-ii-2, :2974).
+
+        A statement run with no transaction open begins one, so the daily's phases
+        and the work deferred to after a commit are each judged where they run.
+        """
+        parents()
+        connection.ensure_connection()
+        found: list[list[Lock]] = []
+
+        def split(execute: Callable[..., object], *statement: Any) -> object:  # noqa: ANN401
+            status = connection.connection.info.transaction_status
+            if status == TransactionStatus.IDLE:
+                self.current, self.written, self.marks = [], {}, []
+                found.append(self.current)
+            return self(execute, *statement)
+
+        with connection.execute_wrapper(split):
+            yield found
 
     def phased(self, phase: str, real: Callable[..., Any]) -> Callable[..., Any]:
         """Tag what `real` acquires with `phase` (the owner step, or keep)."""
@@ -526,23 +585,33 @@ def r3(locks: list[Lock]) -> list[str]:
     ]
 
 
+def _same(held: Lock, lock: Lock) -> bool:
+    """Whether `held` may hold a row `lock` takes: the row it names, or rows unknown."""
+    rows = {held.row, lock.row}
+    return held.table == lock.table and (
+        None in rows or STORED in rows or len(rows) == 1
+    )
+
+
 def upgrades(locks: list[Lock]) -> list[str]:
-    """No held table is locked again in a stronger mode its hold conflicts with.
+    """No held row is locked again in a stronger mode its hold conflicts with.
 
     Two sessions holding it would each wait for the other: the client-403 upgrade,
-    the receipt's KEY SHARE then FOR UPDATE (:2306 point 4, :2900). One table's rows
-    are one hold, as in `first`.
+    the receipt's KEY SHARE then FOR UPDATE (:2306 point 4, :2900). Holds are kept
+    by row (:3250): a stronger lock on one row never hides another row's upgrade,
+    and a lock whose rows are unknown is compared with every hold of its table.
     """
-    held: dict[str, str] = {}
+    held: list[Lock] = []
     found = []
     for lock in locks:
         if not lock.position or lock.mode not in STRENGTH:
             continue
-        was = held.get(lock.table, lock.mode)
+        modes = [each.mode for each in held if _same(each, lock)]
+        was = max(modes, key=STRENGTH.index, default=lock.mode)
         stronger = STRENGTH.index(lock.mode) > STRENGTH.index(was)
         if lock.wait and stronger and (was, lock.mode) not in RAISED:
             found.append(f"upgrade: {lock.table} {was} to {lock.mode}")
-        held[lock.table] = max(was, lock.mode, key=STRENGTH.index)
+        held.append(lock)
     return found
 
 
@@ -561,16 +630,22 @@ def named(locks: Iterable[Lock], *positions: int) -> set[tuple[str, str]]:
 
 
 def first(locks: list[Lock]) -> Iterator[tuple[Lock, int, list[Lock]]]:
-    """Each table's first acquisition, the top position before it, and what is held.
+    """Each row's first acquisition, the top position before it, and what is held.
 
-    One table's rows are one acquisition, as the protocol takes one row of each; a
-    stronger re-lock (the client-403 upgrade) is D-ii's K6 (:2306 point 4). An
-    insert's new row is held, not acquired: its keys' KEY SHARE are (:2145
-    condition 4).
+    The multi-row rule (:2900, :3250): a row the transaction already holds is no
+    acquisition, and every other row is, so a second row of a held table is judged
+    as the first one is; a lock whose rows are unknown is always one. A second
+    save's stored key counts as held when its table is, as D-i-2 read every table.
+    A stronger re-lock is the upgrade rule's. An insert's new row is held, not
+    acquired: its keys' KEY SHARE are (:2145 condition 4).
     """
     held: list[Lock] = []
     for lock in locks:
-        if lock.position and all(each.table != lock.table for each in held):
+        named, stored = lock.row is not None, lock.row == STORED
+        if lock.position and not any(
+            each.table == lock.table and (stored or (named and each.row == lock.row))
+            for each in held
+        ):
             if lock.mode != "INSERT":
                 acquired = [each.position for each in held if each.mode != "INSERT"]
                 yield lock, max(acquired, default=0), held

@@ -139,13 +139,13 @@ class BudgetPolicy:
         from apps.integrations.budget_alerts import (  # noqa: PLC0415
             EXHAUSTED,
             NEAR,
-            open_issue,
+            open_after_commit,
         )
 
         if total(budget) >= budget.cap_microbrl:
-            open_issue(call.link, EXHAUSTED, budget.pk, service=call.operation)
+            open_after_commit(call.link, EXHAUSTED, budget.pk, service=call.operation)
         elif total(budget) * 5 >= budget.cap_microbrl * 4:
-            open_issue(call.link, NEAR, budget.pk, service=call.operation)
+            open_after_commit(call.link, NEAR, budget.pk, service=call.operation)
         return quoted
 
     def settle(self, call: ProviderCall, result: CallResult) -> None:

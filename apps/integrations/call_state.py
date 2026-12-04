@@ -42,9 +42,8 @@ def lock_controls(tenant_id: UUID, link_id: UUID) -> tuple[Tenant, ClientProvide
 
     One order for every caller (AXRM-045, review :2145): tenant, connection, link,
     call rows, the consumer's report or query, client, work rows, firm issue,
-    platform hold, the budget last, then uncertainty issues. D-ii moves budget
-    alerts and daily guide settlements after commit (K5, K11); until then the alert
-    opens inside the budget section. The controls are foreign-key parents
+    platform hold, the budget last, then uncertainty issues. Budget alerts and daily
+    guide settlements run after commit (K5, K11). The controls are foreign-key parents
     that act as mutexes, so they are locked FOR NO KEY UPDATE: a child insert's
     KEY SHARE never waits on them. The finalizers take them FOR SHARE.
     """

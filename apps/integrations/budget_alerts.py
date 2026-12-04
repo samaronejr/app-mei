@@ -3,15 +3,16 @@
 from typing import Final
 from uuid import UUID
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
+from apps.core.tenancy import tenant_context
 from apps.cycles.models import CycleState, ServiceCycle
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.openers import owner_for
 from apps.cycles.services.exceptions import ExceptionReason, open_exception
-from apps.integrations.authority import client_owner
+from apps.integrations.authority import client_owner, lock_client
 from apps.integrations.call_models import ProviderCall
 from apps.integrations.models import (
     ACTIVE_ISSUE_STATES,
@@ -130,6 +131,32 @@ def open_issue(
             )
 
 
+def open_after_commit(
+    link: ClientProviderLink, reason: str, subject: UUID, service: str = ""
+) -> None:
+    """Open the alert once the reserving or refusing transaction commits (K5).
+
+    In its own transaction, link and client first, waiting at most 2 s for a lock,
+    never raising into its caller. If the process dies first, the next reservation at
+    or above 80%, or the next quota refusal, opens it (`_own_issue` converges).
+    """
+    tenant_id, link_id = link.tenant_id, link.pk
+
+    def alert() -> None:
+        with tenant_context(tenant_id):
+            with connection.cursor() as cursor:
+                cursor.execute("SET LOCAL lock_timeout = '2s'")
+            sql = (
+                "SELECT * FROM integrations_clientproviderlink WHERE id = %s"
+                " FOR KEY SHARE"
+            )
+            locked = ClientProviderLink.objects.raw(sql, [link_id])[0]
+            locked.client = lock_client(locked.client_id, share=True)
+            open_issue(locked, reason, subject, service)
+
+    transaction.on_commit(alert, robust=True)
+
+
 def refused(call: ProviderCall) -> None:
     """Keep a refused reservation visible even though no I/O took place."""
-    open_issue(call.link, EXHAUSTED, call.pk, service=call.operation)
+    open_after_commit(call.link, EXHAUSTED, call.pk, service=call.operation)
