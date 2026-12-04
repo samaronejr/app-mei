@@ -633,18 +633,20 @@ def revoke_authority(
         )
 
 
-def record_authority_denial(
+def record_authority_denial(  # noqa: PLR0913 - the 403's facts, each by name
     client: ClientCompany,
     operation: str,
     *,
     source_call_ref: str,
     http_status: int,
+    dispatched_at: dt.datetime,
     today: dt.date | None = None,
 ) -> AuthorityRecord:
     """Append the absence a provider 403 proves, and open owned work.
 
     Called by the provider-call finalize path (todo 9) inside the firm's tenant
-    context. Idempotent while the absence is already the current revision.
+    context. Idempotent while the absence, or a revision appended after
+    `dispatched_at` (the 403's dispatch start), is current (C2, review :3506).
     """
     requirement = OPERATION_REQUIREMENTS.get(operation)
     service = requirement.service if requirement else None
@@ -661,7 +663,10 @@ def record_authority_denial(
     with transaction.atomic():
         locked = lock_client(client.pk)
         head = head_record(locked.pk, service)
-        if head is not None and head.status == AuthorityStatus.AUSENTE_DETECTADA:
+        if head is not None and (
+            head.status == AuthorityStatus.AUSENTE_DETECTADA
+            or head.created_at > dispatched_at
+        ):
             return head
         record = _append(
             locked,

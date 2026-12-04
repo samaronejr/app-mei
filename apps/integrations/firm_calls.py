@@ -402,10 +402,15 @@ def firm_finalize(ticket: FirmClaim, result: CallResult) -> bool:
         call.version += 1
         call.updated_at = now
         call.save()
-        policy = _operation(call.operation).policy
-        if isinstance(policy, FirmBudgetPolicy):
-            policy.settle(call)
+        settle_firm_attempt(call)
         return True
+
+
+def settle_firm_attempt(call: FirmProviderCall) -> None:
+    """Settle the attempt's firm reservation once its outcome is recorded."""
+    policy = _operation(call.operation).policy
+    if isinstance(policy, FirmBudgetPolicy):
+        policy.settle(call)
 
 
 def _firm_perform_once(ticket: FirmClaim, adapter: FirmAdapter) -> CallResult:

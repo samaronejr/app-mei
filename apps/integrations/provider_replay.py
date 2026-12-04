@@ -30,7 +30,7 @@ from apps.integrations.call_models import (
 from apps.integrations.call_observations import meter, observe
 from apps.integrations.call_state import current_epoch, lock_controls, uncertain
 from apps.integrations.call_unopened import is_unopened, rewind_unopened
-from apps.integrations.firm_calls import observe_firm
+from apps.integrations.firm_calls import observe_firm, settle_firm_attempt
 from apps.integrations.journal_schema import (
     FirmJournalRecord,
     JournalError,
@@ -133,7 +133,7 @@ def _restore_attempt(call: ProviderCall, record: JournalRecord) -> Callable[[], 
     attempt_call.dispatch_started_at = record.occurred_at
     unopened = is_unopened(record.operation, record.result)
     if created and not unopened:
-        own_recorded_denial(attempt_call, result)
+        own_recorded_denial(attempt_call, result, record.occurred_at)
 
     def settle() -> int:
         if unopened:
@@ -348,6 +348,8 @@ def _restore_firm(records: list[FirmJournalRecord]) -> int:
     call.version += 1
     call.save()
     own_firm_result(call)
+    # Billing is restored with the owner, last, as `firm_finalize` settles (C2).
+    settle_firm_attempt(call)
     return count
 
 

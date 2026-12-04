@@ -14,7 +14,8 @@ their modes (K6, K7). D-ii-2 (:2974, :3250): the consumers own their work before
 the budget, ub (h) and a keep adopting its report meet a client owner at the cycle,
 a stalled report's owner shares the client before a notice's cycle, a budget alert
 waits in its own transaction after commit (and ub (g), K5's killer), and the daily
-task runs each evaluator in its own transaction (K11).
+task runs each evaluator in its own transaction (K11). B-1 (:2931, :3506): a wire
+veto closes its attempt in the order, and the call goes back to its retry.
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.call_contracts import AdmissionDeniedError, CallRequest
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.models import ClientProviderLink, IntegrationIssue, IssueReason
-from apps.integrations.serpro import pgmei, work
+from apps.integrations.serpro import pgmei, sitfis_tasks, work
 from apps.integrations.serpro import tasks as serpro_tasks
 from apps.integrations.serpro.adapter import SerproAdapter
 from apps.integrations.serpro.codec import build_request
@@ -95,6 +96,7 @@ from tests.integrations.sitfis_support import (
     sitfis,
     world,
 )
+from tests.integrations.test_sitfis_unopened import Veto, veto
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -103,7 +105,7 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
 pytestmark = pytest.mark.django_db(transaction=True)
-__all__ = ["clock", "guide_world", "world"]
+__all__ = ["clock", "guide_world", "veto", "world"]
 
 
 def _sha(text: str) -> str:
@@ -1196,6 +1198,39 @@ def test_the_daily_task_runs_each_evaluator_in_its_own_transaction(
         pgmei.GUIDE_NOT_OBTAINED,
         IssueReason.AUTORIZACAO_AUSENTE,
     } <= owned
+
+
+def test_a_wire_veto_closes_its_attempt_in_the_order(
+    veto: Veto, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a report's emission whose wire guard vetoes it before the first byte
+    # (a reply received meanwhile set a wait): `abort_unopened` (:2931).
+    world, keys = veto.world, sitfis()._call_keys(veto.report)
+    recorder = Recorder(
+        monkeypatch, world.tenant_id, lambda: keys[1], lambda: _keyed(*keys)
+    )
+    locks = LockRecorder()
+    locks.watch(monkeypatch, sitfis(), "abort_unopened")
+    # When the report's task runs it, and later the continuation it queued.
+    ids = (str(world.tenant_id), str(veto.report.pk))
+    recorder.run("advance", lambda: sitfis_tasks._advance(*ids))
+    [(name, args, _, _, _)] = queued = recorder.trace[-1].queued
+    world.clock.advance(seconds=300)
+    recorder.run("continue", lambda: sitfis_tasks._advance(*ids))
+    recorder.settle()
+    # Then the veto's one transaction kept the order (R1, R3-R5), and the call
+    # went back to its retry, nothing sent, until the continuation emitted it:
+    # the live rewind of a STARTED row, which I3 does not judge (:2365, :3506).
+    assert (len(locks.calls["abort_unopened"]), faults(locks)) == (1, {})
+    task = sitfis_tasks.advance_situation_report_task
+    assert (name, args) == (task.name, ids)
+    assert [call.state for call in world.calls("SP-SIT-R")] == [CallState.SUCCESS]
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", "aguardando"), ("returned", "emitido")],
+        sends=1,
+        queued={0: queued},
+    )
 
 
 # D-ii's cells in Part A's caller x cut table (review :1988, F-2; :2974).

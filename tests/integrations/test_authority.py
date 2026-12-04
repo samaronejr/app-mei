@@ -10,6 +10,7 @@ from django.apps import apps
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import DatabaseError, transaction
 from django.http import Http404
+from django.utils import timezone
 
 from apps.audit.models import Event
 from apps.core.tenancy import tenant_context
@@ -176,6 +177,7 @@ def test_provider_403_appends_detected_absence_and_blocks_further_calls(
             "SP-PAG",
             source_call_ref="call-403",
             http_status=403,
+            dispatched_at=timezone.now(),
             today=TODAY,
         )
         assert detected.status == "ausente_detectada"
@@ -253,6 +255,7 @@ def test_a_usable_declaration_resolves_the_owned_absence(firm: Firm) -> None:
             "SP-PAG",
             source_call_ref="call-1",
             http_status=403,
+            dispatched_at=timezone.now(),
             today=TODAY,
         )
         api.record_authority_denial(
@@ -260,6 +263,7 @@ def test_a_usable_declaration_resolves_the_owned_absence(firm: Firm) -> None:
             "SP-SIT-P",
             source_call_ref="call-2",
             http_status=403,
+            dispatched_at=timezone.now(),
             today=TODAY,
         )
         assert issues.get(service="pagtoweb").state == "aberta"
@@ -296,6 +300,7 @@ def test_a_denial_needs_a_403_on_an_authority_bound_operation(firm: Firm) -> Non
                     operation,
                     source_call_ref="call",
                     http_status=status,
+                    dispatched_at=timezone.now(),
                     today=TODAY,
                 )
         assert not records.exists()

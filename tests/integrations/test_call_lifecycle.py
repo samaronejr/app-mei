@@ -1,8 +1,11 @@
-"""45-call-lifecycle Part A: replay never rewrites a finished call (AXRM-045, C1).
+"""45-call-lifecycle Parts A and B-1: replay never rewrites a finished call (AXRM-045).
 
 Witnesses drive real callers past a complete first 401 and its refused or answered
 retry, replay the journal (review :882) and end with `assert_call_invariants`; its
-self-test and the caller x cut table follow (:666, :667, :720; :1988, F-2).
+self-test and the caller x cut table follow (:666, :667, :720; :1988, F-2). B-1
+(:3506): a 403's owner, live or on restore, keeps a human decision made after the
+403's dispatch (C2), and a SITFIS retry vetoed before its first byte survives the
+replay of its first 401 (the unopened replay edge, :2420).
 """
 
 from __future__ import annotations
@@ -21,16 +24,37 @@ from django.utils import timezone
 
 from apps.audit.models import Event
 from apps.core.tenancy import tenant_context
-from apps.integrations import call_protocol, firm_calls, provider_replay
+from apps.integrations import call_dispatch, call_protocol, firm_calls, provider_replay
+from apps.integrations.authority import head_record, revoke_authority
 from apps.integrations.budget_models import ProviderBudget
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
-from apps.integrations.models import FirmAuthorization, ProviderConnection
+from apps.integrations.models import (
+    AuthorityRecord,
+    AuthorityStatus,
+    FirmAuthorization,
+    FirmAuthorizationStatus,
+    ProviderConnection,
+)
+from apps.integrations.operator_alerts import (
+    SERPRO_ALERT_PREFIX,
+    clear_serpro_hold,
+    raise_operator_alert,
+    serpro_held,
+)
+from apps.integrations.platform_models import OperatorAlert, SerproPlatformHold
 from apps.integrations.serpro import payments, pgmei, reauthentication, sitfis_tasks
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
-from apps.obligations.models import FederalPayment
+from apps.integrations.serpro.denials import DenialCause
+from apps.integrations.serpro.models import (
+    ACTIVE_STATES,
+    FirmIntegrationIssue,
+    PaymentQuery,
+)
+from apps.integrations.serpro.work import PROC_MISSING
+from apps.obligations.models import FederalPayment, FiscalSituationReport
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
-from tests.integrations import pagtoweb_support, pgmei_support
+from tests.integrations import pagtoweb_support, pgmei_support, sitfis_support
 from tests.integrations import test_call_lock_modes as modes
 from tests.integrations import test_call_lock_order as order
 from tests.integrations.lifecycle_support import (
@@ -40,6 +64,9 @@ from tests.integrations.lifecycle_support import (
 )
 from tests.integrations.pagtoweb_support import World, world
 from tests.integrations.pgmei_support import GuideWorld, guide_world
+from tests.integrations.sitfis_support import World as ReportWorld
+from tests.integrations.sitfis_support import clock
+from tests.integrations.sitfis_support import world as report_world
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,9 +74,10 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
     from apps.integrations.call_contracts import CallResult, Claim
+    from apps.integrations.call_dispatch import Adapter, Dispatch
 
 pytestmark = pytest.mark.django_db(transaction=True)
-__all__ = ["guide_world", "world"]
+__all__ = ["clock", "guide_world", "report_world", "world"]
 
 # Where the live controls refuse the retry a complete first 401 opened (:882).
 REFUSED: Final = {
@@ -63,6 +91,11 @@ QUOTA_ISSUE: Final = "issue:cota_provedor_esgotada:aberta"
 NOT_OBTAINED: Final = "exception:guia_das_nao_obtida:aberta"
 AUTH_FAILED: Final = "exception:autenticacao_serpro_recusada:aberta"
 DENIED: Final = pagtoweb_support.denied(code="AcessoNegado-ICGERENCIADOR-033")
+FIRM_ISSUE: Final = "firm-issue:autorizacao_procurador_ausente:aberta"
+# One 403 per owner (A6): the client's procuracao, the firm's termo, the platform.
+CLIENT_403: Final = "AcessoNegado-ICGERENCIADOR-022"
+TERMO_403: Final = "AcessoNegado-ICGERENCIADOR-019"
+PLATFORM_403: Final = "AcessoNegado-ICGERENCIADOR-003"
 
 
 def _sha(text: str) -> str:
@@ -109,7 +142,27 @@ def _keyed(*keys: str) -> set[UUID]:
     return set(calls.values_list("pk", flat=True))
 
 
-def _receipt(world: World, monkeypatch: pytest.MonkeyPatch) -> tuple[Recorder, Any]:
+def _page(
+    world: World, monkeypatch: pytest.MonkeyPatch, reply: Reply
+) -> tuple[Recorder, Any]:
+    """A consultation's first page, recorded from before its first claim."""
+
+    def keys() -> list[str]:
+        return [payments._page_key(query, 0) for query in PaymentQuery.objects.all()]
+
+    recorder = Recorder(
+        monkeypatch,
+        world.termo.tenant.pk,
+        lambda: next(iter(keys()), ""),
+        lambda: _keyed(*keys()),
+    )
+    world.script(reply)
+    return recorder, world.consult
+
+
+def _receipt(
+    world: World, monkeypatch: pytest.MonkeyPatch, reply: Reply | None = None
+) -> tuple[Recorder, Any]:
     """One found payment's receipt, recorded from before its first claim."""
     world.script(pagtoweb_support.page([pagtoweb_support.item("DAS000000000045")]))
     world.consult()
@@ -123,8 +176,84 @@ def _receipt(world: World, monkeypatch: pytest.MonkeyPatch) -> tuple[Recorder, A
         lambda: key,
         lambda: _keyed(payments.receipt_request_key(das.pk)),
     )
-    world.script(Reply(status=401))
+    world.script(Reply(status=401) if reply is None else reply)
     return recorder, lambda: payments.emit_payment_receipt(tenant, das.pk, actor)
+
+
+def _guide(
+    world: GuideWorld, monkeypatch: pytest.MonkeyPatch, *replies: Reply
+) -> tuple[Recorder, Any]:
+    """A guide click against these replies, recorded from before its first claim."""
+    competence = f"{pgmei_support.COMPETENCE}:{pgmei.consolidation_day().isoformat()}"
+    key = _sha(f"pgmei-guide:{world.termo.client.pk}:{competence}:0")
+    recorder = Recorder(
+        monkeypatch,
+        world.tenant_id,
+        lambda: key,
+        lambda: _keyed(
+            *Event.objects.filter(
+                action=pgmei.REQUESTED_EVENT, object_id=str(world.cycle.pk)
+            ).values_list("metadata__request_key", flat=True)
+        ),
+    )
+
+    def click() -> object:
+        with FakeSerpro(replies) as peer:
+            return pgmei.obtain_das_guide(
+                world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
+            )
+
+    return recorder, click
+
+
+def _report(
+    world: ReportWorld, monkeypatch: pytest.MonkeyPatch, reply: Reply
+) -> tuple[Recorder, Any]:
+    """A report's first emission after its protocol's wait, run as its task runs."""
+    world.script(sitfis_support.protocol_reply(30_000))
+    report = world.advance(world.request())
+    world.clock.advance(seconds=30)
+    keys = sitfis_support.sitfis()._call_keys(report)
+    recorder = Recorder(
+        monkeypatch, world.tenant_id, lambda: keys[1], lambda: _keyed(*keys)
+    )
+    world.script(reply)
+    tenant, pk = str(world.tenant_id), str(report.pk)
+    return recorder, lambda: sitfis_tasks._advance(tenant, pk)
+
+
+def _termo(
+    world: World, monkeypatch: pytest.MonkeyPatch, reply: Reply
+) -> tuple[Recorder, Any]:
+    """The firm's termo sent again, bound to its first new submission's call."""
+    termo, connection = world.termo, world.termo.connection.pk
+    with tenant_context(termo.tenant.pk):
+        version = ProviderConnection.objects.get().version
+        old = list(FirmAuthorization.objects.values_list("pk", flat=True))
+    calls = FirmProviderCall.objects
+
+    def key() -> str:
+        sent = FirmAuthorization.objects.exclude(pk__in=old).filter(
+            status=FirmAuthorizationStatus.ENVIADO
+        )
+        first = sent.order_by("submitted_at").values_list("pk")
+        return next((_sha(f"{pk}:{connection}") for (pk,) in first), "")
+
+    recorder = Recorder(
+        monkeypatch,
+        termo.tenant.pk,
+        key,
+        lambda: set(calls.exclude(authorization__in=old).values_list("pk", flat=True)),
+    )
+    world.script(reply)
+    origin = world.gateway.origin
+    submission = TermoSubmission(
+        connection, termo.document.pk, version, termo.parties, origin
+    )
+    return (
+        recorder,
+        lambda: submit_termo(termo.actor, termo.tenant.pk, submission).state,
+    )
 
 
 def _see_the_reopen(monkeypatch: pytest.MonkeyPatch, recorder: Recorder) -> None:
@@ -159,27 +288,76 @@ def _moved_at_a_replay(retry: Snapshot, target: UUID) -> dict[str, list[Snapshot
     return tails
 
 
+def _rewound_at_a_replay(retry: Snapshot, target: UUID) -> dict[str, list[Snapshot]]:
+    """Replay rewinding a first 401 to its vetoed SITFIS retry (:3506): `proven`,
+    then each proof missing in turn."""
+    tag, (key, one) = (
+        uuid4(),
+        next(i for i in retry.observations.items() if i[0][0] == target),
+    )
+    vetoed = {**one, "attempt_id": tag, "attempt_number": 2, "outcome": "falhou"}
+    vetoed |= {"http_status": None, "provider_code": "wire_veto"}
+    seen = {**retry.observations, (target, tag, "result"): vetoed}
+    slot = {
+        **next(s for s in retry.slots if s["call_id"] == target),
+        "attempt_number": 2,
+    }
+    row = {**retry.calls[target], "operation": "SP-SIT-R", "state": CallState.FAILED}
+    rewound = {
+        **row,
+        "state": CallState.RETRY,
+        "x_request_tag": tag,
+        "http_status": None,
+    }
+    rewound |= {"lease_owner": None, "lease_until": None, "provider_code": "wire_veto"}
+    tails: dict[str, list[Snapshot]] = {}
+    for clause, old, new, observations, slots in (
+        ("proven", row, rewound, seen, retry.slots),
+        ("first", {**row, "state": CallState.SUCCESS}, rewound, seen, retry.slots),
+        ("its lease", row, {**rewound, "lease_owner": key[1]}, seen, retry.slots),
+        ("its fields", row, {**rewound, "billed": "sim"}, seen, retry.slots),
+        ("the veto", row, rewound, retry.observations, retry.slots),
+        ("its slot", row, rewound, seen, [*retry.slots, slot]),
+    ):
+        calls, base = (
+            retry.calls,
+            replace(retry, observations=observations, slots=slots),
+        )
+        before = replace(base, calls={**calls, target: old})
+        after = replace(base, calls={**calls, target: new})
+        tails[clause] = [before, after, replace(after, kind="pass", label="replay")]
+    return tails
+
+
 @pytest.mark.parametrize("refusal", sorted(REFUSED))
-def test_a_receipt_refused_after_its_401_survives_the_replay(
+@pytest.mark.parametrize("caller", ["page", "receipt"])
+def test_a_refusal_after_a_first_401_survives_the_replay(
     world: World,
     monkeypatch: pytest.MonkeyPatch,
     settings: SettingsWrapper,
+    caller: str,
     refusal: str,
 ) -> None:
-    # Given a receipt whose complete first 401 opened a retry the live controls
-    # refused, that refusal committed on the call.
+    # Given a page or a receipt whose complete first 401 opened a retry the live
+    # controls refused, that refusal committed on the call.
     _refuse_the_retry(monkeypatch, settings, refusal)
-    recorder, emit = _receipt(world, monkeypatch)
-    recorder.run("emit", emit)
+    drive = _page if caller == "page" else _receipt
+    recorder, emit = drive(world, monkeypatch, Reply(status=401))
+    emitted = recorder.run("emit", emit)
     # When the journal is replayed after a restore.
     recorder.run("replay", _replay)
     recorder.settle()
     # Then the refusal stands field for field over the older 401 (I3).
     final = recorder.trace[-1]
     assert _observed(final) == [FIRST_401]
+    assert final.target is not None
+    assert final.calls[final.target]["state"] == REFUSED[refusal]
+    first: tuple[object, ...] = ("returned", emitted)
+    if isinstance(emitted, ProviderCall):
+        first = ("returned", final.target, REFUSED[refusal])
     assert_call_invariants(
         recorder.trace,
-        passes=[("returned", final.target, REFUSED[refusal]), ("returned", 0)],
+        passes=[first, ("returned", 0)],
         sends=1,
         owned=frozenset({QUOTA_ISSUE} if refusal == "quota" else ()),
     )
@@ -208,25 +386,8 @@ def test_a_guide_finished_after_its_401_survives_the_replay(
     world, (later, code, work) = guide_world, GUIDE[case]
     if case in REFUSED:
         _refuse_the_retry(monkeypatch, settings, case)
-    competence = f"{pgmei_support.COMPETENCE}:{pgmei.consolidation_day().isoformat()}"
-    key = _sha(f"pgmei-guide:{world.termo.client.pk}:{competence}:0")
-    recorder = Recorder(
-        monkeypatch,
-        world.tenant_id,
-        lambda: key,
-        lambda: _keyed(
-            *Event.objects.filter(
-                action=pgmei.REQUESTED_EVENT, object_id=str(world.cycle.pk)
-            ).values_list("metadata__request_key", flat=True)
-        ),
-    )
-    with FakeSerpro((Reply(status=401), *later)) as peer:
-        clicked = recorder.run(
-            "click",
-            lambda: pgmei.obtain_das_guide(
-                world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
-            ),
-        )
+    recorder, obtain = _guide(world, monkeypatch, Reply(status=401), *later)
+    clicked = recorder.run("click", obtain)
     # When the journal is replayed after a restore.
     recorder.run("replay", _replay)
     recorder.settle()
@@ -249,31 +410,9 @@ def test_a_termo_refused_after_its_401_survives_the_replay(
 ) -> None:
     # Given the firm's termo sent again: its complete first 401 opened a retry
     # that SERPRO's pause refused at dispatch, after the retry's claim.
-    termo, connection = world.termo, world.termo.connection.pk
     _refuse_the_retry(monkeypatch, settings, "paused", (firm_calls, "firm_claim"))
-    with tenant_context(termo.tenant.pk):
-        version = ProviderConnection.objects.get().version
-        old = list(FirmAuthorization.objects.values_list("pk", flat=True))
-
-    def key() -> str:
-        sent = FirmAuthorization.objects.exclude(pk__in=old).values_list("pk")
-        return "".join(_sha(f"{pk}:{connection}") for (pk,) in sent)
-
-    calls = FirmProviderCall.objects
-    recorder = Recorder(
-        monkeypatch,
-        termo.tenant.pk,
-        key,
-        lambda: set(calls.exclude(authorization__in=old).values_list("pk", flat=True)),
-    )
-    world.script(Reply(status=401))
-    origin = world.gateway.origin
-    submission = TermoSubmission(
-        connection, termo.document.pk, version, termo.parties, origin
-    )
-    recorder.run(
-        "submit", lambda: submit_termo(termo.actor, termo.tenant.pk, submission)
-    )
+    recorder, submit = _termo(world, monkeypatch, Reply(status=401))
+    recorder.run("submit", submit)
     # When the journal is replayed after a restore.
     recorder.run("replay", _replay)
     recorder.settle()
@@ -442,18 +581,260 @@ def test_the_check_rejects_each_counterfactual_of_a_real_trace(
     # hold, and a finished row that is no first 401 never moves (:2365).
     for clause, tail in _moved_at_a_replay(retry, target).items():
         assert "I3" in faults(tail, resolvers={"replay"}), clause
+    # Replay rewinds a first 401 to a SITFIS retry only on the journal's proof that
+    # the retry was unopened: its result under the new tag, and no slot (:3506).
+    rewinds = _rewound_at_a_replay(retry, target)
+    assert "I3" not in faults(rewinds.pop("proven"))
+    for clause, tail in rewinds.items():
+        assert "I3" in faults(tail), clause
+
+
+def _service(world: World | ReportWorld) -> str:
+    return "sitfis" if isinstance(world, ReportWorld) else "pagtoweb"
+
+
+def _reverify(world: World | ReportWorld) -> None:
+    """Staff revoke the client's authority, then declare and verify it (A7.3)."""
+    termo, service = world.termo, _service(world)
+    with tenant_context(termo.tenant.pk):
+        head = head_record(termo.client.pk, service)
+        assert head is not None
+        revoke_authority(
+            termo.actor, termo.client.pk, service=service, expected_version=head.version
+        )
+    if isinstance(world, ReportWorld):
+        sitfis_support._declare_sitfis(termo)
+    else:
+        pagtoweb_support.declare_and_verify(termo)
+
+
+def _verified(world: World | ReportWorld) -> bool:
+    with tenant_context(world.termo.tenant.pk):
+        head = head_record(world.termo.client.pk, _service(world))
+    return head is not None and head.status == AuthorityStatus.ATIVA
+
+
+def _accept(world: World | ReportWorld) -> None:
+    """The firm sends a newer termo, and SERPRO accepts it."""
+    termo = world.termo
+    with tenant_context(termo.tenant.pk):
+        version = ProviderConnection.objects.get().version
+    world.script(pagtoweb_support.termo_reply())
+    origin = world.gateway.origin
+    submission = TermoSubmission(
+        termo.connection.pk, termo.document.pk, version, termo.parties, origin
+    )
+    assert submit_termo(termo.actor, termo.tenant.pk, submission).state == "sucesso"
+
+
+def _termo_unowned(world: World | ReportWorld) -> bool:
+    with tenant_context(world.termo.tenant.pk):
+        issues = FirmIntegrationIssue.objects.filter(
+            reason=PROC_MISSING, state__in=ACTIVE_STATES
+        )
+        return not issues.exists()
+
+
+def _lift(_: object) -> None:
+    """Another call's platform 403 held SERPRO; the operator lifts the hold."""
+    cause = DenialCause.CREDENCIAL_PLATAFORMA
+    held = {"held_since": timezone.now(), "cause": cause}
+    SerproPlatformHold.objects.update_or_create(pk=1, defaults=held)
+    raise_operator_alert(f"{SERPRO_ALERT_PREFIX}{cause}", PLATFORM_403)
+    clear_serpro_hold()
+
+
+def _lifted(_: object) -> bool:
+    alerted = OperatorAlert.objects.filter(cleared_at__isnull=True).exists()
+    return not serpro_held() and not alerted
+
+
+# By the 403's cause: the later human decision on its owner row, and whether that
+# decision still stands (scope C2; review :3506).
+DECISIONS: Final[dict[str, tuple[Callable[[Any], None], Callable[[Any], bool]]]] = {
+    CLIENT_403: (_reverify, _verified),
+    TERMO_403: (_accept, _termo_unowned),
+    PLATFORM_403: (_lift, _lifted),
+}
+# Each caller's world fixture, and its run recorded from before its first claim.
+DRIVERS: Final[dict[str, tuple[str, Callable[..., tuple[Recorder, Any]]]]] = {
+    "page": ("world", _page),
+    "receipt": ("world", _receipt),
+    "guide": ("guide_world", _guide),
+    "sitfis": ("report_world", _report),
+    "termo": ("world", _termo),
+}
+
+
+def _at_the_403(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    firm: bool,
+    decide: Callable[[], None] | None,
+    restored: bool,
+) -> None:
+    """Decide between the 403's dispatch start and its journaled result (:3506);
+    a restored 403's worker dies before finalizing it."""
+    module, prefix = (firm_calls, "firm_") if firm else (call_protocol, "")
+    names = (f"{prefix}record_result", f"{prefix}finalize")
+    record, final = (getattr(module, name) for name in names)
+
+    def recorded(dispatch: object, result: CallResult) -> None:
+        if decide is not None and result.http_status == 403:
+            decide()
+        record(dispatch, result)
+
+    def finalized(ticket: object, result: CallResult, *rest: object) -> bool:
+        if restored and result.http_status == 403:
+            raise SystemExit
+        return bool(final(ticket, result, *rest))
+
+    monkeypatch.setattr(module, names[0], recorded)
+    monkeypatch.setattr(module, names[1], finalized)
+
+
+CASES: Final = {
+    # case: (caller, the 403's code, when its owner's decision is made, restored)
+    "page re-verified": ("page", CLIENT_403, "after", True),
+    "page undecided": ("page", CLIENT_403, None, True),
+    "receipt re-verified": ("receipt", CLIENT_403, "after", True),
+    "receipt undecided": ("receipt", CLIENT_403, None, True),
+    "receipt re-verified, finalized": ("receipt", CLIENT_403, "after", False),
+    "guide lifted": ("guide", PLATFORM_403, "after", True),
+    "guide undecided": ("guide", PLATFORM_403, None, True),
+    # The report's clock stands still: `at` decides at the dispatch's own instant.
+    **{
+        f"sitfis {code[-3:]} {when or 'undecided'}": ("sitfis", code, when, True)
+        for code in DECISIONS
+        for when in ("after", "at", None)
+    },
+    "termo accepted": ("termo", TERMO_403, "after", True),
+    "termo undecided": ("termo", TERMO_403, None, True),
+    "termo lifted, finalized": ("termo", PLATFORM_403, "after", False),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_a_403_owner_keeps_a_later_decision(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Given a caller's 403 and a human decision on its owner row, made after the
+    # 403's dispatch and before its result, at that dispatch's instant, or never;
+    # the 403 is finalized, or its worker dies and the journal restores it (C2).
+    caller, code, when, restored = CASES[case]
+    fixture, drive = DRIVERS[caller]
+    world = request.getfixturevalue(fixture)
+    recorder, emit = drive(world, monkeypatch, pagtoweb_support.denied(code=code))
+    decide, stands = DECISIONS[code]
+    if isinstance(world, ReportWorld):
+        # The report's clock replaces `timezone.now`, which these defaults bound
+        # before it did: the decisions' rows are stamped on that clock, too.
+        for model in (AuthorityRecord, FirmAuthorization):
+            field = model._meta.get_field("created_at")
+            monkeypatch.setattr(field, "_get_default", world.clock.now)
+
+    def decision() -> None:
+        if when == "after" and isinstance(world, ReportWorld):
+            world.clock.advance(seconds=1)
+        decide(world)
+
+    firm, chosen = caller == "termo", decision if when else None
+    _at_the_403(monkeypatch, firm=firm, decide=chosen, restored=restored)
+    recorder.run("emit", emit)
+    # When the journal is replayed after a restore.
+    recorder.run("replay", _replay)
+    recorder.settle()
+    # Then the decision stands exactly when it came after the 403's dispatch, and
+    # otherwise the 403's owner applies, as before.
+    assert stands(world) is (when == "after")
+    target = recorder.trace[-1].target
+    first: tuple[object, ...] = ("raised", "SystemExit", "")
+    if not restored:
+        first = ("returned", *([target] * (not firm)), CallState.DENIED)
+    owned = {FIRM_ISSUE} if code == TERMO_403 and when != "after" else set()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[first, ("returned", int(restored))],
+        sends=1,
+        owned=frozenset(owned),
+    )
+
+
+def test_a_vetoed_retry_after_its_401_survives_the_replay(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a report whose emission's complete first 401 opened a retry its wire
+    # guard vetoed before the first byte (a reply received meanwhile set a wait),
+    # the call back from a backup taken before that retry (:2420, :3506).
+    world = report_world
+    recorder, emit = _report(world, monkeypatch, Reply(status=401))
+    with tenant_context(world.tenant_id):
+        report = FiscalSituationReport.objects.get()
+    mod, real, vetoed = sitfis_support.sitfis(), call_dispatch.transmit, list[UUID]()
+    claim = call_protocol.claim
+
+    def retry_later(tenant_id: UUID, call_id: UUID) -> object:
+        world.clock.advance(seconds=1)  # the retry starts after its reopen
+        return claim(tenant_id, call_id)
+
+    def transmit(dispatch: Dispatch, adapter: Adapter) -> CallResult:
+        if dispatch.receipt.attempt_number == 2 and not vetoed:
+            vetoed.append(dispatch.claim.call_id)
+            wait = mod.SitfisReply(
+                received_at=world.clock.now(), wait=timedelta(seconds=300)
+            )
+            mod._receive(world.tenant_id, report.pk, dispatch.claim.call_id, wait)
+        return real(dispatch, adapter)
+
+    monkeypatch.setattr(call_protocol, "claim", retry_later)
+    monkeypatch.setattr(call_protocol, "transmit", transmit)
+    recorder.run("emit", emit)
+    retry = next(s for s in recorder.trace if s.label == "call_protocol.claim")
+    assert retry.target is not None
+    pk, backed = retry.target, {**retry.calls[retry.target], "state": "falhou"}
+    recorder.backup(
+        "backup", lambda: ProviderCall.objects.filter(pk=pk).update(**backed)
+    )
+    # When the journal is replayed after a restore, and the report's continuation
+    # the veto queued then runs: the rewound call's only continuation (C9 is F's).
+    world.clock.advance(seconds=300)
+    world.script(sitfis_support.report_reply())
+
+    def restore() -> object:
+        replayed = _replay()
+        recorder.capture("replayed", "reconcile")
+        assert replayed == 0
+        return emit()
+
+    recorder.run("restore", restore)
+    recorder.settle()
+    # Then replay rewound the first 401 to its retry, proven unopened by the
+    # journal (U4's replay analogue), and that retry was sent once.
+    rewound = next(s for s in recorder.trace if s.kind == "replayed").calls[pk]
+    assert (rewound["state"], rewound["attempts"]) == (CallState.RETRY, 1)
+    [(name, args, *_)] = queued = next(
+        s for s in recorder.trace if s.kind == "pass"
+    ).queued
+    task, ids = sitfis_tasks.advance_situation_report_task, (world.tenant_id, report.pk)
+    assert (name, args, vetoed) == (task.name, tuple(map(str, ids)), [pk])
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", "aguardando"), ("returned", "emitido")],
+        sends=2,
+        queued={0: queued},
+    )
 
 
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
-# owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii-1, D-ii-2, B, C, E, F, G (plan :1341;
-# review :1988, :2145, :2306, :2535, :2974).
+# owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii-1, D-ii-2, B-1, B-2, C, E, F, G (plan
+# :1341; review :1988, :2145, :2306, :2535, :2974, :3506).
 CUTS: Final = {
-    "restore": "B",  # the page and SITFIS restore controls (scope section 4)
-    "second-401-death": "B",  # C3
-    "late-403": "B",  # C4
-    "restored-403-after-a-decision": "B",  # C2
+    "restore": "B-1",  # the page and SITFIS restore controls (scope section 4)
+    "second-401-death": "B-2",  # C3
+    "late-403": "B-2",  # C4
+    "restored-403-after-a-decision": "B-1",  # C2
     "renewal-401": "C",  # C5
     "termo-uncertain-item": "C",  # C6
     "claim-contention": "D-ii-1",  # every caller's cell below (K1, K6, K7)
@@ -469,11 +850,17 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"B", "C", "E", "F", "G"})
+LATER: Final = frozenset({"B-2", "C", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
-    ("restore", "receipt"): test_a_receipt_refused_after_its_401_survives_the_replay,
+    ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
+    ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "guide"): test_a_guide_finished_after_its_401_survives_the_replay,
+    ("restore", "sitfis"): test_a_vetoed_retry_after_its_401_survives_the_replay,
     ("restore", "termo"): test_a_termo_refused_after_its_401_survives_the_replay,
+    **{
+        ("restored-403-after-a-decision", c): test_a_403_owner_keeps_a_later_decision
+        for c in CALLERS
+    },
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
     ("lease-expiry", "termo"): "C",  # C6 (i)

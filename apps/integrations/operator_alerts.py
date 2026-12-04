@@ -8,6 +8,7 @@ until `manage.py serpro_platform_hold --clear`, so the denial raises one alert,
 never one per refused call.
 """
 
+from datetime import datetime
 from typing import Final
 
 import sentry_sdk
@@ -69,20 +70,25 @@ def serpro_held() -> bool:
     return SerproPlatformHold.objects.filter(pk=1, held_since__isnull=False).exists()
 
 
-def hold_serpro(cause: str, provider_code: str) -> None:
+def hold_serpro(cause: str, provider_code: str, *, dispatched_at: datetime) -> None:
     """Hold SERPRO for every tenant and raise the alert for this cause.
 
     The first cause and code stay on the hold until it is lifted; each cause
-    keeps its own alert.
+    keeps its own alert. An operator who cleared this cause's alert after the
+    403's dispatch start already acted on it: that 403 holds nothing (C2).
     """
+    code = f"{SERPRO_ALERT_PREFIX}{cause}"
     with transaction.atomic():
         hold, _ = SerproPlatformHold.objects.select_for_update().get_or_create(pk=1)
+        alerts = OperatorAlert.objects.filter(code=code, cleared_at__gt=dispatched_at)
+        if alerts.exists():
+            return
         if hold.held_since is None:
             hold.held_since = timezone.now()
             hold.cause = cause
             hold.provider_code = provider_code
             hold.save()
-        raise_operator_alert(f"{SERPRO_ALERT_PREFIX}{cause}", provider_code)
+        raise_operator_alert(code, provider_code)
 
 
 def clear_serpro_hold() -> int:

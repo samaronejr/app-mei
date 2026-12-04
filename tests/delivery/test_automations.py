@@ -11,6 +11,7 @@ import pytest
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.http import Http404
+from django.utils import timezone
 
 from apps.audit.models import Event
 from apps.authz.models import Capability, GrantLevel, UserCapabilityGrant
@@ -290,7 +291,7 @@ def test_a_platform_alert_shows_until_the_operator_lifts_the_hold(
     assert find_spec("apps.integrations.operator_alerts") is not None
     alerts = import_module("apps.integrations.operator_alerts")
     code = "AcessoNegado-ICGERENCIADOR-021"
-    alerts.hold_serpro("servico_nao_elegivel", code)
+    alerts.hold_serpro("servico_nao_elegivel", code, dispatched_at=timezone.now())
     web = _web(delivery, delivery.graph.actor)
     # Then this firm's automations page shows the alert, its copy and its code.
     response = web.get(URL)
