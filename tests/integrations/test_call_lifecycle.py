@@ -11,7 +11,8 @@ finalized or restored (C3, :2270), and a late 403 is owned by its cause (C4). C-
 (:3801): a definitive 401 is neither a termo outcome nor unknown work (C5), and
 the live 019 has no second issue opener after finalization (O1). C-2 owns only
 sent uncertainty, resolves it on a newer acceptance, and records the daily
-task opening the termo's firm work (C6, :3438, :3801).
+task opening the termo's firm work (C6, :3438, :3801). The owner-approved
+addition keeps an encoding-refused 401 from replacing the accepted termo (:3923).
 """
 
 from __future__ import annotations
@@ -1089,9 +1090,14 @@ def test_a_renewal_401_does_not_refuse_the_termo(
     )
 
 
-def test_a_401_header_alone_does_not_skip_the_failed_termo_outcome(
+def test_an_encoding_refused_401_does_not_refuse_the_termo(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    with tenant_context(tenant):
+        prior = termo_head(connection)
+        assert prior is not None
+        assert termo_in_force(connection, timezone.localdate())
     # The transport refuses the encoding, not a verified complete 401.
     invalid = Reply(status=401, headers=(("Content-Encoding", "gzip"),))
     recorder, submit = _termo(world, monkeypatch, invalid)
@@ -1102,12 +1108,28 @@ def test_a_401_header_alone_does_not_skip_the_failed_termo_outcome(
     ]
     target = recorder.trace[-1].target
     assert target is not None
-    with tenant_context(world.termo.tenant.pk):
+    assert _firm_slots(recorder.trace[-1], target) == [(1, "released", 0)]
+    with tenant_context(tenant):
         call = FirmProviderCall.objects.get(pk=target)
-        assert _termo_outcomes(call) == ["enviado", "recusado"]
+        assert _termo_outcomes(call) == ["enviado"]
+        assert termo_head(connection) == prior
+        assert termo_in_force(connection, timezone.localdate())
+        assert not FirmIntegrationIssue.objects.exists()
     assert_call_invariants(
         recorder.trace, passes=[("returned", CallState.FAILED)], sends=1
     )
+    # The unverified reply did not decide the termo. The real daily owns the
+    # sent submission as uncertain while the accepted termo stays in force.
+    issue = None
+    for _ in range(2):
+        open_exceptions_for_tenant(tenant)
+        with tenant_context(tenant):
+            opened = _one_firm_issue(world, target, UNCERTAIN)
+            assert issue is None or opened == issue
+            issue = opened
+            assert termo_head(connection) == prior
+            assert termo_in_force(connection, timezone.localdate())
+    assert len(world.sent("/Apoiar")) == 1
 
 
 def test_a_refused_renewal_retry_leaves_no_uncertain_termo_work(
@@ -1390,8 +1412,8 @@ def test_lapsed_started_termo_respects_a_newer_acceptance(
     ended = recorder.trace[-1]
     target = ended.target
     assert target is not None
-    [(ordinal, observation, state, status, _)] = _observed(ended)
-    assert (ordinal, observation, state, status) == (
+    [(attempt_no, observation, state, status, _)] = _observed(ended)
+    assert (attempt_no, observation, state, status) == (
         1,
         "late",
         CallState.UNCERTAIN,
@@ -1549,7 +1571,7 @@ def test_the_real_daily_opens_termo_work_in_lock_order(
         assert not FirmIntegrationIssue.objects.exists()
 
     monkeypatch.setattr(timezone, "localdate", lambda: tomorrow)
-    table = FirmIntegrationIssue._meta.db_table
+    issue_relation = FirmIntegrationIssue._meta.db_table
     prior = None
     for repeat in range(2):
         with LockRecorder().transactions() as found:
@@ -1560,7 +1582,9 @@ def test_the_real_daily_opens_termo_work_in_lock_order(
             else:
                 counts = open_exceptions_for_tenant(tenant)
         assert counts == {"evaluated": 0, "skipped_no_owner": 0}
-        [phase] = [tx for tx in found if any(lock.table == table for lock in tx)]
+        [phase] = [
+            tx for tx in found if any(lock.table == issue_relation for lock in tx)
+        ]
         with tenant_context(tenant):
             issues = FirmIntegrationIssue.objects.order_by("reason")
             want: list[tuple[str, UUID | None, list[str]]] = [
@@ -1578,12 +1602,12 @@ def test_the_real_daily_opens_termo_work_in_lock_order(
                 Event.objects.filter(action=OPENED).values_list("object_id", flat=True)
             )
             assert sorted(opened) == sorted(str(i.pk) for i in issues)
-        assert sum(lock.mode == "INSERT" for lock in phase if lock.table == table) == (
-            0 if repeat else 1 + sent
-        )
+        assert sum(
+            lock.mode == "INSERT" for lock in phase if lock.table == issue_relation
+        ) == (0 if repeat else 1 + sent)
         daily_faults = [fault for tx in found for fault in conform(tx)]
         assert not daily_faults, "\n".join(daily_faults)
-        assert [lock.position for lock in phase if lock.table == table] == (
+        assert [lock.position for lock in phase if lock.table == issue_relation] == (
             ([8, 11] if repeat else [8, 8, 11, 11])
             if sent
             else ([8] if repeat else [8, 8])
