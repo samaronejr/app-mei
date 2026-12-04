@@ -18,12 +18,14 @@ from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest
 from apps.integrations.focus.ciencia_binding import registration_request
+from tests.fakes.focus import FakeFocus
 from tests.integrations.capture_fixtures import key
 from tests.integrations.ciencia_fixtures import (
     CienciaWorld,
     ciencia_world,
     install_ciencia,
     outcome,
+    provider_state,
     register_ciencia,
     request_of,
 )
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 
     from apps.integrations.call_contracts import Claim
     from apps.integrations.call_dispatch import Dispatch
+    from apps.integrations.journal_schema import JournalRecord
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -160,3 +163,66 @@ def test_a_call_that_does_not_bind_its_key_gets_no_permit(
     )
     _call, ticket = _claimed(world, **{unbound: other})
     _no_permit(world, ticket)
+
+
+def test_a_write_start_is_still_checked_as_a_write(world: CienciaWorld) -> None:
+    _call, ticket = _claimed(world)
+    started = outcome(lambda: begin_io(ticket))
+    assert not isinstance(started, Exception), started
+
+
+def test_the_read_recovery_is_verified_before_its_permit_is_issued(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.queued()
+    (call,) = world.calls()
+    world.uncertain(call, monkeypatch)
+    issue = call_dispatch.issue_dispatch
+    witnessed: list[tuple[JournalRecord, object]] = []
+
+    def require_recovery(dispatch: Dispatch) -> None:
+        receipt = dispatch.receipt
+        path = (
+            f"provider-recovery/ciencia/{world.tenant_id}/"
+            f"{receipt.call_id}-{receipt.attempt_id}.json"
+        )
+        with default_storage.open(path, "rb") as stored:
+            witnessed.append((receipt, json.loads(stored.read())))
+        issue(dispatch)
+
+    monkeypatch.setattr(call_dispatch, "issue_dispatch", require_recovery)
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert outcome(lambda: world.read(call)) is True
+    (read,) = world.calls(operation="FC-CIE-R")
+    cycle = world.capture.setup.cycle
+    with tenant_context(world.tenant_id):
+        record = CienciaRecord.objects.get(call_id=call.pk)
+        owner = Engagement.objects.get(pk=cycle.engagement_id).responsible_id
+    ((receipt, stored),) = witnessed
+    assert stored == {
+        "schema_version": 1,
+        "tenant_id": str(world.tenant_id),
+        "client_id": str(call.client_id),
+        "environment": "fake",
+        "chave": key(1),
+        "issued_on": "2026-09-15",
+        "authorized_on": None,
+        "date_basis": "issue_date",
+        "annex_ii": False,
+        "owner_ref": str(owner),
+        "engagement_ref": str(cycle.engagement_id),
+        "proposal_ref": str(call.proposal_id),
+        "cycle_ref": str(cycle.pk),
+        "fiscal_revision_ref": str(call.fiscal_revision_id),
+        "registration_call_id": str(call.pk),
+        "record_id": str(record.pk),
+        "read_sequence": 1,
+        "call_id": str(read.pk),
+        "attempt_id": str(receipt.attempt_id),
+        "link_id": str(call.link_id),
+        "operation": "FC-CIE-R",
+        "request_key": digest(str(call.pk), "readback", "1"),
+        "request_digest": read.request_digest,
+        "business_effect_key": digest(call.business_effect_key, "readback", "1"),
+    }

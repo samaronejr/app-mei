@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -16,25 +17,43 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.clients.models import ClientAssignment
+from apps.core.tasks import assert_no_transaction
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import ActionProposal, ServiceCycle
 from apps.cycles.services.approvals import DecisionResult, approve, propose
-from apps.integrations import call_contracts
-from apps.integrations.call_contracts import CallRequest
+from apps.integrations import call_contracts, call_protocol
+from apps.integrations.call_contracts import (
+    AdmissionDeniedError,
+    CallRequest,
+    StaleClaimError,
+)
 from apps.integrations.call_models import (
+    CallState,
     ProviderCall,
     ProviderCallAttempt,
     ProviderEffectBarrier,
 )
 from apps.integrations.call_protocol import begin_io, claim, reserve
+from apps.integrations.ciencia_models import CienciaRecord
+from apps.integrations.focus import ciencia_wire
+from apps.integrations.focus.capture_lock import SharedTokenRateLimiter, token_guard
+from apps.integrations.focus.capture_wire import company_token
+from apps.integrations.focus.company import _environment, _transport
 from apps.integrations.models import AuthorityRecord
+from apps.integrations.transport_types import ProviderRequest
 from apps.obligations.models import Document, FiscalDocument
 from tests.fakes.focus import FakeFocus
-from tests.integrations.capture_fixtures import CaptureWorld, capture_world, key
-from tests.obligations.fiscal_fixtures import summary
+from tests.fakes.provider import Reply
+from tests.integrations.capture_fixtures import (
+    START,
+    CaptureWorld,
+    capture_world,
+    key,
+)
+from tests.obligations.fiscal_fixtures import CLIENT, summary
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -48,11 +67,45 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
     from apps.accounts.models import User
-    from apps.integrations.ciencia_models import CienciaRecord
+    from apps.integrations.focus.capture_lock import TokenGuard
     from tests.cycles.cycle_fixtures import CycleSetup
 
+AUTHORIZATION_AT = "2026-09-16T08:00:00-03:00"
 FOLLOW_UP = "manifestacao_conclusiva_pendente"
 RESOLUTION = "apps.integrations.focus.ciencia_resolution"
+
+
+def provider_state(
+    index: int = 1,
+    *,
+    manifestation: str | None = "ciencia",
+    recipient: str = CLIENT,
+    authorized_at: str | None = AUTHORIZATION_AT,
+) -> Reply:
+    body: dict[str, object] = {
+        "chave_nfe": key(index),
+        "cnpj_destinatario": recipient,
+        "manifestacao_destinatario": manifestation,
+        "situacao": "autorizada",
+        "data_emissao": "2026-09-15T12:30:00-03:00",
+        "nfe_completa": False,
+    }
+    if authorized_at is not None:
+        body["protocolo_nota_fiscal"] = {
+            "chave_nfe": key(index),
+            "status": "100",
+            "data_recebimento": authorized_at,
+        }
+    return Reply(body=json.dumps(body).encode())
+
+
+def ciencia_api() -> ModuleType:
+    """Resolve the real worker only after an assertion explains a missing feature."""
+    name = "apps.integrations.focus.ciencia"
+    assert find_spec(name) is not None, (
+        "AXRM-022 needs the journaled Ciencia registration and GET reconciliation."
+    )
+    return import_module(name)
 
 
 def resolution() -> ModuleType:
@@ -85,11 +138,12 @@ def register_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Install FC-CIE's complete policy in one step, for this one test.
+    """Install FC-CIE's complete policy and its exact read, for this one test.
 
     Production registers nothing until 22-14; at 22-11 this gives way to the shipped
-    `register()`. Resolved at call time: a parent without the policy installs
-    nothing, and its protocol refuses the unregistered operation on its own.
+    `register()`, and FC-CIE-R gains `recover` at 22-10c. Resolved at call time: a
+    parent without a policy installs nothing, and its protocol refuses the
+    unregistered operation on its own.
     """
     if find_spec("apps.integrations.focus.ciencia_policy") is None:
         return
@@ -111,6 +165,18 @@ def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
         before_io=ciencia_recovery.before_io,
     )
     monkeypatch.setitem(call_contracts._OPERATIONS, "FC-CIE", operation)
+    if hasattr(ciencia_policy, "read_authority"):
+        read = call_contracts.Operation(
+            "FC-CIE-R",
+            "focus",
+            "v1",
+            "read",
+            "document_capture",
+            "incluido_no_plano",
+            BudgetPolicy(ciencia_policy.read_authority),
+            before_io=ciencia_recovery.before_io,
+        )
+        monkeypatch.setitem(call_contracts._OPERATIONS, "FC-CIE-R", read)
 
 
 def request_of(call: ProviderCall) -> CallRequest:
@@ -126,6 +192,50 @@ def outcome(call: Callable[[], object]) -> object:
         return call()
     except Exception as error:  # noqa: BLE001 - the outcome is the assertion
         return error
+
+
+def _reconcile(call: ProviderCall, guard: TokenGuard) -> bool:
+    """22-10b's `_reconcile` (ref :109-:147) up to the GET, less its confirmation."""
+    with tenant_context(call.tenant_id):
+        record = CienciaRecord.objects.filter(call=call).first()
+    if record is None or record.verified_at is not None:
+        return record is not None
+    chave = record.document_key
+    request = ProviderRequest(
+        subject=chave,
+        query=(("cnpj", call.client.cnpj), ("completa", "1")),
+    )
+    read = ciencia_api()._read_call(call, request)
+    if read.state != CallState.SUCCESS:
+        if not SharedTokenRateLimiter().acquire(guard.token):
+            return False
+        try:
+            read = call_protocol.reserve(
+                call.tenant_id,
+                call.link_id,
+                CallRequest(
+                    read.operation,
+                    read.request_key,
+                    read.request_digest,
+                    read.business_effect_key,
+                ),
+            )
+            ticket = call_protocol.claim(call.tenant_id, read.pk)
+            if ticket is None:
+                return False
+            adapter = ciencia_wire.CienciaAdapter(
+                _transport(_environment(call.link)),
+                request,
+                token=guard.token,
+                guard=guard,
+                recipient=call.client.cnpj,
+            )
+            result = call_protocol.perform(ticket, adapter)
+        except (AdmissionDeniedError, StaleClaimError):
+            return False
+        if result.state != CallState.SUCCESS:
+            return False
+    return True
 
 
 @dataclass
@@ -252,6 +362,29 @@ class CienciaWorld:
 
             result = outcome(lambda: keep_registered(self.tenant_id, call.pk))
             assert result is None, result
+
+    def uncertain(self, call: ProviderCall, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Start the key, let its lease lapse, and the next claim quarantines it.
+
+        The protocol's own crash path (no byte is sent), until 22-11's worker.
+        """
+        self.start(call)
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
+        assert claim(self.tenant_id, call.pk) is None
+
+    def read(self, call: ProviderCall) -> bool:
+        """22-10b's `reconcile_ciencia` (ref :229-:239) less `_confirmed`: it reads."""
+        assert_no_transaction()
+        call = ciencia_api()._load(self.tenant_id, call.pk)
+        if call.state == CallState.RECONCILED:
+            return True
+        if call.state not in {CallState.UNCERTAIN, CallState.SUCCESS}:
+            return False
+        token = company_token(call.link)
+        if token is None:
+            return False
+        with token_guard(token) as guard:
+            return guard is not None and _reconcile(call, guard)
 
     def registered(self) -> ActionProposal:
         """Queue the batch, then start and prove every key (22-11's worker, later)."""

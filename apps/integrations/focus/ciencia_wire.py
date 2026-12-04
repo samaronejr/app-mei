@@ -3,17 +3,60 @@
 from __future__ import annotations
 
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
+from apps.integrations.call_contracts import CallResult
 from apps.integrations.call_models import CallState
 from apps.integrations.focus.adapter import classify
+from apps.integrations.focus.capture_wire import CaptureAdapter
 from apps.integrations.transport_types import TransportFailure, decode_json
 
 if TYPE_CHECKING:
-    from apps.integrations.call_contracts import CallResult
-    from apps.integrations.transport_types import ProviderResponse
+    from apps.integrations.call_dispatch import Dispatch
+    from apps.integrations.focus.capture_lock import TokenGuard
+    from apps.integrations.transport import ProviderTransport
+    from apps.integrations.transport_types import ProviderRequest, ProviderResponse
+
+
+@dataclass(frozen=True, slots=True)
+class Readback:
+    """Provider state identifies the same recipient, key, and Ciencia event."""
+
+    authorized_on: date | None
+
+
+def readback(body: bytes, *, chave: str, recipient: str) -> Readback:
+    """Require attributable Ciencia; never substitute issue date for authorization."""
+    data = decode_json(body)
+    if (
+        not isinstance(data, dict)
+        or data.get("chave_nfe") != chave
+        or data.get("cnpj_destinatario") != recipient
+        or data.get("manifestacao_destinatario") != "ciencia"
+    ):
+        message = "ciencia_nao_confirmada"
+        raise ValueError(message)
+    protocol = data.get("protocolo_nota_fiscal")
+    authorized_on = None
+    if (
+        isinstance(protocol, dict)
+        and protocol.get("chave_nfe") == chave
+        and str(protocol.get("status")) in {"100", "150"}
+        and isinstance(protocol.get("data_recebimento"), str)
+    ):
+        received = protocol["data_recebimento"]
+        if isinstance(received, str):
+            try:
+                instant = datetime.fromisoformat(received)
+            except ValueError:
+                instant = None
+            if instant is not None and instant.tzinfo is not None:
+                authorized_on = instant.astimezone(ZoneInfo("America/Sao_Paulo")).date()
+    return Readback(authorized_on)
 
 
 def _registration_result(
@@ -58,3 +101,53 @@ def _registration_result(
                 ):
                     state, code = CallState.FAILED, "evento_recusado"
     return replace(result, state=state, provider_code=code)
+
+
+class CienciaAdapter(CaptureAdapter):
+    """Reuse company authentication and protected JSON storage after quota admission."""
+
+    def __init__(
+        self,
+        transport: ProviderTransport,
+        request: ProviderRequest,
+        *,
+        token: str,
+        guard: TokenGuard,
+        recipient: str,
+    ) -> None:
+        """Keep the approved recipient beside the exact company-token request."""
+        super().__init__(transport, request, token=token, guard=guard)
+        self.recipient = recipient
+
+    def _unsent(self, dispatch: Dispatch) -> CallResult | None:
+        # The worker acquires the shared quota before any irreversible barrier.
+        # CaptureAdapter's in-send acquisition would burn a permanent write slot
+        # when full, and acquiring it twice would meter one send twice.
+        self.guard.require_owned()
+        if not self.matches(dispatch.receipt.request_digest):
+            return CallResult(CallState.FAILED, None, "pedido_divergente", "nao")
+        if self._token is None:
+            return CallResult(CallState.FAILED, None, "credencial_ausente", "nao")
+        return None
+
+    def send(self, dispatch: Dispatch) -> CallResult:
+        """Validate an exact-key read separately from the POST's closed result."""
+        result = super().send(dispatch)
+        if (
+            result.state == CallState.SUCCESS
+            and self.response is not None
+            and dispatch.receipt.operation == "FC-CIE-R"
+        ):
+            try:
+                readback(
+                    self.response.body,
+                    chave=self.request.subject,
+                    recipient=self.recipient,
+                )
+            except ValueError:
+                result = replace(
+                    result,
+                    state=CallState.FAILED,
+                    provider_code="ciencia_nao_confirmada",
+                )
+        return result

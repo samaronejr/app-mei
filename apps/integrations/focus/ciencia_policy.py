@@ -11,7 +11,11 @@ from apps.cycles.models import ActionExecution
 from apps.cycles.services.approvals import revalidate
 from apps.integrations.authority import authority_for
 from apps.integrations.budget_settlement import release
-from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.call_models import CallState, ProviderCall, ProviderEffectBarrier
+from apps.integrations.ciencia_models import CienciaRecord
+from apps.integrations.focus.adapter import request_digest
+from apps.integrations.focus.capture_wire import digest
+from apps.integrations.transport_types import ProviderRequest
 from apps.obligations.fiscal_dates import CienciaDates
 
 if TYPE_CHECKING:
@@ -95,4 +99,42 @@ def write_authority(call: ProviderCall) -> bool:
         and revision.document.current_revision_id == revision.pk
         and timezone.now() < _admission_end(revision)
         and authority_for(call.client, "FC-CIE", link=call.link).usable
+    )
+
+
+def read_authority(call: ProviderCall) -> bool:
+    """Permit only a GET of the exact historical target of a started write."""
+    record = (
+        CienciaRecord.objects.select_related("call")
+        .filter(
+            read_call=call,
+            client_id=call.client_id,
+            environment=call.environment,
+        )
+        .first()
+    )
+    if record is None:
+        return False
+    original = record.call
+    return (
+        original.operation == "FC-CIE"
+        and original.dispatch_started_at is not None
+        and original.link_id == call.link_id
+        and original.environment == call.environment == call.link.connection.environment
+        and call.request_digest
+        == request_digest(
+            ProviderRequest(
+                subject=record.document_key,
+                query=(("cnpj", call.client.cnpj), ("completa", "1")),
+            )
+        )
+        and call.request_key
+        == digest(str(original.pk), "readback", str(record.read_sequence))
+        and call.business_effect_key
+        == digest(original.business_effect_key, "readback", str(record.read_sequence))
+        and ProviderEffectBarrier.objects.filter(
+            client_id=call.client_id,
+            call=original,
+            business_effect_key=original.business_effect_key,
+        ).exists()
     )
