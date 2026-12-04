@@ -10,33 +10,55 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import json
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from django.core.files.storage import default_storage
 from django.utils import timezone
 
+from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import CycleEvent, ExceptionInternal, InternalNote
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.services.exceptions import transition_exception
-from apps.integrations import call_dispatch
+from apps.integrations import call_dispatch, call_protocol, provider_journal
+from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.ciencia_models import CienciaRecord
-from apps.integrations.models import AuthorityRecord
+from apps.integrations.focus.adapter import request_digest
+from apps.integrations.focus.capture_lock import SharedTokenRateLimiter
+from apps.integrations.focus.capture_wire import digest, response_key
+from apps.integrations.models import (
+    AuthorityRecord,
+    ClientProviderLink,
+    ProviderConnection,
+)
+from apps.integrations.transport_types import ProviderRequest
+from tests.fakes.focus import FakeFocus
+from tests.fakes.provider import Reply
 from tests.integrations.capture_fixtures import START, key
 from tests.integrations.ciencia_fixtures import (
     FOLLOW_UP,
     CienciaWorld,
     ciencia_world,
     install_ciencia,
+    outcome,
+    provider_state,
     register_ciencia,
 )
+from tests.obligations.fiscal_fixtures import CLIENT
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from types import ModuleType
+    from uuid import UUID
 
     from pytest_django.fixtures import SettingsWrapper
+
+    from apps.integrations.call_contracts import CallResult, Claim
+    from apps.integrations.focus.ciencia_wire import CienciaAdapter
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -335,3 +357,347 @@ def test_staff_records_the_external_conclusive_resolution_without_a_provider_wri
     assert bodies == [
         "Todas as chaves têm resolução conclusiva registrada individualmente."
     ]
+
+
+# 22-10a: the exact historical read. `CienciaWorld.read` stands for 22-10b's
+# `reconcile_ciencia` up to its GET (it reads and never confirms), `uncertain` for
+# a crash after the start and `post` for 22-11's POST; each resolves the new module
+# at call time, so a parent fails on these assertions.
+
+
+def _readback(body: object) -> object:
+    wire = importlib.import_module("apps.integrations.focus.ciencia_wire")
+    raw = json.dumps(body).encode()
+    return outcome(lambda: wire.readback(raw, chave=key(1), recipient=CLIENT))
+
+
+def _state(**changes: object) -> dict[str, object]:
+    return {**json.loads(provider_state().body), **changes}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [_state()],
+        _state(chave_nfe=key(2)),
+        _state(cnpj_destinatario="11444777000161"),
+        _state(manifestacao_destinatario=None),
+        _state(manifestacao_destinatario="confirmacao"),
+    ],
+    ids=["not-an-object", "another-key", "another-recipient", "absent", "other-event"],
+)
+def test_a_read_is_attributed_only_to_this_key_recipient_and_ciencia(
+    body: object,
+) -> None:
+    result = _readback(body)
+    assert isinstance(result, ValueError), result
+    assert str(result) == "ciencia_nao_confirmada"
+
+
+@pytest.mark.parametrize(
+    ("protocol", "day"),
+    [
+        ({}, date(2026, 9, 16)),
+        ({"data_recebimento": "2026-09-16T01:30:00+00:00"}, date(2026, 9, 15)),
+        ({"status": "150"}, date(2026, 9, 16)),
+        ({"status": 100}, date(2026, 9, 16)),
+        ({"status": "101"}, None),
+        ({"chave_nfe": key(2)}, None),
+        ({"data_recebimento": 1_789_560_000}, None),
+        ({"data_recebimento": "2026-09-16T08:00:00"}, None),
+        ({"data_recebimento": "16/09/2026 08:00"}, None),
+        (None, None),
+    ],
+    ids=[
+        "verified",
+        "after-midnight-utc",
+        "status-150",
+        "status-int-100",
+        "status-101",
+        "another-key",
+        "time-not-text",
+        "naive-time",
+        "unparseable-time",
+        "no-protocol-object",
+    ],
+)
+def test_the_authorization_day_comes_only_from_this_keys_authorized_protocol(
+    protocol: dict[str, object] | None, day: date | None
+) -> None:
+    body = _state()
+    stored = body["protocolo_nota_fiscal"]
+    assert isinstance(stored, dict)
+    body["protocolo_nota_fiscal"] = "100" if protocol is None else stored | protocol
+    assert getattr(_readback(body), "authorized_on", "refused") == day
+
+
+def test_an_authorized_protocol_without_its_time_gives_no_day() -> None:
+    protocol = {"chave_nfe": key(1), "status": "100"}
+    result = _readback(_state(protocolo_nota_fiscal=protocol))
+    assert getattr(result, "authorized_on", "refused") is None
+
+
+def _uncertain(world: CienciaWorld, monkeypatch: pytest.MonkeyPatch) -> ProviderCall:
+    world.documents = world.documents[:1]
+    world.queued()
+    (call,) = world.calls()
+    world.uncertain(call, monkeypatch)
+    return call
+
+
+def _read_key(call: ProviderCall, ordinal: int) -> str:
+    return digest(str(call.pk), "readback", str(ordinal))
+
+
+def test_an_uncertain_write_is_read_back_by_its_exact_get_only(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = _uncertain(world, monkeypatch)
+    once = iter([True])  # one shared-quota slot: the adapter never takes a second
+    monkeypatch.setattr(SharedTokenRateLimiter, "acquire", lambda *_: next(once, False))
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert outcome(lambda: world.read(call)) is True
+    cnpj = world.graph.client.cnpj
+    assert [(request.method, request.path) for request in fake.requests] == [
+        ("GET", f"/v2/nfes_recebidas/{key(1)}?cnpj={cnpj}&completa=1")
+    ]
+    (read,) = world.calls(operation="FC-CIE-R")
+    query = (("cnpj", cnpj), ("completa", "1"))
+    assert (read.state, read.operation_class, read.link_id, read.environment) == (
+        CallState.SUCCESS,
+        "read",
+        call.link_id,
+        "fake",
+    )
+    assert (read.proposal_id, read.fiscal_revision_id, read.billing_class) == (
+        call.proposal_id,
+        call.fiscal_revision_id,
+        "incluido_no_plano",
+    )
+    assert (read.request_key, read.business_effect_key, read.request_digest) == (
+        _read_key(call, 1),
+        digest(call.business_effect_key, "readback", "1"),
+        request_digest(ProviderRequest(subject=key(1), query=query)),
+    )
+    with tenant_context(world.tenant_id):
+        record = CienciaRecord.objects.get(call=call)
+        original = ProviderCall.objects.get(pk=call.pk)
+        with default_storage.open(response_key(read, page=True), "rb") as page:
+            assert page.read() == provider_state().body
+    assert (record.read_call_id, record.read_sequence, record.verified_at) == (
+        read.pk,
+        1,
+        None,
+    )
+    assert (original.state, original.attempts) == (CallState.UNCERTAIN, 1)
+    journal = provider_journal.read(world.tenant_id)
+    assert sorted(
+        (row.result and row.result.state for row in journal if row.call_id == read.pk),
+        key=str,
+    ) == [None, CallState.SUCCESS]
+    # A read is never itself a write to reconcile.
+    assert isinstance(outcome(lambda: world.read(read)), ProviderCall.DoesNotExist)
+
+
+@pytest.mark.parametrize("reading", ["absent", "different_key", "different_client"])
+def test_get_without_attributable_ciencia_never_certifies_or_reposts(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    reading: str,
+) -> None:
+    call = _uncertain(world, monkeypatch)
+    observed = {
+        "absent": provider_state(manifestation=None),
+        "different_key": provider_state(index=2),
+        "different_client": provider_state(recipient="11444777000161"),
+    }[reading]
+    with FakeFocus((observed,)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert outcome(lambda: world.read(call)) is False
+    assert [request.method for request in fake.requests] == ["GET"]
+    (read,) = world.calls(operation="FC-CIE-R")
+    assert (read.state, read.provider_code) == (
+        CallState.FAILED,
+        "ciencia_nao_confirmada",
+    )
+    assert world.calls()[0].state == CallState.UNCERTAIN
+    with tenant_context(world.tenant_id):
+        assert not CycleEvent.objects.filter(type="ciencia_registrada").exists()
+        assert not CycleException.objects.filter(reason_code=FOLLOW_UP).exists()
+
+
+def _moved_link(call: ProviderCall) -> None:
+    twin = ClientProviderLink.objects.get(pk=call.link_id)
+    twin.connection = ProviderConnection.objects.create(
+        tenant_id=call.tenant_id,
+        provider="focus",
+        environment="homologacao",
+        secret_ref=twin.connection.secret_ref,
+        status="ativa",
+    )
+    twin.pk, twin._state.adding = None, True
+    twin.save()
+    ProviderCall.objects.filter(pk=call.pk).update(link=twin)
+
+
+OTHER = request_digest(ProviderRequest(subject=key(2), query=(("cnpj", CLIENT),)))
+BINDINGS: dict[str, Callable[[ProviderCall, UUID], object]] = {
+    "unbound-record": lambda call, _read: CienciaRecord.objects.update(read_call=None),
+    "record-environment": lambda call, _read: CienciaRecord.objects.update(
+        environment="homologacao"
+    ),
+    "unstarted-write": lambda call, _read: ProviderCall.objects.filter(
+        pk=call.pk
+    ).update(dispatch_started_at=None),
+    "write-link": lambda call, _read: _moved_link(call),
+    "write-environment": lambda call, _read: ProviderCall.objects.filter(
+        pk=call.pk
+    ).update(environment="homologacao"),
+    "connection-environment": lambda call, _read: ProviderConnection.objects.update(
+        environment="homologacao"
+    ),
+    "request-digest": lambda call, read: ProviderCall.objects.filter(pk=read).update(
+        request_digest=OTHER
+    ),
+    "request-key": lambda call, read: ProviderCall.objects.filter(pk=read).update(
+        request_key=_read_key(call, 2)
+    ),
+    "effect-key": lambda call, read: ProviderCall.objects.filter(pk=read).update(
+        business_effect_key=digest(call.business_effect_key, "readback", "2")
+    ),
+    "write-effect": lambda call, read: (
+        ProviderCall.objects.filter(pk=call.pk).update(business_effect_key=OTHER),
+        ProviderCall.objects.filter(pk=read).update(
+            business_effect_key=digest(OTHER, "readback", "1")
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", list(BINDINGS))
+def test_a_read_off_its_historical_target_is_refused_before_any_byte(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: str,
+) -> None:
+    """A stored row moves between the reservation and the claim: claim refuses."""
+    call = _uncertain(world, monkeypatch)
+    claim = call_protocol.claim
+
+    def claim_after_edit(tenant_id: UUID, read: UUID) -> object:
+        with tenant_context(tenant_id):
+            BINDINGS[edit](call, read)
+        return claim(tenant_id, read)
+
+    monkeypatch.setattr(call_protocol, "claim", claim_after_edit)
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert outcome(lambda: world.read(call)) is False
+    assert fake.requests == []
+    (read,) = world.calls(operation="FC-CIE-R")
+    assert (read.state, read.attempts, read.dispatch_started_at) == (
+        CallState.RESERVED,
+        0,
+        None,
+    )
+    assert [row.call_id for row in provider_journal.read(world.tenant_id)] == [call.pk]
+
+
+MOVED = "99888777000166"
+
+
+def _lose_guard(_call: ProviderCall, _read: UUID, adapter: CienciaAdapter) -> None:
+    adapter.guard.connection.close()  # the session is lost, as in the capture sweep
+
+
+def _move_request(call: ProviderCall, read: UUID, _adapter: CienciaAdapter) -> None:
+    query = (("cnpj", MOVED), ("completa", "1"))
+    moved = request_digest(ProviderRequest(subject=key(1), query=query))
+    with tenant_context(call.tenant_id):
+        ClientCompany.objects.filter(pk=call.client_id).update(cnpj=MOVED)
+        ProviderCall.objects.filter(pk=read).update(request_digest=moved)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (_lose_guard, ("CaptureLockLostError(", CallState.STARTED)),
+        (_move_request, ("False", CallState.FAILED)),
+    ],
+    ids=["guard-lost", "request-moved"],
+)
+def test_a_read_no_longer_owned_or_exact_at_its_send_sends_no_byte(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[ProviderCall, UUID, CienciaAdapter], None],
+    expected: tuple[str, str],
+) -> None:
+    call = _uncertain(world, monkeypatch)
+    perform = call_protocol.perform
+
+    def perform_after(ticket: Claim, adapter: CienciaAdapter) -> CallResult:
+        change(call, ticket.call_id, adapter)
+        return perform(ticket, adapter)
+
+    monkeypatch.setattr(call_protocol, "perform", perform_after)
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        result = outcome(lambda: world.read(call))
+    refusal, state = expected
+    assert fake.requests == []
+    assert repr(result).startswith(refusal), result
+    (read,) = world.calls(operation="FC-CIE-R")
+    assert (read.state, read.attempts) == (state, 1)
+
+
+def test_an_unsuccessful_read_is_never_reused_and_a_pending_one_is(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = _uncertain(world, monkeypatch)
+    acquire = SharedTokenRateLimiter.acquire
+    replies = (Reply(reset=True), provider_state(manifestation=None), provider_state())
+    with FakeFocus(replies) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert outcome(lambda: world.read(call)) is False  # 1: reset, uncertain
+        monkeypatch.setattr(SharedTokenRateLimiter, "acquire", lambda *_: False)
+        assert outcome(lambda: world.read(call)) is False  # 2: pending, unsent
+        monkeypatch.setattr(SharedTokenRateLimiter, "acquire", acquire)
+        assert outcome(lambda: world.read(call)) is False  # 2 again: unattributable
+        assert outcome(lambda: world.read(call)) is True  # 3: attributable
+        assert outcome(lambda: world.read(call)) is True  # 3 again, without a GET
+    assert [request.method for request in fake.requests] == ["GET"] * 3
+    reads = world.calls(operation="FC-CIE-R")
+    assert {read.request_key: (read.state, read.attempts) for read in reads} == {
+        _read_key(call, 1): (CallState.UNCERTAIN, 1),
+        _read_key(call, 2): (CallState.FAILED, 1),
+        _read_key(call, 3): (CallState.SUCCESS, 1),
+    }
+    with tenant_context(world.tenant_id):
+        record = CienciaRecord.objects.get(call=call)
+    assert record.read_sequence == 3
+    assert record.read_call_id == next(
+        read.pk for read in reads if read.request_key == _read_key(call, 3)
+    )
+
+
+def test_a_write_that_failed_its_own_start_is_never_read(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.documents = world.documents[:1]
+    world.queued()
+    (call,) = world.calls()
+    with tenant_context(world.tenant_id):
+        ProviderCall.objects.filter(pk=call.pk).update(business_effect_key=OTHER)
+    (call,) = world.calls()
+    assert type(outcome(lambda: world.start(call))).__name__ == "JournalError"
+    monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
+    assert call_protocol.claim(world.tenant_id, call.pk) is None
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        refused = outcome(lambda: world.read(call))
+    assert fake.requests == []
+    assert type(refused).__name__ == "JournalError", refused

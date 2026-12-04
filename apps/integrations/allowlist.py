@@ -64,6 +64,7 @@ ROUTES: Final = MappingProxyType(
         ("FC-CIE", "default"): Route(
             "POST", "/v2/nfes_recebidas/{subject}/manifesto", "registration"
         ),
+        ("FC-CIE-R", "default"): Route("GET", "/v2/nfes_recebidas/{subject}", "read"),
         ("FC-PDF", "default"): Route(
             "GET", "/v2/nfes_recebidas/{subject}.pdf", "read", "pdf"
         ),
@@ -168,6 +169,7 @@ def resolve(
     )
     query_keys = {"cnpj", "versao"}
     complete = (code, request.variant) == ("FC-NFS", "default")
+    complete = complete or (code, request.variant) == ("FC-CIE-R", "default")
     if complete:
         query_keys.add("completa")
     if not dry_run and (

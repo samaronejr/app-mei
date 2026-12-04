@@ -15,6 +15,7 @@ from apps.integrations import provider_journal
 from apps.integrations.call_models import ProviderCall
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.adapter import request_digest
+from apps.integrations.focus.capture_wire import digest
 from apps.integrations.focus.ciencia_binding import registration_request
 from apps.integrations.journal_schema import JournalError
 
@@ -35,6 +36,10 @@ def _prepare(receipt: JournalRecord) -> CienciaRecord:
     """Freeze the winning dispatch's approved target before any external I/O."""
     with tenant_context(receipt.tenant_id):
         ClientCompany.objects.select_for_update(no_key=True).get(pk=receipt.client_id)
+        if receipt.operation == "FC-CIE-R":
+            return CienciaRecord.objects.select_related("call").get(
+                client_id=receipt.client_id, read_call_id=receipt.call_id
+            )
         call = ProviderCall.objects.select_related(
             "proposal__cycle__engagement", "fiscal_revision__document"
         ).get(pk=receipt.call_id, client_id=receipt.client_id, operation="FC-CIE")
@@ -128,10 +133,20 @@ def _validate_target(data: dict[str, Any], receipt: JournalRecord) -> None:
             ]
         )
     ).hexdigest()
-    if (
-        data["registration_call_id"] != str(receipt.call_id)
-        or receipt.request_digest != request_digest(registration_request(data["chave"]))
-        or receipt.business_effect_key != effect
+    if receipt.operation == "FC-CIE":
+        if (
+            data["registration_call_id"] != str(receipt.call_id)
+            or receipt.request_digest
+            != request_digest(registration_request(data["chave"]))
+            or receipt.business_effect_key != effect
+        ):
+            raise JournalError
+    elif (
+        data["read_sequence"] < 1
+        or receipt.business_effect_key
+        != digest(effect, "readback", str(data["read_sequence"]))
+        or receipt.request_key
+        != digest(data["registration_call_id"], "readback", str(data["read_sequence"]))
     ):
         raise JournalError
 

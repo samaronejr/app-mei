@@ -185,8 +185,9 @@ def _authority(result: object) -> None:
 
 
 def test_production_still_registers_no_ciencia_operation() -> None:
-    with pytest.raises(AdmissionDeniedError):
-        call_contracts.operation_for("FC-CIE")
+    for operation in ("FC-CIE", "FC-CIE-R"):  # 22-10a's read included
+        with pytest.raises(AdmissionDeniedError):
+            call_contracts.operation_for(operation)
 
 
 @pytest.mark.django_db(transaction=True)

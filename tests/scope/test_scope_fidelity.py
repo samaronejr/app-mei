@@ -264,6 +264,8 @@ PROVIDER_RECOVERY_FILES = frozenset(
         "apps/integrations/provider_replay.py",
         # AXRM-017: the guide flow classifies every provider-call recovery state.
         "apps/integrations/serpro/pgmei.py",
+        # AXRM-022: only GET read-back of an exact-approved event's uncertain call.
+        "apps/integrations/focus/ciencia.py",
     }
 )
 
