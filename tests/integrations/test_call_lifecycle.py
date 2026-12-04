@@ -1097,8 +1097,10 @@ def test_a_401_header_alone_does_not_skip_the_failed_termo_outcome(
     assert _observed(recorder.trace[-1]) == [
         (1, "result", CallState.FAILED, 401, "codificacao_nao_permitida"),
     ]
+    target = recorder.trace[-1].target
+    assert target is not None
     with tenant_context(world.termo.tenant.pk):
-        call = FirmProviderCall.objects.get(pk=recorder.trace[-1].target)
+        call = FirmProviderCall.objects.get(pk=target)
         assert _termo_outcomes(call) == ["enviado", "recusado"]
     assert_call_invariants(
         recorder.trace, passes=[("returned", CallState.FAILED)], sends=1
@@ -1229,7 +1231,7 @@ def test_a_live_019_does_not_reopen_work_after_a_newer_termo(
             monkeypatch, firm=True, decide=lambda: _accept(world), restored=False
         )
     if decision == "before-consumer":
-        perform = termo_writer.firm_perform
+        perform = firm_calls.firm_perform
 
         def after_finalize(
             ticket: FirmClaim, adapter: firm_calls.FirmAdapter
@@ -1252,7 +1254,7 @@ def test_a_live_019_does_not_reopen_work_after_a_newer_termo(
     ]
     decided = decision != "undecided"
     assert len(world.sent("/Apoiar")) == 1 + decided
-    owned = frozenset()
+    owned: frozenset[str] = frozenset()
     with tenant_context(tenant):
         old = FirmProviderCall.objects.get(pk=target)
         assert _termo_outcomes(old) == ["enviado", "recusado"]
