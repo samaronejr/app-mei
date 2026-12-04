@@ -30,14 +30,14 @@ from apps.integrations.call_models import (
 from apps.integrations.call_observations import meter, observe
 from apps.integrations.call_state import current_epoch, lock_controls, uncertain
 from apps.integrations.call_unopened import is_unopened, rewind_unopened
-from apps.integrations.firm_calls import observe_firm, settle_firm_attempt
+from apps.integrations.firm_calls import finish_firm_attempt, observe_firm
 from apps.integrations.journal_schema import (
     FirmJournalRecord,
     JournalError,
     JournalRecord,
 )
 from apps.integrations.models import FirmAuthorization, ProviderConnection
-from apps.integrations.serpro.work import own_firm_result, own_recorded_denial
+from apps.integrations.serpro.work import own_recorded_denial
 from apps.tenants.models import Tenant
 
 # Finished at the journal's latest attempt, a call keeps what was recorded after
@@ -347,9 +347,8 @@ def _restore_firm(records: list[FirmJournalRecord]) -> int:
     call.response_digest = result.response_digest
     call.version += 1
     call.save()
-    own_firm_result(call)
-    # Billing is restored with the owner, last, as `firm_finalize` settles (C2).
-    settle_firm_attempt(call)
+    # Owned and billed in the order `firm_finalize` records them (C2, C3).
+    finish_firm_attempt(call)
     return count
 
 

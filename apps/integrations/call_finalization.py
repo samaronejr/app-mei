@@ -39,9 +39,23 @@ def _record_superseded(
     After a replay advanced the epoch, the original worker's reply cannot
     finalize, but a transmitted attempt's billing is known now (review 5b).
     """
-    observe(call, late, result)
     if _transmitted_without_result(call, ticket):
-        meter(call, ticket.owner, result, late.occurred_at)
+        _record_late(call, late, ticket, result)
+    else:
+        observe(call, late, result)
+
+
+def _record_late(
+    call: ProviderCall, late: ProviderCallAttempt, ticket: Claim, result: CallResult
+) -> None:
+    """Keep a transmitted reply that cannot finalize as a metered late receipt.
+
+    No result was recorded for its attempt, so a 403 is owned here by its cause,
+    under C2's rule, before it is metered and the call turns uncertain (C4).
+    """
+    if observe(call, late, result) and result.state == CallState.DENIED:
+        own_recorded_denial(call, result, late.occurred_at)
+    meter(call, ticket.owner, result, late.occurred_at)
 
 
 def _keep_success(
@@ -114,12 +128,10 @@ def finalize(
                     call=call, attempt_id=ticket.owner, observation="result"
                 ).exists()
             ):
-                observe(call, late, result)
-                meter(call, ticket.owner, result, late.occurred_at)
+                _record_late(call, late, ticket, result)
             return False
         if call.lease_until is None or call.lease_until <= now:
-            observe(call, late, result)
-            meter(call, ticket.owner, result, late.occurred_at)
+            _record_late(call, late, ticket, result)
             uncertain(call)
             return False
         attempt = late

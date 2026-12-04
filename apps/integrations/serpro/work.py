@@ -10,17 +10,15 @@ from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
 from apps.core.flags import tenant_has
-from apps.core.tenancy import tenant_context
 from apps.cycles.openers import fallback_owner
 from apps.cycles.services.exceptions import ExceptionReason
 from apps.integrations.authority import (
     OPERATION_REQUIREMENTS,
     Problem,
-    lock_client,
     raise_problem,
     record_authority_denial,
 )
-from apps.integrations.call_contracts import CallResult, Claim
+from apps.integrations.call_contracts import CallResult
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
 from apps.integrations.models import (
     AUTHORITY_CATALOG,
@@ -86,11 +84,13 @@ def own_recorded_denial(
 ) -> None:
     """Route a billed SERPRO 403 to the owner its reason code names (A6), once.
 
+    A second definitive 401 opens `autenticacao_serpro_recusada` (C3), never a first.
     Finalization and journal restore call this in the transaction that records
     the call's result, exactly when they settle a newly observed one, so the owner
     record commits with the receipt or not at all: a worker stopped right after
     finalizing has already owned it, and no post-call hook, redelivery or later
     settlement writes it again, so none undoes a repair made since (AXRM-045).
+    Finalization owns a late 403 no result was recorded for, too (C4).
     It runs before the budget settles, so the owner rows precede the budget lock
     (review :2145); claim() only reads them. Only the client-procuracao codes touch a
     client's authority (and only for a service that needs one); a firm-termo code
@@ -99,7 +99,20 @@ def own_recorded_denial(
     a provider failure or an unknown code changes nothing here. A decision on the
     owner row recorded after `dispatched_at`, the 403's dispatch start, stands (C2).
     """
-    if call.provider != "serpro" or result.state != CallState.DENIED:
+    if call.provider != "serpro":
+        return
+    if result.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
+        # It shares the client before the cycle (review :2306, :3398).
+        raise_problem(
+            call.client,
+            Problem(
+                AUTH_FAILED,
+                call.pk,
+                review_on=timezone.localdate(),
+                service=call.operation,
+            ),
+        )
+    if result.state != CallState.DENIED:
         return
     cause = denial_cause(result.provider_code)
     service = OPERATION_REQUIREMENTS[call.operation].service
@@ -261,31 +274,6 @@ def refusal_cause(reason: str, connection: ProviderConnection) -> str:
     return ADMISSION_REFUSED
 
 
-def own_client_result(ticket: Claim) -> None:
-    """Own a second SERPRO 401 as work, never arbitrary provider prose.
-
-    A 403 was owned when its result was recorded (`own_recorded_denial`).
-    """
-    with tenant_context(ticket.tenant_id):
-        call = ProviderCall.objects.select_related("client").get(
-            pk=ticket.call_id, client_id=ticket.client_id
-        )
-        if call.provider != "serpro":
-            return
-        if call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
-            # The client before the cycle its exception goes on (review :2306).
-            lock_client(call.client_id, share=True)
-            raise_problem(
-                call.client,
-                Problem(
-                    AUTH_FAILED,
-                    call.pk,
-                    review_on=timezone.localdate(),
-                    service=call.operation,
-                ),
-            )
-
-
 def _active_issue(connection_id: UUID, reason: str) -> FirmIntegrationIssue | None:
     return (
         FirmIntegrationIssue.objects.select_for_update()
@@ -353,28 +341,35 @@ def own_firm_condition(
 
 
 def own_firm_result(call: FirmProviderCall) -> None:
-    """Converge on firm-owned recovery without a client column or hidden dummy row.
-
-    A platform 403 on a firm call holds SERPRO for every tenant instead; either
-    keeps a decision recorded after the call's dispatch start (C2).
-    """
+    """Converge on firm-owned recovery without a client column or hidden dummy row."""
     reason = ""
     if call.state == CallState.UNCERTAIN:
         reason = UNCERTAIN
     elif call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
         reason = AUTH_FAILED
-    elif call.provider_code in FIRM_DENIAL_CODES:
-        cause = denial_cause(call.provider_code)
-        dispatched_at = call.dispatch_started_at or timezone.now()
-        if cause in PLATFORM_CAUSES:
-            hold_serpro(cause, call.provider_code, dispatched_at=dispatched_at)
-            return
-        if _accepted_since(call.connection_id, dispatched_at):
-            return
-        reason = PROC_MISSING
+    else:
+        own_firm_denial(call, call.provider_code)
     if not reason:
         return
     _converge(call.tenant_id, call.connection_id, reason, [str(call.pk)], call)
+
+
+def own_firm_denial(call: FirmProviderCall, code: str) -> None:
+    """Own a firm call's 403 by its cause, finalized or late (C4).
+
+    A platform 403 holds SERPRO for every tenant, a termo 403 opens the firm issue;
+    either keeps a decision recorded after the call's dispatch start (C2).
+    """
+    if code not in FIRM_DENIAL_CODES:
+        return
+    cause = denial_cause(code)
+    dispatched_at = call.dispatch_started_at or timezone.now()
+    if cause in PLATFORM_CAUSES:
+        hold_serpro(cause, code, dispatched_at=dispatched_at)
+    elif not _accepted_since(call.connection_id, dispatched_at):
+        _converge(
+            call.tenant_id, call.connection_id, PROC_MISSING, [str(call.pk)], call
+        )
 
 
 def _settled(submission: FirmAuthorization) -> bool:
