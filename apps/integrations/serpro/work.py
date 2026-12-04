@@ -1,6 +1,6 @@
 """Route minimized SERPRO failures to owned client or firm work."""
 
-from datetime import date
+from datetime import date, datetime
 from typing import Final
 from uuid import UUID
 
@@ -81,7 +81,9 @@ REASONS: Final = {
 }
 
 
-def own_recorded_denial(call: ProviderCall, result: CallResult) -> None:
+def own_recorded_denial(
+    call: ProviderCall, result: CallResult, dispatched_at: datetime
+) -> None:
     """Route a billed SERPRO 403 to the owner its reason code names (A6), once.
 
     Finalization and journal restore call this in the transaction that records
@@ -94,7 +96,8 @@ def own_recorded_denial(call: ProviderCall, result: CallResult) -> None:
     client's authority (and only for a service that needs one); a firm-termo code
     opens the firm issue, which already refuses that firm's calls at admission;
     a platform code holds SERPRO for every tenant and raises one operator alert;
-    a provider failure or an unknown code changes nothing here.
+    a provider failure or an unknown code changes nothing here. A decision on the
+    owner row recorded after `dispatched_at`, the 403's dispatch start, stands (C2).
     """
     if call.provider != "serpro" or result.state != CallState.DENIED:
         return
@@ -106,12 +109,27 @@ def own_recorded_denial(call: ProviderCall, result: CallResult) -> None:
         and AUTHORITY_CATALOG[service][1] != CODE_NOT_REQUIRED
     ):
         record_authority_denial(
-            call.client, call.operation, source_call_ref=str(call.pk), http_status=403
+            call.client,
+            call.operation,
+            source_call_ref=str(call.pk),
+            http_status=403,
+            dispatched_at=dispatched_at,
         )
     elif cause == DenialCause.TERMO_ESCRITORIO:
-        own_firm_condition(call.link.connection, PROC_MISSING, [str(call.pk)])
+        if not _accepted_since(call.link.connection_id, dispatched_at):
+            own_firm_condition(call.link.connection, PROC_MISSING, [str(call.pk)])
     elif cause in PLATFORM_CAUSES:
-        hold_serpro(cause, result.provider_code)
+        hold_serpro(cause, result.provider_code, dispatched_at=dispatched_at)
+
+
+def _accepted_since(connection_id: UUID, dispatched_at: datetime) -> bool:
+    """Whether the latest termo outcome is an acceptance after `dispatched_at`."""
+    head = termo_head(connection_id)
+    return (
+        head is not None
+        and head.status == FirmAuthorizationStatus.ACEITO
+        and head.created_at > dispatched_at
+    )
 
 
 def _cited(refs: list[str]) -> list[UUID]:
@@ -337,7 +355,8 @@ def own_firm_condition(
 def own_firm_result(call: FirmProviderCall) -> None:
     """Converge on firm-owned recovery without a client column or hidden dummy row.
 
-    A platform 403 on a firm call holds SERPRO for every tenant instead.
+    A platform 403 on a firm call holds SERPRO for every tenant instead; either
+    keeps a decision recorded after the call's dispatch start (C2).
     """
     reason = ""
     if call.state == CallState.UNCERTAIN:
@@ -346,8 +365,11 @@ def own_firm_result(call: FirmProviderCall) -> None:
         reason = AUTH_FAILED
     elif call.provider_code in FIRM_DENIAL_CODES:
         cause = denial_cause(call.provider_code)
+        dispatched_at = call.dispatch_started_at or timezone.now()
         if cause in PLATFORM_CAUSES:
-            hold_serpro(cause, call.provider_code)
+            hold_serpro(cause, call.provider_code, dispatched_at=dispatched_at)
+            return
+        if _accepted_since(call.connection_id, dispatched_at):
             return
         reason = PROC_MISSING
     if not reason:

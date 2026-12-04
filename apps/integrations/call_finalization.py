@@ -135,7 +135,7 @@ def finalize(
                 )
         created = observe(call, attempt, result)
         if created:
-            own_recorded_denial(call, result)
+            own_recorded_denial(call, result, attempt.occurred_at)
         call.state = result.state
         call.http_status = result.http_status
         call.provider_code = result.provider_code
