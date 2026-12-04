@@ -173,7 +173,7 @@ def scan_tenant_quarantine(
     return counts
 
 
-@shared_task(base=TenantTask)
+@shared_task(base=PhasedTenantTask)
 def open_exceptions_for_tenant(tenant_id: UUID | str) -> dict[str, int]:
     """Run T14's deterministic openers for one firm; unflagged firms are untouched."""
     tenant_pk = UUID(str(tenant_id))

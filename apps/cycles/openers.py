@@ -21,6 +21,7 @@ from django.utils import timezone
 from apps.accounts.models import User
 from apps.clients.models import TaxRegime
 from apps.clients.services import profile_at
+from apps.core.tenancy import tenant_context
 from apps.cycles.evidence import EvidenceRequest, RequestState
 from apps.cycles.models import CycleState, ServiceCycle
 from apps.cycles.models import Exception as CycleException
@@ -182,10 +183,23 @@ def evaluate_tenant_exceptions(
 ) -> EvaluationCounts:
     """Run every deterministic opener over one firm's open cycles.
 
-    Called inside `tenant_context` (the task names the firm); `today` is
+    The cycle rules commit together, then each evaluator in its own transaction
+    (AXRM-045, :2974); inside a caller's transaction each is a savepoint. `today` is
     injectable so tests pin the deadline arithmetic.
     """
     on = today or timezone.localdate()
+    with tenant_context(tenant.pk):
+        counts = _cycle_rules(tenant, on)
+    for evaluator in TENANT_EVALUATORS:
+        with tenant_context(tenant.pk):
+            evaluator(tenant, on)
+    return counts
+
+
+def _cycle_rules(tenant: Tenant, on: date) -> EvaluationCounts:
+    """Every client is shared before any cycle, as an exception's insert takes it."""
+    from apps.integrations.authority import lock_client  # noqa: PLC0415 - import cycle
+
     evaluated = skipped = 0
     cycles = (
         ServiceCycle.objects.filter(tenant=tenant)
@@ -193,11 +207,11 @@ def evaluate_tenant_exceptions(
         .select_related("client", "engagement__responsible", "owner")
         .order_by("pk")
     )
+    for client_id in sorted({cycle.client_id for cycle in cycles}):
+        lock_client(client_id, share=True)
     for cycle in cycles:
         if evaluate_cycle(cycle, on):
             evaluated += 1
         else:
             skipped += 1
-    for evaluator in TENANT_EVALUATORS:
-        evaluator(tenant, on)
     return EvaluationCounts(evaluated=evaluated, skipped_no_owner=skipped)

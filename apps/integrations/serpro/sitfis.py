@@ -777,7 +777,7 @@ def _attempt_of(report: FiscalSituationReport, call: ProviderCall) -> int:
 def _adopt(report: FiscalSituationReport, call: ProviderCall | None) -> None:
     """End a report whose paid PDF was received and stored: never buy it again."""
     # A decision may find a durable PDF after another runner reserved the next
-    # call. An unlocked unsent identity is cancelled and its budget returned.
+    # call. An unlocked unsent identity is cancelled, its budget returned last (K8).
     # A currently locked admission will see EMITIDO and roll itself back.
     unused = ProviderCall.objects.select_for_update(skip_locked=True).filter(
         client_id=report.client_id,
@@ -785,12 +785,14 @@ def _adopt(report: FiscalSituationReport, call: ProviderCall | None) -> None:
         state__in={CallState.RESERVED, CallState.CLAIMED, CallState.RETRY},
         dispatch_started_at__isnull=True,
     )
-    for pending in unused.order_by("pk"):
-        release(pending)
+    cancelled = list(unused.order_by("pk"))
+    for pending in cancelled:
         pending.state = CallState.CANCELLED
         pending.version += 1
         pending.save()
     if report.state == FiscalReportState.EMITIDO:
+        for pending in cancelled:
+            release(pending)
         return
     if call is not None:
         report.emission_attempts = max(
@@ -800,6 +802,8 @@ def _adopt(report: FiscalSituationReport, call: ProviderCall | None) -> None:
     _finish(report, FiscalReportState.EMITIDO, EMISSION_OPERATION, call)
     _resolve_report_problem(report)
     _emitted_event(report)
+    for pending in cancelled:
+        release(pending)
 
 
 def _resolve_report_problem(report: FiscalSituationReport) -> None:
@@ -1205,12 +1209,13 @@ def _refused(
 
     A refusal already committed on the call (by its claim or its dispatch) is
     settled from that call: its own state, reason and link, and the receipt
-    names it (AXRM-045). A still-reserved call is cancelled and released here.
+    names it (AXRM-045). A still-reserved call is cancelled here, and released
+    last, after the report's ending and its work (K8, review :2145).
     """
     with tenant_context(tenant_id), transaction.atomic():
         report = _locked(report_id)
         kind, reason = str(error), error.reason
-        call = None
+        call = unsent = None
         if row_id is not None:
             # Only the call row is locked: a lock another worker holds on its
             # connection never hides the call (AXRM-045).
@@ -1223,7 +1228,7 @@ def _refused(
             if call is None:
                 return  # Another runner holds the call: a later pass settles it.
             if call.state == CallState.RESERVED:
-                release(call)
+                unsent = call
                 call.state = CallState.CANCELLED
                 call.provider_code = str(error)[:64]
                 call.version += 1
@@ -1233,6 +1238,8 @@ def _refused(
             else:
                 call = None
         if report.state in FINAL_STATES or _next(report)[1] != step.key:
+            if unsent is not None:
+                release(unsent)
             return
         link = call.link if call is not None else serpro_link(report.client)
         if kind == CallState.AUTHORITY:
@@ -1246,6 +1253,8 @@ def _refused(
         else:
             ending = FiscalReportState.FALHA
         _finish(report, ending, step.operation, call)
+        if unsent is not None:
+            release(unsent)
 
 
 def _conflicted(tenant_id: UUID, report_id: UUID, step: _Step) -> None:

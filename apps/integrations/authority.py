@@ -336,7 +336,9 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
     Every open cycle of the client gets the registered exception (same convergence
     rule as the R1 openers). A client without an open cycle gets one active
     `IntegrationIssue` per (reason, service); an existing one is left untouched.
+    The client is shared first, before its cycles (:2145 condition 2).
     """
+    lock_client(client.pk, share=True)
     cycles = (
         ServiceCycle.objects.filter(client_id=client.pk)
         .exclude(state__in=CLOSED_STATES)
@@ -858,6 +860,9 @@ def evaluate_provider_conditions(tenant: Tenant, today: dt.date) -> None:
         .select_related("client", "connection")
         .order_by("pk")
     )
+    # Every client before any one's cycles, as `raise_problem` shares each (:2974).
+    for client_id in sorted({link.client_id for link in links}):
+        lock_client(client_id, share=True)
     for link in links:
         provider = link.connection.provider
         if provider == Provider.FOCUS and capture_on:

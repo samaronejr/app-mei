@@ -8,7 +8,7 @@ from django.conf import settings
 
 from apps.core.tenancy import tenant_context
 from apps.integrations.budget import lock_budget
-from apps.integrations.budget_alerts import EXHAUSTED, NEAR, open_issue
+from apps.integrations.budget_alerts import EXHAUSTED, NEAR, open_after_commit
 from apps.integrations.budget_models import ProviderBudget
 from apps.integrations.budget_pricing import BudgetDeniedError, microbrl
 from apps.integrations.models import ClientProviderLink
@@ -66,7 +66,7 @@ def record_captured_revision(link_id: UUID, revision: CapturedRevision) -> bool:
             # Do not pretend the local cap limits provider-side capture. Retain
             # evidence even when it proves the provider has exceeded our ceiling.
             if budget.uncertain_exposure >= budget.cap_microbrl:
-                open_issue(link, EXHAUSTED, budget.pk)
+                open_after_commit(link, EXHAUSTED, budget.pk)
             elif budget.uncertain_exposure * 5 >= budget.cap_microbrl * 4:
-                open_issue(link, NEAR, budget.pk)
+                open_after_commit(link, NEAR, budget.pk)
         return created

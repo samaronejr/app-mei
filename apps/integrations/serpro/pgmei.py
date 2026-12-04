@@ -120,7 +120,7 @@ from apps.obligations.system_ingest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from datetime import date
 
     from apps.accounts.models import User
@@ -732,9 +732,9 @@ def _cancel_unsent(
         call.updated_at = call.finalized_at
         call.version += 1
         call.save()
-        release(call)
         if call.attempts:
             _own(call, GUIDE_NOT_OBTAINED)
+        release(call)  # the budget last (K9, review :2145)
 
 
 def _lease_expired(call: ProviderCall) -> bool:
@@ -1183,7 +1183,9 @@ def evaluate_guide_conditions(tenant: Tenant, today: date) -> None:
     No time window and no flag gate: an emission already sent (and possibly
     billed) is linked or owned whenever the sweep next runs, even after a week
     with `federal_checks` off. The flag gates new emissions only. Non-final calls
-    are taken only after their lease or reservation handoff has run out.
+    are taken only after their lease or reservation handoff has run out. Each is
+    settled in its own transaction after this one commits (K11); a failure is logged
+    and left for the next day.
     """
     candidates = ProviderCall.objects.filter(
         tenant_id=tenant.pk, operation=OPERATION
@@ -1192,8 +1194,13 @@ def evaluate_guide_conditions(tenant: Tenant, today: date) -> None:
         if not CALL_FINAL[call.state] and not _lease_expired(call):
             continue
         if _unsettled(call):
-            settle_guide(tenant.pk, call.pk)
+            transaction.on_commit(_settled_later(tenant.pk, call.pk), robust=True)
     del today
+
+
+def _settled_later(tenant_id: UUID, call_id: UUID) -> Callable[[], str]:
+    """One guide's settlement, in its own transaction once the sweep's commits."""
+    return lambda: settle_guide(tenant_id, call_id)
 
 
 def attempt_fact() -> Subquery:
