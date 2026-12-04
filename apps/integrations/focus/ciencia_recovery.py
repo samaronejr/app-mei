@@ -305,10 +305,13 @@ def _recovery_attempts(
     )
 
 
-def _recover_call(receipt: JournalRecord, data: dict[str, Any]) -> None:
+def _recover_call(
+    receipt: JournalRecord, data: dict[str, Any], *, latest_read: bool
+) -> None:
     authorized_on = (
         _read_proof(receipt, data) if receipt.operation == "FC-CIE-R" else None
     )
+    success = receipt.result is not None and receipt.result.state == CallState.SUCCESS
     with tenant_context(receipt.tenant_id):
         client = ClientCompany.objects.select_for_update(no_key=True).get(
             pk=receipt.client_id
@@ -371,27 +374,17 @@ def _recover_call(receipt: JournalRecord, data: dict[str, Any]) -> None:
             raise JournalError
         record.recovered = True
         call = ProviderCall.objects.get(pk=receipt.call_id, client=client)
-        if (
-            receipt.operation == "FC-CIE-R"
-            and data["read_sequence"] >= record.read_sequence
-        ):
+        if receipt.operation == "FC-CIE-R":
+            if not latest_read or data["read_sequence"] < record.read_sequence:
+                return
             record.read_call = call
             record.read_sequence = data["read_sequence"]
-        if receipt.result is not None and receipt.result.state == CallState.SUCCESS:
+        elif success:
             record.confirmed_at = record.confirmed_at or receipt.occurred_at
-            if receipt.operation == "FC-CIE-R":
-                record.verified_at = max(
-                    record.verified_at or receipt.occurred_at, receipt.occurred_at
-                )
-                record.authorized_on = authorized_on or record.authorized_on
         record.save()
         if record.confirmed_at is not None:
             materialize(record)
-    if (
-        receipt.operation == "FC-CIE-R"
-        and receipt.result is not None
-        and receipt.result.state == CallState.SUCCESS
-    ):
+    if receipt.operation == "FC-CIE-R" and success:
         keep_confirmation(
             receipt.tenant_id,
             UUID(data["registration_call_id"]),
@@ -402,5 +395,19 @@ def _recover_call(receipt: JournalRecord, data: dict[str, Any]) -> None:
 
 def recover(records: list[JournalRecord]) -> None:
     """Rebuild domain identity after protocol replay, with providers still paused."""
-    for receipt, data in _recovery_attempts(records):
-        _recover_call(receipt, data)
+    attempts = _recovery_attempts(records)
+    latest_reads: dict[tuple[UUID, str], int] = {}
+    # Even a reset displaces earlier successes, regardless of receipt times.
+    for receipt, data in attempts:
+        if receipt.operation == "FC-CIE-R":
+            registration = (receipt.tenant_id, data["registration_call_id"])
+            latest_reads[registration] = max(
+                latest_reads.get(registration, 0), data["read_sequence"]
+            )
+    for receipt, data in attempts:
+        _recover_call(
+            receipt,
+            data,
+            latest_read=data["read_sequence"]
+            == latest_reads.get((receipt.tenant_id, data["registration_call_id"]), 0),
+        )
