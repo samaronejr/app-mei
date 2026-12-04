@@ -7,7 +7,8 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef
+from django.db import connection as db_connection
+from django.db.models import Exists, OuterRef, QuerySet
 from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
@@ -27,6 +28,7 @@ from apps.integrations.call_models import (
     FirmProviderCallAttempt,
     ProviderCall,
 )
+from apps.integrations.call_state import share_controls
 from apps.integrations.models import (
     AUTHORITY_CATALOG,
     CODE_NOT_REQUIRED,
@@ -352,6 +354,17 @@ def own_firm_result(call: FirmProviderCall) -> None:
     """Converge on firm-owned recovery without a client column or hidden dummy row."""
     reason = ""
     if call.state == CallState.UNCERTAIN:
+        if not call.attempts:
+            return
+        # The controls serialize the owner with acceptance. A later submission,
+        # not merely a later reply to an older one, supersedes this uncertainty.
+        head = termo_head(call.connection_id)
+        if (
+            head is not None
+            and head.status == FirmAuthorizationStatus.ACEITO
+            and head.submitted_at > call.authorization.submitted_at
+        ):
+            return
         reason = UNCERTAIN
     elif call.http_status == 401 and call.attempts == 2:  # noqa: PLR2004
         reason = AUTH_FAILED
@@ -391,17 +404,11 @@ def _settled(submission: FirmAuthorization) -> bool:
     )
 
 
-def _own_unsettled_submission(connection: ProviderConnection) -> None:
-    """Own every termo submission that reached SERPRO but never settled.
+def _sent_termo_calls(connection_id: UUID) -> QuerySet[FirmProviderCall]:
+    """Sent calls without a complete 401 on their last started attempt.
 
-    `termo_head` ignores `enviado` rows, so a submission whose call is final, or
-    whose dead worker's lease ran out, would otherwise stay unowned, even while an
-    older termo keeps the connection in force. Only a call that began dispatch
-    (`attempts > 0`) counts: one never sent has no reply to own, and a later retry
-    refused or abandoned before its first byte must not hide an earlier one that
-    was sent. A complete 401 settles the last started attempt, but a 401 on an older
-    attempt or a late observation does not prove the latest outcome. A submission
-    older than the latest settled outcome is superseded.
+    A later unsent submission must not hide one that was sent. A complete 401
+    settles its own attempt only; a late observation does not prove the outcome.
     """
     complete_401 = FirmProviderCallAttempt.objects.filter(
         call_id=OuterRef("pk"),
@@ -411,17 +418,53 @@ def _own_unsettled_submission(connection: ProviderConnection) -> None:
         http_status=HTTPStatus.UNAUTHORIZED,
         provider_code=COMPLETE_401,
     )
+    return FirmProviderCall.objects.filter(
+        connection_id=connection_id, attempts__gt=0
+    ).exclude(Exists(complete_401))
+
+
+def resolve_termo_issues(connection_id: UUID, accepted: FirmAuthorization) -> None:
+    """Under the acceptance's connection lock, close missing and superseded work."""
+    for reason in (PROC_MISSING, UNCERTAIN):
+        issue = _active_issue(connection_id, reason)
+        if issue is None:
+            continue
+        if reason == UNCERTAIN:
+            supporting = (
+                _sent_termo_calls(connection_id)
+                .filter(
+                    pk__in=_cited(issue.evidence_refs),
+                    authorization__submitted_at__gte=accepted.submitted_at,
+                )
+                .select_related("authorization")
+            )
+            if any(not _settled(call.authorization) for call in supporting):
+                continue
+        issue.state = "resolvida"
+        issue.version += 1
+        issue.updated_at = timezone.now()
+        issue.save(update_fields=["state", "version", "updated_at"])
+        record_event(
+            action="integrations.firm_issue_resolved",
+            tenant_id=accepted.tenant_id,
+            obj=ObjectRef("FirmIntegrationIssue", str(issue.pk)),
+            metadata={"authorization": str(accepted.pk)},
+        )
+
+
+def _unsettled_submissions(
+    connection_id: UUID, head: FirmAuthorization | None
+) -> list[FirmProviderCall]:
+    """Sent submissions that never settled, even with an older termo in force."""
     calls = (
-        FirmProviderCall.objects.filter(connection=connection, attempts__gt=0)
-        .exclude(Exists(complete_401))
+        _sent_termo_calls(connection_id)
         .select_related("authorization")
         .order_by("authorization__submitted_at", "pk")
     )
-    head = termo_head(connection.pk)
     if head is not None:
         calls = calls.filter(authorization__submitted_at__gte=head.submitted_at)
     now = timezone.now()
-    unsettled = [
+    return [
         call
         for call in calls
         if not (
@@ -430,14 +473,6 @@ def _own_unsettled_submission(connection: ProviderConnection) -> None:
         )
         and not _settled(call.authorization)
     ]
-    if unsettled:
-        _converge(
-            connection.tenant_id,
-            connection.pk,
-            UNCERTAIN,
-            [str(call.pk) for call in unsettled],
-            unsettled[0],
-        )
 
 
 def evaluate_termo_conditions(tenant: Tenant, today: date) -> None:
@@ -451,11 +486,27 @@ def evaluate_termo_conditions(tenant: Tenant, today: date) -> None:
         status="ativa",
     ).order_by("pk")
     for connection in connections:
-        _own_unsettled_submission(connection)
+        share_controls(tenant.pk, connection.pk, None)
+        head = termo_head(connection.pk)
+        unsettled = _unsettled_submissions(connection.pk, head)
+        if unsettled:
+            # Protect the issue's cited FK parent before either issue (4 before 8/11).
+            with db_connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM integrations_firmprovidercall WHERE id = %s"
+                    " FOR KEY SHARE",
+                    [unsettled[0].pk],
+                )
         in_use = ClientProviderLink.objects.filter(
             connection=connection, status="ativa", disablement_state="ativa"
         ).exists()
-        if not in_use or termo_in_force(connection.pk, today):
-            continue
-        head = termo_head(connection.pk)
-        own_firm_condition(connection, PROC_MISSING, [str(head.pk)] if head else [])
+        if in_use and not termo_in_force(connection.pk, today):
+            own_firm_condition(connection, PROC_MISSING, [str(head.pk)] if head else [])
+        if unsettled:
+            _converge(
+                connection.tenant_id,
+                connection.pk,
+                UNCERTAIN,
+                [str(call.pk) for call in unsettled],
+                unsettled[0],
+            )

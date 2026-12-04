@@ -40,7 +40,6 @@ from apps.integrations.serpro.adapter import (
 )
 from apps.integrations.serpro.broker_handoff import store_procurador
 from apps.integrations.serpro.denials import DenialCause
-from apps.integrations.serpro.models import ACTIVE_STATES, FirmIntegrationIssue
 from apps.integrations.serpro.reauthentication import definitive_401
 from apps.integrations.serpro.registration import (
     MANAGE,
@@ -52,7 +51,11 @@ from apps.integrations.serpro.termo import (
     read_signed_termo,
     stored_termo,
 )
-from apps.integrations.serpro.work import PROC_MISSING, own_firm_condition
+from apps.integrations.serpro.work import (
+    PROC_MISSING,
+    own_firm_condition,
+    resolve_termo_issues,
+)
 from apps.integrations.services import STALE_MESSAGE, IntegrationConflictError
 from apps.integrations.transport import ProviderTransport
 from apps.integrations.transport_types import Environment, JSONValue, TransportFailure
@@ -249,21 +252,7 @@ def submit_termo(
             obj=ObjectRef("FirmAuthorization", str(accepted.pk)),
             metadata={"submission": str(row.pk)},
         )
-        for issue in FirmIntegrationIssue.objects.select_for_update().filter(
-            connection_id=submission.connection_id,
-            reason=PROC_MISSING,
-            state__in=ACTIVE_STATES,
-        ):
-            issue.state = "resolvida"
-            issue.version += 1
-            issue.updated_at = timezone.now()
-            issue.save()
-            record_event(
-                action="integrations.firm_issue_resolved",
-                tenant_id=tenant_id,
-                obj=ObjectRef("FirmIntegrationIssue", str(issue.pk)),
-                metadata={"authorization": str(accepted.pk)},
-            )
+        resolve_termo_issues(submission.connection_id, accepted)
     if prepared.environment == "producao":
         store_procurador(submission.parties.firm, token)
     return result
