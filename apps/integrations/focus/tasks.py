@@ -1,12 +1,48 @@
 """Hourly platform capture; each stream owns its short database phases."""
 
 from celery import Task, shared_task
+from django.conf import settings
 
-from apps.core.tasks import PlatformTask
+from apps.core.flags import tenant_has
+from apps.core.tasks import PlatformTask, assert_no_transaction
+from apps.core.tenancy import tenant_context
+from apps.delivery.models import AutomationPause
+from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.focus.capture import sweep
+from apps.integrations.focus.ciencia import process_registration
+
+DISPATCH_LIMIT = 100
 
 
 @shared_task(base=PlatformTask, bind=True)
 def capture_documents(_task: Task) -> int:
     """Visit enabled tenants fairly; capture refuses every closed control."""
     return sweep()
+
+
+def dispatch_ciencia() -> int:
+    """Visit only persisted approved calls; never expand a batch from live documents."""
+    assert_no_transaction()
+    if settings.PROVIDERS_PAUSED or settings.FOCUS_PAUSED:
+        return 0
+    visited = 0
+    for tenant_id in PlatformTask.tenant_ids():
+        with tenant_context(tenant_id):
+            if not tenant_has(tenant_id, "document_capture"):
+                continue
+            if AutomationPause.objects.filter(paused=True).exists():
+                continue
+            pending = list(
+                ProviderCall.objects.filter(
+                    operation="FC-CIE",
+                    state__in=(CallState.QUEUED, CallState.RESERVED),
+                    proposal__isnull=False,
+                    fiscal_revision__isnull=False,
+                )
+                .order_by("created_at", "pk")
+                .values_list("pk", flat=True)[:DISPATCH_LIMIT]
+            )
+        for call_id in pending:
+            process_registration(tenant_id, call_id)
+            visited += 1
+    return visited
