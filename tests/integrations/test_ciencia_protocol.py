@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import ActionProposal
+from apps.delivery.models import AutomationPause
 from apps.integrations import call_contracts, call_dispatch, provider_journal
 from apps.integrations.budget_models import ProviderReservation
 from apps.integrations.call_contracts import (
@@ -20,28 +21,39 @@ from apps.integrations.call_contracts import (
 )
 from apps.integrations.call_models import CallState, ProviderCall, ProviderEffectBarrier
 from apps.integrations.call_protocol import begin_io, claim, reserve
-from apps.integrations.focus import ciencia_binding, ciencia_policy
+from apps.integrations.focus import capture, ciencia_binding, ciencia_policy
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest
-from apps.integrations.models import ClientProviderLink, ProviderConnection
+from apps.integrations.models import (
+    ClientProviderLink,
+    IntegrationIssue,
+    ProviderConnection,
+)
 from apps.integrations.transport_types import ProviderRequest
 from apps.obligations.models import FiscalDocument, FiscalRevision
 from tests.cycles.test_fiscal_manifestation_action import _supersede_authority
-from tests.integrations.capture_fixtures import START, capture_world, key
+from tests.fakes.focus import FakeFocus
+from tests.integrations.capture_fixtures import START, capture_world, key, page
 from tests.integrations.ciencia_fixtures import (
     CienciaWorld,
+    accepted,
     ciencia_world,
     install_ciencia,
     outcome,
+    provider_state,
     register_ciencia,
     request_of,
+    worker,
 )
 from tests.obligations.fiscal_fixtures import summary
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from uuid import UUID
 
     from pytest_django.fixtures import SettingsWrapper
+
+    from apps.integrations.call_contracts import Claim
 
 
 @pytest.mark.django_db(transaction=True)
@@ -426,3 +438,143 @@ def test_write_authority_refuses_what_lapses_after_the_decision_lock(
         outcome(lambda: reserve(world.tenant_id, call.link_id, request_of(call)))
     )
     _untouched(world, call, CallState.QUEUED)
+
+
+# 22-11b: a pause that lands between the claim and the dispatch start (reserve and
+# claim refuse an earlier one) keeps the exact FC-CIE or FC-CIE-R reservation unsent
+# and claimable, and a later pass sends once for that call; any other refusal there
+# still releases it. The firm's automation pause holds only these two operations.
+
+
+def _paused(
+    world: CienciaWorld, settings: SettingsWrapper, pause: str, on: bool
+) -> None:
+    if pause == "automation":
+        with tenant_context(world.tenant_id):
+            AutomationPause.objects.update_or_create(
+                tenant_id=world.tenant_id, defaults={"paused": on}
+            )
+    else:
+        settings.FOCUS_PAUSED = on
+
+
+def _held(call: ProviderCall) -> tuple[str, int, list[str]]:
+    with tenant_context(call.tenant_id):
+        current = ProviderCall.objects.get(pk=call.pk)
+        held = ProviderReservation.objects.filter(call=current).order_by("pk")
+        return (
+            current.state,
+            current.attempts,
+            list(held.values_list("state", flat=True)),
+        )
+
+
+# Any other refusal there still releases: an authority lapse, or the budget's (a stored
+# edit: the held reservation is gone), with its own code and quota issue.
+RELEASED: dict[str, tuple[str, str, str, int]] = {
+    "authority": (CallState.AUTHORITY, CallState.AUTHORITY, "", 0),
+    "budget": ("reserva_ausente", CallState.QUOTA, "reserva_ausente", 1),
+}
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("refusal", ["focus", "automation", *RELEASED])
+def test_a_paused_dispatch_start_keeps_its_reservation_for_one_later_post(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+) -> None:
+    proposal = world.queued()
+    (call,) = world.calls()
+    _reserved(world, call)
+    ticket = claim(world.tenant_id, call.pk)
+    assert ticket is not None
+    installed = call_contracts._OPERATIONS["FC-CIE"]
+    lock = installed.decision_lock
+    assert lock is not None
+
+    def then_revoke(locked: ProviderCall) -> bool:
+        held = lock(locked)
+        _supersede_authority(world, "revogada", evidence=True)
+        return held
+
+    if refusal == "authority":  # revoked once the decision lock holds
+        revoking = replace(installed, decision_lock=then_revoke)
+        monkeypatch.setitem(call_contracts._OPERATIONS, "FC-CIE", revoking)
+    elif refusal == "budget":
+        with tenant_context(world.tenant_id):
+            ProviderReservation.objects.filter(call=call).update(state="released")
+    else:
+        _paused(world, settings, refusal, on=True)
+    refused = outcome(lambda: begin_io(ticket))
+    assert isinstance(refused, AdmissionDeniedError), refused
+    if refusal in RELEASED:
+        code, state, provider_code, issues = RELEASED[refusal]
+        with tenant_context(world.tenant_id):
+            stored = ProviderCall.objects.get(pk=call.pk).provider_code
+            quota = IntegrationIssue.objects.filter(reason="cota_provedor_esgotada")
+            opened = quota.count()
+        released = (state, 0, ["released"])
+        assert (str(refused), _held(call)) == (code, released)
+        assert (stored, opened) == (provider_code, issues)
+        return
+    kept = (CallState.RESERVED, 0, ["reserved"])
+    assert (str(refused), _held(call)) == (CallState.PAUSED, kept)
+    _paused(world, settings, refusal, on=False)
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        worker().process_batch(world.tenant_id, proposal.pk)
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    state, attempts, held = _held(call)
+    assert (state, attempts, len(held)) == (CallState.SUCCESS, 1, 1)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_paused_exact_read_keeps_its_reservation_and_reads_once_after(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.queued()
+    (call,) = world.calls()
+    world.uncertain(call, monkeypatch)
+    protocol = worker().call_protocol
+    claimed = protocol.claim
+
+    def then_pause(tenant_id: UUID, call_id: UUID) -> Claim | None:
+        ticket: Claim | None = claimed(tenant_id, call_id)
+        _paused(world, settings, "automation", on=True)  # after the read's own claim
+        return ticket
+
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with monkeypatch.context() as seam:
+            seam.setattr(protocol, "claim", then_pause)
+            refused = world.reconcile(call)
+        (read,) = world.calls(operation="FC-CIE-R")
+        paused = _held(read)
+        _paused(world, settings, "automation", on=False)
+        confirmed = world.reconcile(call)
+    kept = (CallState.RESERVED, 0, ["reserved"])
+    assert (refused, paused, confirmed) == (False, kept, True)
+    assert [request.method for request in fake.requests] == ["GET"]
+    assert [row.pk for row in world.calls(operation="FC-CIE-R")] == [read.pk]
+    assert _held(read)[:2] == (CallState.SUCCESS, 1)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_firms_automation_pause_still_starts_another_focus_read(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pause lands after the capture's own check: its FC-NFE read still starts."""
+    checked = capture._refusal
+
+    def then_pause(link: ClientProviderLink, collection: str) -> str:
+        found = checked(link, collection)
+        _paused(world, settings, "automation", on=True)
+        return found
+
+    monkeypatch.setattr(capture, "_refusal", then_pause)
+    with FakeFocus((page([]),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        capture.synchronize(world.tenant_id, world.capture.stream().pk)
+    assert [request.method for request in fake.requests] == ["GET"]

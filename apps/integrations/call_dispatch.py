@@ -209,17 +209,22 @@ def _prepare(ticket: Claim) -> Dispatch | AdmissionDeniedError | StaleClaimError
     try:
         admit(call, tenant, operation)
     except AdmissionDeniedError as error:
-        release(call)
-        if isinstance(error, BudgetDeniedError):
-            call.state = CallState.QUOTA
-            call.provider_code = error.reason
-            refused(call)
+        if operation.code in {"FC-CIE", "FC-CIE-R"} and str(error) == CallState.PAUSED:
+            # No attempt or barrier exists yet. Keep this exact reservation
+            # claimable after the pause instead of abandoning the unsent intent.
+            call.state = CallState.RESERVED
         else:
-            call.state = (
-                CallState.PAUSED
-                if str(error) == CallState.PAUSED
-                else CallState.AUTHORITY
-            )
+            release(call)
+            if isinstance(error, BudgetDeniedError):
+                call.state = CallState.QUOTA
+                call.provider_code = error.reason
+                refused(call)
+            else:
+                call.state = (
+                    CallState.PAUSED
+                    if str(error) == CallState.PAUSED
+                    else CallState.AUTHORITY
+                )
         call.version += 1
         call.save()
         return error
@@ -244,24 +249,23 @@ def _prepare(ticket: Claim) -> Dispatch | AdmissionDeniedError | StaleClaimError
                 "call": call,
             },
         )
-        if not created:
-            if barrier.request_digest != call.request_digest:
-                raise IntentConflictError
-            # The barrier stays immutable. A complete 401 or this same call's
-            # exact latest no-wire closure proves the effect was not repeated.
-            if not (
-                call.provider == "serpro"
-                and barrier.call_id == call.pk
-                and (
-                    unopened
-                    or (
-                        call.attempts == 2  # noqa: PLR2004 - one auth retry
-                        and prior_401(call)
-                    )
+        if not created and barrier.request_digest != call.request_digest:
+            raise IntentConflictError
+        # The barrier stays immutable. A complete 401 or this same call's
+        # exact latest no-wire closure proves the effect was not repeated.
+        if not created and not (
+            call.provider == "serpro"
+            and barrier.call_id == call.pk
+            and (
+                unopened
+                or (
+                    call.attempts == 2  # noqa: PLR2004 - one auth retry
+                    and prior_401(call)
                 )
-            ):
-                uncertain(call)
-                return StaleClaimError()
+            )
+        ):
+            uncertain(call)
+            return StaleClaimError()
     call.state = CallState.STARTED
     call.version += 1
     call.save()

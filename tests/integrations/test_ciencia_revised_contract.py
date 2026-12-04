@@ -19,6 +19,7 @@ from uuid import uuid4
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.http import Http404, HttpResponse
 from django.urls import reverse
 from django.utils import timezone
@@ -40,31 +41,37 @@ from apps.cycles.models import (
     Exception as CycleException,
 )
 from apps.cycles.scanning import FakeScanner
-from apps.cycles.services.approvals import approve
+from apps.cycles.services.approvals import approve, revalidate
+from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.exceptions import open_exception, transition_exception
-from apps.integrations import call_dispatch
-from apps.integrations.call_models import CallState
-from apps.integrations.call_protocol import claim
+from apps.integrations import call_dispatch, call_protocol, provider_journal
+from apps.integrations.call_models import CallState, ProviderEffectBarrier
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.capture import synchronize
-from apps.integrations.focus.ciencia_work import entry_for
+from apps.integrations.focus.capture_lock import SharedTokenRateLimiter
+from apps.integrations.focus.capture_wire import company_token
+from apps.integrations.focus.ciencia_work import entry_for, refresh_fiscal_dates
 from apps.integrations.models import IntegrationIssue, IssueReason
 from apps.obligations.models import FiscalDocument, FiscalRevision
 from apps.tenants.models import Membership, TenantRole
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
+from tests.briefing.provider_fixtures import second_client
 from tests.cycles.approval_fixtures import approval_graph
+from tests.cycles.cycle_fixtures import PERIOD
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
 from tests.integrations.capture_fixtures import START, item, key, page, xml
 from tests.integrations.ciencia_fixtures import (
     FOLLOW_UP,
     CienciaWorld,
+    accepted,
     ciencia_world,
     install_ciencia,
     outcome,
     provider_state,
     register_ciencia,
     resolution,
+    worker,
 )
 from tests.integrations.test_ciencia import fiscal_dates
 from tests.obligations.fiscal_fixtures import COUNTERPART
@@ -390,8 +397,26 @@ def test_approval_rechecks_the_legal_window_before_accepting_the_batch(
     assert world.calls() == []
 
 
-# 22-08: every proven registration owns its per-key duty. `CienciaWorld.prove` stands in
-# for 22-11's worker; a later full XML head replaces the conservative date (P4).
+def test_dispatch_refuses_an_expired_legal_window_before_a_request_or_barrier(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ref :217-:233 (22-11b): the worker's decision lock meets the lapsed window."""
+    monkeypatch.setattr(timezone, "now", lambda: NEAR_END)
+    world.documents = world.documents[:1]
+    proposal = world.queued()
+    monkeypatch.setattr(timezone, "now", lambda: ADMISSION_END)
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        worker().process_batch(world.tenant_id, proposal.pk)
+    assert fake.requests == []
+    assert world.calls()[0].state == CallState.CANCELLED
+    assert world.calls()[0].attempts == 0
+    with tenant_context(world.tenant_id):
+        assert not ProviderEffectBarrier.objects.exists()
+
+
+# 22-08: every registration the worker proves owns its per-key duty; a later full XML
+# head replaces the conservative date (P4).
 
 
 def _assessment(world: CienciaWorld, *, annex_ii: bool, legacy_required: bool) -> None:
@@ -445,19 +470,18 @@ def test_every_registered_or_reconciled_key_has_a_duty_despite_legacy_waiver_inp
 ) -> None:
     _assessment(world, annex_ii=False, legacy_required=False)
     world.documents = world.documents[:1]
-    if reset:  # 22-10b: a reset POST is reconciled by its exact GET (ref :260-:266)
-        world.queued()
-        with FakeFocus((Reply(reset=True), provider_state())) as fake:
-            settings.FOCUS_FAKE_ORIGIN = fake.origin
-            world.post(world.calls()[0])
+    proposal = world.queued()
+    with FakeFocus(
+        (Reply(reset=True) if reset else accepted(), provider_state())
+    ) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        worker().process_batch(world.tenant_id, proposal.pk)
+        if reset:  # 22-10b: a reset POST is reconciled by its exact GET (ref :260-:266)
             assert world.reconcile(world.calls()[0]) is True
-    else:
-        world.registered()
-    deadline = "2026-12-15" if reset else "2026-12-14"  # P1's issue date until 22-11
     problem, entries = _problem(world)
-    assert problem.due_on == date.fromisoformat(deadline)
-    assert entries[0]["deadline"] == deadline
-    assert entries[0].get("general_deadline") == deadline
+    assert problem.due_on == date(2026, 12, 15)
+    assert entries[0]["deadline"] == "2026-12-15"
+    assert entries[0].get("general_deadline") == "2026-12-15"
     assert entries[0].get("required", True) is True
     assert "resolution" in entries[0]
     assert entries[0]["resolution"] is None
@@ -522,6 +546,54 @@ def test_next_sync_replaces_the_conservative_date_with_full_xml_authorization(
     assert [request.method for request in fake.requests] == ["GET", "GET"]
 
 
+# 22-08's head guard (RF-1-RF-6c), re-checked at 22-11b: a stored edit moves one fact
+# the capture never moves, or a second client holds the same key, before the observer.
+HEADS: dict[str, dict[str, object]] = {
+    "dated": {},
+    "another-family": {"family": "nfse_nacional"},
+    "summary": {"summary_only": True},
+    "no-revision": {"current_revision": None},
+    "unconfirmed-role": {"role_verification": "divergent"},
+    "another-client": {},
+}
+
+
+@pytest.mark.parametrize("head", list(HEADS))
+def test_only_a_confirmed_full_nfe_head_of_the_records_client_dates_it(
+    world: CienciaWorld, head: str
+) -> None:
+    world.documents = world.documents[:1]
+    world.registered()
+    other = second_client(world.graph).client if head == "another-client" else None
+    with tenant_context(world.tenant_id):
+        document = FiscalDocument.objects.get(pk=world.documents[0].pk)
+        prior = document.current_revision
+        assert prior is not None
+        if other is not None:  # the same invoice, held by another client of the firm
+            document.pk, document._state.adding = None, True
+            document.client, document.current_revision = other, None
+            document.save()
+        dated = FiscalRevision.objects.create(
+            tenant_id=world.tenant_id,
+            client_id=document.client_id,
+            document=document,
+            source_namespace=prior.source_namespace,
+            provider_version="2",
+            semantic_digest=prior.semantic_digest,
+            fiscal_state=prior.fiscal_state,
+            provenance={**prior.provenance, "authorized_on": "2026-09-16"},
+        )
+        stored = {"summary_only": False, "role_verification": "confirmed"}
+        moved = {**stored, "current_revision": dated, **HEADS[head]}
+        FiscalDocument.objects.filter(pk=document.pk).update(**moved)
+        observed = FiscalDocument.objects.get(pk=document.pk)
+        with transaction.atomic():  # the head observer, as the ingest calls it
+            refreshed = outcome(lambda: refresh_fiscal_dates(observed))
+    assert refreshed is None, refreshed
+    day = date(2026, 9, 16) if head == "dated" else None
+    assert _record(world, 1).authorized_on == day
+
+
 @pytest.mark.parametrize(
     "note",
     [
@@ -557,16 +629,31 @@ def test_free_text_never_closes_unresolved_conclusive_entries(
                 note=note,
             )
         )
+        # A stored edit empties the entries: free text still never closes (VR-3).
+        ExceptionInternal.objects.filter(exception=problem).update(
+            manifestation_documents=[]
+        )
+        emptied = outcome(
+            lambda: transition_exception(
+                actor,
+                problem.pk,
+                ExceptionState.RESOLVED,
+                expected_version=version,
+                note=note,
+            )
+        )
         problem.refresh_from_db()
     assert isinstance(refused, ValidationError), refused
     assert refused.messages == [
         "Registre a resolução de cada chave com data e protocolo."
     ]
+    assert isinstance(emptied, ValidationError), emptied
     assert problem.state == ExceptionState.HANDLING
 
 
+@pytest.mark.parametrize("reason", ["registered", "retired"])
 def test_a_reason_without_a_resolution_validator_still_closes_with_a_note(
-    world: CienciaWorld,
+    world: CienciaWorld, reason: str
 ) -> None:
     actor = world.capture.setup.graph.actor
     with tenant_context(world.tenant_id):
@@ -580,6 +667,10 @@ def test_a_reason_without_a_resolution_validator_still_closes_with_a_note(
             owner=actor,
             review_on=date(2026, 9, 21),
         )
+        if reason == "retired":  # a stored reason no longer registered (EX-3)
+            CycleException.objects.filter(pk=problem.pk).update(
+                reason_code="motivo_retirado"
+            )
         handling = transition_exception(
             actor, problem.pk, ExceptionState.HANDLING, expected_version=problem.version
         )
@@ -679,6 +770,15 @@ def test_a_registered_key_whose_cycle_is_gone_is_owned_by_one_client_issue(
             owner=graph.actor,
             review_on=date(2026, 9, 21),
         )
+        # The same reason on another service's issue never owns the duty (MZ-4b).
+        other = IntegrationIssue.objects.create(
+            tenant=graph.tenant,
+            client=graph.client,
+            reason=FOLLOW_UP,
+            service="FC-NFE",
+            owner=graph.actor,
+            review_on=date(2026, 9, 21),
+        )
     world.documents = world.documents[:2]
     world.queued()
     calls = world.calls()
@@ -690,7 +790,9 @@ def test_a_registered_key_whose_cycle_is_gone_is_owned_by_one_client_issue(
     for call in [*calls, *calls]:
         world.prove(call)
     with tenant_context(world.tenant_id):
-        issues = list(IntegrationIssue.objects.filter(reason=FOLLOW_UP))
+        issues = list(
+            IntegrationIssue.objects.filter(reason=FOLLOW_UP, service="FC-CIE")
+        )
         assert len(issues) == 1, issues
         issue = issues[0]
         records = list(CienciaRecord.objects.order_by("pk"))
@@ -718,9 +820,11 @@ def test_a_registered_key_whose_cycle_is_gone_is_owned_by_one_client_issue(
     with tenant_context(world.tenant_id):
         issue.refresh_from_db()
         decoy.refresh_from_db()
+        other.refresh_from_db()
     assert (issue.due_on, issue.review_on) == (date(2026, 12, 15), date(2026, 12, 15))
     assert issue.version > 1
     assert (decoy.evidence_refs, decoy.version) == ([], 1)
+    assert (other.evidence_refs, other.version) == ([], 1)
 
 
 def test_a_record_in_another_environment_is_never_refreshed(
@@ -738,7 +842,7 @@ def test_a_record_in_another_environment_is_never_refreshed(
 
 # 22-09: each key resolves only on its own conclusive evidence. The reference scenarios
 # post to the key's own route (22-09c, answer 4); the arms the form never sends stay at
-# the service. `_verified` stands in for the worker and its read-back (P1).
+# the service. The worker's own GET verifies each key's day (`_verified`).
 
 OFFICIAL = {
     "outcome": "official_event",
@@ -761,13 +865,9 @@ ABSENCE_REFUSED = (
 
 
 def _verified(world: CienciaWorld, keys: int = 1) -> ActionProposal:
-    """Register `keys` keys, then verify key i's authorization on September 15 + i."""
+    """Register `keys` keys; key i's GET verifies its authorization on Sept. 15 + i."""
     world.documents = world.documents[:keys]
-    proposal = world.registered()
-    for index in range(1, keys + 1):
-        body = _attributable(index, day=15 + index)
-        assert _post_import(world, body, index=index).status_code == 302
-    return proposal
+    return world.registered({index: 15 + index for index in range(1, keys + 1)})
 
 
 def _written(world: CienciaWorld) -> list[object]:
@@ -1170,13 +1270,11 @@ def test_a_key_proven_after_its_follow_up_closed_resolves_on_the_newer_one(
     proposal = world.queued()
     chave = {row.current_revision_id: row.document_key for row in world.documents}
     first, second = sorted(world.calls(), key=lambda row: chave[row.fiscal_revision_id])
-    world.start(first)
-    world.prove(first)
+    world.register(first)
     closed = world.resolve(proposal, 1, OFFICIAL, version=_problem(world)[0].version)
     assert isinstance(closed, CycleException), closed
     assert closed.state == ExceptionState.RESOLVED
-    world.start(second)
-    world.prove(second)
+    world.register(second)
     with tenant_context(world.tenant_id):
         followups = CycleException.objects.filter(reason_code=FOLLOW_UP)
         states = list(followups.order_by("pk").values_list("pk", "state", "version"))
@@ -1238,10 +1336,7 @@ def test_the_card_offers_each_unresolved_key_its_own_evidence_forms(
 ) -> None:
     # Keys 1 and 2 verified on September 16 and 17; key 3 keeps its issue date.
     world.documents = world.documents[:3]
-    proposal = world.registered()
-    for index in (1, 2):
-        body = _attributable(index, day=15 + index)
-        assert _post_import(world, body, index=index).status_code == 302
+    proposal = world.registered({1: 16, 2: 17})
     problem, _entries = _problem(world)
     graph = world.graph
     with tenant_context(world.tenant_id):
@@ -1473,20 +1568,210 @@ def test_a_capability_lapse_inside_a_record_resolution_refuses_and_writes_nothin
     assert _written(world) == before
 
 
+# b5 (22-11b): a full NF-e keeps its frozen member pinned only when this batch's own
+# registered event names it and the capture confirmed it. Each arm breaks one fact.
+PINS = ("unregistered", "another-batch", "another-type", "another-cycle", "imported")
+
+
+@pytest.mark.parametrize("pin", [*PINS, "unconfirmed"])
+def test_a_full_nfe_is_pinned_only_for_a_member_this_batch_registered(
+    world: CienciaWorld, settings: SettingsWrapper, pin: str
+) -> None:
+    world.documents = world.documents[:2]
+    proposal = world.queued()
+    chave = {row.current_revision_id: row.document_key for row in world.documents}
+    first, _second = sorted(
+        world.calls(), key=lambda row: chave[row.fiscal_revision_id]
+    )
+    world.register(first)
+    index = 1 if pin in {"imported", "unconfirmed"} else 2
+    member = world.documents[index - 1]
+    foreign = second_client(world.graph) if pin == "another-cycle" else None
+    with tenant_context(world.tenant_id):
+        (event,) = CycleEvent.objects.filter(type="ciencia_registrada")
+        decoys: dict[str, dict[str, object]] = {
+            "another-batch": {
+                "payload": {**event.payload, "proposal_id": str(uuid4())}
+            },
+            "another-type": {"type": "ciencia_lembrete"},
+        }
+        decoy = decoys.get(pin, {})
+        if foreign is not None:
+            cycle = open_cycle(
+                world.graph.actor,
+                foreign.engagement.pk,
+                PERIOD,
+                foreign.definition.pk,
+                idempotency_key="ciencia-another-clients-cycle",
+            )
+            decoy = {"cycle_id": cycle.id, "client_id": foreign.client.pk}
+        if decoy:  # a stored event naming the unregistered member's revision
+            row: dict[str, object] = {"type": event.type, "payload": event.payload}
+            row |= {"cycle_id": event.cycle_id, "client_id": event.client_id}
+            CycleEvent.objects.create(
+                tenant_id=world.tenant_id,
+                aggregate_type="FiscalRevision",
+                aggregate_version=1,
+                **row | {"aggregate_id": member.current_revision_id} | decoy,
+            )
+    if pin == "imported":  # the staff import's head, not the capture's
+        assert _post_import(world, xml(1)).status_code == 302
+    else:
+        full = (page([item(201, index=index, full=True)]), Reply(body=xml(index)))
+        with (
+            FakeFocus(full) as fake,
+            patch(
+                "apps.obligations.fiscal_ingest.scanner_from_settings",
+                return_value=FakeScanner(),
+            ),
+        ):
+            settings.FOCUS_FAKE_ORIGIN = fake.origin
+            run = synchronize(world.tenant_id, world.capture.stream().pk)
+        assert run is not None
+        assert run.state == "concluida"
+    with tenant_context(world.tenant_id):
+        if pin == "unconfirmed":  # a stored edit: the full NF-e's role is divergent
+            FiscalDocument.objects.filter(pk=member.pk).update(
+                role_verification="divergent"
+            )
+        decision = revalidate(world.graph.staff, proposal.pk)
+    assert not decision.executable
+    assert decision.proposal.invalidation_reasons == ["fiscal_document_ineligible"]
+
+
+def test_first_registered_xml_in_a_hundred_key_batch_preserves_the_other_ninety_nine(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    """Ref :649-:694, b5's witness: a registered member's full NF-e stays pinned."""
+    world.documents = (
+        *world.documents,
+        *(world.ingest_summary(index, version=index) for index in range(4, 101)),
+    )
+    proposal = world.queued()
+    calls = world.calls()
+    assert len(calls) == 100
+    api, stream = worker(), world.capture.stream()
+    with (
+        FakeFocus(
+            (
+                accepted(),
+                provider_state(1),
+                page([item(201, index=1, full=True)]),
+                Reply(body=xml(1)),
+                accepted(),
+                provider_state(2),
+            )
+        ) as fake,
+        patch(
+            "apps.obligations.fiscal_ingest.scanner_from_settings",
+            return_value=FakeScanner(),
+        ),
+    ):
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        api.process_registration(world.tenant_id, calls[0].pk)
+        run = synchronize(world.tenant_id, stream.pk)
+        assert run is not None
+        assert run.state == "concluida"
+        with tenant_context(world.tenant_id):
+            decision = revalidate(world.graph.staff, proposal.pk)
+        assert decision.executable
+        assert sum(call.state == CallState.QUEUED for call in world.calls()) == 99
+        api.process_registration(world.tenant_id, calls[1].pk)
+    states = [call.state for call in world.calls()]
+    assert states.count(CallState.SUCCESS) == 2
+    assert states.count(CallState.QUEUED) == 98
+    assert sum(request.method == "POST" for request in fake.requests) == 2
+
+
+def test_expiry_refuses_only_unsent_keys_and_preserves_registered_and_uncertain_history(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ref :697-:722 (22-11b), an existing-behaviour regression."""
+    proposal = world.queued()
+    calls, api = world.calls(), worker()
+    with FakeFocus((accepted(), provider_state(1), Reply(reset=True))) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        api.process_registration(world.tenant_id, calls[0].pk)
+        api.process_registration(world.tenant_id, calls[1].pk)
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=72))
+        api.process_batch(world.tenant_id, proposal.pk)
+    final = world.calls()
+    assert [call.state for call in final] == [
+        CallState.SUCCESS,
+        CallState.UNCERTAIN,
+        CallState.CANCELLED,
+    ]
+    assert [call.attempts for call in final] == [1, 1, 0]
+    assert [request.method for request in fake.requests] == ["POST", "GET", "POST"]
+    with tenant_context(world.tenant_id):
+        assert ProviderEffectBarrier.objects.count() == 2
+        assert CycleEvent.objects.filter(type="ciencia_registrada").count() == 1
+
+
+def test_rate_refusal_keeps_the_same_unsent_intent_then_sends_one_journaled_post(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ref :724-:759 (22-11b), an existing-behaviour regression."""
+    world.documents = world.documents[:1]
+    proposal = world.queued()
+    before = world.calls()[0]
+    token = company_token(world.capture.link)
+    assert token is not None
+    limiter = SharedTokenRateLimiter()
+    assert all(limiter.acquire(token) for _ in range(60))
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        worker().process_batch(world.tenant_id, proposal.pk)
+        refused = world.calls()[0]
+        assert refused.pk == before.pk
+        assert refused.state == CallState.QUEUED
+        assert refused.attempts == 0
+        assert fake.requests == []
+        with tenant_context(world.tenant_id):
+            assert not ProviderEffectBarrier.objects.exists()
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(seconds=61))
+        worker().process_batch(world.tenant_id, proposal.pk)
+    final = world.calls()[0]
+    assert final.pk == before.pk
+    assert final.business_effect_key == before.business_effect_key
+    assert final.attempts == 1
+    assert final.state == CallState.SUCCESS
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    receipts = [
+        row for row in provider_journal.read(world.tenant_id) if row.call_id == final.pk
+    ]
+    assert len(receipts) == 2
+    assert sum(row.result is None for row in receipts) == 1
+
+
 def test_crash_after_post_outlives_approval_and_still_reconciles_without_another_post(
     world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ref :762-:795; 22-10a's start stands for the POST that crashed (P1)."""
+    """Ref :762-:795: the worker crashed after its POST, before its result."""
     world.documents = world.documents[:1]
-    world.queued()
-    (call,) = world.calls()
-    world.start(call)
-    monkeypatch.setattr(timezone, "now", lambda: ADMISSION_END + timedelta(minutes=2))
-    assert claim(world.tenant_id, call.pk) is None  # quarantined past the window
-    with FakeFocus((provider_state(),)) as fake:
+    proposal = world.queued()
+    api = worker()
+    with FakeFocus((accepted(), provider_state())) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with patch.object(
+            call_protocol, "finalize", side_effect=RuntimeError("simulated_after_post")
+        ):
+            crashed = outcome(lambda: api.process_batch(world.tenant_id, proposal.pk))
+        (call,) = world.calls()
+        assert (call.state, call.attempts) == (CallState.STARTED, 1)
+        assert call.dispatch_started_at is not None
+        monkeypatch.setattr(
+            timezone, "now", lambda: ADMISSION_END + timedelta(minutes=2)
+        )
+        api.process_registration(world.tenant_id, call.pk)  # quarantined, no POST
+        assert world.calls()[0].state == CallState.UNCERTAIN
         assert world.reconcile(call) is True
-    assert [request.method for request in fake.requests] == ["GET"]
+    assert isinstance(crashed, RuntimeError), crashed
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
     assert [(row.state, row.attempts) for row in world.calls()] == [
         (CallState.RECONCILED, 1)
     ]

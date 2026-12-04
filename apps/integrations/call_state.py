@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
 from apps.core.flags import tenant_row_has
+from apps.delivery.models import AutomationPause
 from apps.integrations.authority import client_owner
 from apps.integrations.budget_settlement import quarantine
 from apps.integrations.call_contracts import AdmissionDeniedError, Operation
@@ -55,6 +56,12 @@ def admit(call: ProviderCall, tenant: Tenant, operation: Operation) -> None:
     if (
         settings.PROVIDERS_PAUSED
         or getattr(settings, f"{call.provider.upper()}_PAUSED")
+        or (
+            operation.code in {"FC-CIE", "FC-CIE-R"}
+            and AutomationPause.objects.filter(
+                tenant_id=tenant.pk, paused=True
+            ).exists()
+        )
         or not tenant.is_active
         or not tenant_row_has(tenant, operation.feature)
         or provider.status != "ativa"

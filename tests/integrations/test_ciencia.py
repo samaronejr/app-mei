@@ -2,8 +2,8 @@
 
 The 22-05 date basis is resolved inside each test, not at collection, so a parent
 without it fails on this contract's assertion instead of an import error. The 22-08
-witnesses prove each registration through `CienciaWorld.prove`, which records
-nothing on a parent without owned duties.
+witnesses register each key through the worker (`CienciaWorld.registered`), whose
+own GET reads it back.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.exceptions import transition_exception
 from apps.integrations import call_dispatch, call_protocol, provider_journal
 from apps.integrations.budget_models import ProviderReservation
+from apps.integrations.call_contracts import IntentConflictError
 from apps.integrations.call_models import (
     CallState,
     ProviderCall,
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
 
     from apps.integrations.call_contracts import CallResult, Claim
     from apps.integrations.call_dispatch import Dispatch
+    from apps.integrations.focus.capture_lock import TokenGuard
     from apps.integrations.focus.ciencia_wire import CienciaAdapter
     from apps.integrations.journal_schema import JournalRecord
     from apps.integrations.transport_types import ProviderResponse
@@ -510,9 +512,9 @@ def test_staff_records_the_external_conclusive_resolution_without_a_provider_wri
 
 
 # 22-10a: the exact historical read, driven by 22-10b's `reconcile_ciencia`
-# (`CienciaWorld.reconcile`); `uncertain` stands for a crash after the start and
-# `post` for 22-11's POST. Each resolves the module at call time, so a parent fails
-# on these assertions.
+# (`CienciaWorld.reconcile`); `uncertain` stands for a crash after the start, and the
+# worker POSTs. Each resolves the module at call time, so a parent fails on these
+# assertions.
 
 
 def _readback(body: object) -> object:
@@ -844,7 +846,8 @@ def test_a_write_that_failed_its_own_start_is_never_read(
     with tenant_context(world.tenant_id):
         ProviderCall.objects.filter(pk=call.pk).update(business_effect_key=OTHER)
     (call,) = world.calls()
-    assert type(outcome(lambda: world.start(call))).__name__ == "JournalError"
+    failed = _registration(world, call)
+    assert type(failed).__name__ == "JournalError", failed
     monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
     assert call_protocol.claim(world.tenant_id, call.pk) is None
     with FakeFocus((provider_state(),)) as fake:
@@ -865,21 +868,23 @@ def test_the_adapter_settles_a_ciencia_post_by_its_event_contract(
     world.documents = world.documents[:1]
     world.queued()
     (call,) = world.calls()
-    with FakeFocus((reply,)) as fake:
+    with FakeFocus((reply, provider_state())) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        result = outcome(lambda: world.post(call))
-    assert getattr(result, "state", result) == state
-    assert [request.method for request in fake.requests] == ["POST"]
+        result = _registration(world, call)
+    assert result is None, result
+    registered = state == CallState.SUCCESS  # only a registered POST is read back
+    methods = [request.method for request in fake.requests]
+    assert methods == ["POST", "GET"][: 1 + registered]
     assert world.calls()[0].state == state
     assert [
         (row.result.state, row.result.http_status)
         for row in provider_journal.read(world.tenant_id)
-        if row.result is not None
+        if row.result is not None and row.call_id == call.pk
     ] == [(state, 200)]
 
 
-# 22-10b: confirmation by exact GET, through the real `reconcile_ciencia`. `post`
-# stands for 22-11's POST; P1's import-verified day stays until 22-11 (answer 2).
+# 22-10b: confirmation by exact GET, through the real `reconcile_ciencia`; the worker
+# POSTs, and its own GET reads a registered key back (22-11b closes P1).
 
 
 def _ticking(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -895,6 +900,11 @@ def _posted(world: CienciaWorld, monkeypatch: pytest.MonkeyPatch) -> ProviderCal
     world.queued()
     _ticking(monkeypatch)
     return world.calls()[0]
+
+
+def _registration(world: CienciaWorld, call: ProviderCall) -> object:
+    """One worker pass over one key: None, or its refusal as a value."""
+    return outcome(lambda: worker().process_registration(world.tenant_id, call.pk))
 
 
 def _record(call: ProviderCall) -> CienciaRecord:
@@ -921,8 +931,9 @@ def test_reset_after_post_stays_uncertain_without_retry_then_get_reconciles(
     call = _posted(world, monkeypatch)
     with FakeFocus((Reply(reset=True), provider_state())) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        assert getattr(world.post(call), "state", None) == CallState.UNCERTAIN
+        assert _registration(world, call) is None
         uncertain, before = world.calls()[0], _record(call)
+        assert uncertain.state == CallState.UNCERTAIN
         assert world.reconcile(call) is True
         assert world.reconcile(call) is True  # reconciled: no second GET, no POST
     assert [request.method for request in fake.requests] == ["POST", "GET"]
@@ -967,16 +978,26 @@ def test_reset_after_post_stays_uncertain_without_retry_then_get_reconciles(
 def test_a_registered_post_is_verified_by_its_later_get_without_settling_again(
     world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The worker's own read-back verifies it; a seam sees the key just before."""
     call = _posted(world, monkeypatch)
     token = company_token(world.capture.link)
     assert token is not None
+    api = worker()
+    read = api._reconcile
+    seen: list[tuple[ProviderCall, CienciaRecord]] = []
+
+    def first(posted: ProviderCall, guard: TokenGuard) -> bool:
+        seen.append((world.calls()[0], _record(call)))
+        return bool(read(posted, guard))
+
+    monkeypatch.setattr(api, "_reconcile", first)
     with FakeFocus((accepted(), provider_state())) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        assert getattr(world.post(call), "state", None) == CallState.SUCCESS
-        posted, before = world.calls()[0], _record(call)
-        assert world.reconcile(call) is True
+        assert _registration(world, call) is None
         with token_guard(token):  # verified: true with the token held, and no I/O
             assert world.reconcile(call) is True
+    ((posted, before),) = seen
+    assert posted.state == CallState.SUCCESS
     assert [request.method for request in fake.requests] == ["POST", "GET"]
     (read,) = world.calls(operation="FC-CIE-R")
     original, record = world.calls()[0], _record(call)
@@ -1114,16 +1135,15 @@ def test_only_the_records_own_successful_read_confirms_it(
         assert keep is not None
         keep(tenant_id, original, read, proof)
 
+    written = evidence == "the-write"  # the worker's own read-back meets the seam
     with FakeFocus(replies) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
-        if evidence == "the-write":
-            world.post(call)
-        elif evidence == "failed-read":
+        if evidence == "failed-read":
             assert world.reconcile(call) is False
-        before = world.calls()[0].state
+        before = CallState.SUCCESS if written else world.calls()[0].state
         with monkeypatch.context() as seam:
             seam.setattr(api, "keep_confirmation", swapped, raising=False)
-            refused = world.reconcile(call)
+            refused = _registration(world, call) if written else world.reconcile(call)
         assert (_record(call).verified_at, world.calls()[0].state) == (None, before)
         assert world.reconcile(call) is True  # by its own read: no further GET
     moved = evidence == "moved-target"
@@ -1189,8 +1209,9 @@ def test_a_read_that_crashed_after_its_start_is_never_trusted_and_read_anew(
 # 22-11a: the single-POST worker (ref TC :266-:490), every pass's outcome captured.
 
 
+@pytest.mark.parametrize("request_bytes", ["same", "other"])
 def test_permanent_barrier_refuses_a_second_request_identity_for_the_same_key(
-    world: CienciaWorld, settings: SettingsWrapper
+    world: CienciaWorld, settings: SettingsWrapper, request_bytes: str
 ) -> None:
     api, proposal = _single(world)
     with FakeFocus((accepted(), provider_state())) as fake:
@@ -1216,12 +1237,17 @@ def test_permanent_barrier_refuses_a_second_request_identity_for_the_same_key(
         duplicate.response_digest = ""
         duplicate.tariff_revision = ""
         duplicate.settled_microbrl = None
+        if request_bytes == "other":  # a stored edit: other bytes for the same key
+            duplicate.request_digest = sha256(b"other-ciencia-request").hexdigest()
         with tenant_context(world.tenant_id):
             duplicate.save(force_insert=True)
         second = outcome(
             lambda: api.process_registration(world.tenant_id, duplicate.pk)
         )
-    assert second is None, second
+    conflict = request_bytes == "other"  # 22-11b: P-5's digest check (BB-3)
+    assert isinstance(second, IntentConflictError) if conflict else second is None, (
+        second
+    )
     assert [request.method for request in fake.requests] == ["POST", "GET"]
     with tenant_context(world.tenant_id):
         assert (
@@ -1230,7 +1256,8 @@ def test_permanent_barrier_refuses_a_second_request_identity_for_the_same_key(
             ).count()
             == 1
         )
-        assert ProviderCall.objects.get(pk=duplicate.pk).state == CallState.UNCERTAIN
+        kept = ProviderCall.objects.get(pk=duplicate.pk).state
+    assert kept == (CallState.CLAIMED if conflict else CallState.UNCERTAIN), kept
 
 
 def _process_in_thread(api: ModuleType, tenant_id: UUID, proposal_id: UUID) -> None:

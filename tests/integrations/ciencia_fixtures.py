@@ -6,6 +6,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from functools import partial
 from hashlib import sha256
 from html import unescape
 from importlib import import_module
@@ -23,20 +24,14 @@ from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import ActionProposal, ServiceCycle
 from apps.cycles.services.approvals import DecisionResult, approve, propose
-from apps.integrations import call_contracts, call_protocol
+from apps.integrations import call_contracts
 from apps.integrations.call_contracts import CallRequest
 from apps.integrations.call_models import (
-    CallState,
     ProviderCall,
     ProviderCallAttempt,
     ProviderEffectBarrier,
 )
 from apps.integrations.call_protocol import begin_io, claim, reserve
-from apps.integrations.focus import ciencia_wire
-from apps.integrations.focus.capture_lock import SharedTokenRateLimiter, token_guard
-from apps.integrations.focus.capture_wire import company_token
-from apps.integrations.focus.ciencia_binding import registration_request
-from apps.integrations.focus.company import _environment, _transport
 from apps.integrations.models import AuthorityRecord
 from apps.obligations.models import Document, FiscalDocument
 from tests.fakes.focus import FakeFocus
@@ -325,7 +320,7 @@ class CienciaWorld:
         """Reserve, claim and start one queued key through the real protocol (KD-6).
 
         The start writes and reads back the key's private record before its permit;
-        no byte is sent, as no worker exists before 22-11.
+        no byte is sent: the protocol's own crash path, and the cycle-gone edit (D-1).
         """
         reserved = outcome(
             lambda: reserve(self.tenant_id, call.link_id, request_of(call))
@@ -336,7 +331,8 @@ class CienciaWorld:
         begin_io(ticket)
 
     def prove(self, call: ProviderCall) -> None:
-        """Record the key's definitive registered POST, as 22-11's worker will.
+        """Record a started key's registered POST, as the worker does, for the
+        cycle-gone edit (D-1) until 22-13's restores.
 
         Resolved at call time: a parent without owned duties records nothing, so
         each witness fails on its own duty assertion.
@@ -352,53 +348,57 @@ class CienciaWorld:
     def uncertain(self, call: ProviderCall, monkeypatch: pytest.MonkeyPatch) -> None:
         """Start the key, let its lease lapse, and the next claim quarantines it.
 
-        The protocol's own crash path (no byte is sent), until 22-11's worker.
+        The protocol's own crash path (PROT): no byte is sent.
         """
         self.start(call)
         monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
         assert claim(self.tenant_id, call.pk) is None
 
-    def post(self, call: ProviderCall) -> object:
-        """22-11's `_register` POST (ref :156-:181), then `prove` (:185).
+    def register(
+        self,
+        *calls: ProviderCall,
+        days: dict[int, int] | None = None,
+        batch: ActionProposal | None = None,
+    ) -> None:
+        """The worker POSTs each key once and reads it back: the batch, or each call.
 
-        It never reads back (ref :186): the witnesses read for themselves.
+        Key `i`'s GET verifies its authorization on September `days[i]`; without a day
+        the conservative issue date stands. A refusal or another request fails here.
         """
-        call = ciencia_api()._load(self.tenant_id, call.pk)
-        revision = call.fiscal_revision
-        token = company_token(call.link)
-        assert revision is not None
-        assert token is not None
-        with token_guard(token) as guard:
-            assert guard is not None
-            assert SharedTokenRateLimiter().acquire(guard.token)
-            request = registration_request(revision.document.document_key)
-            reserved = call_protocol.reserve(
-                self.tenant_id, call.link_id, request_of(call)
-            )
-            ticket = call_protocol.claim(self.tenant_id, reserved.pk)
-            assert ticket is not None
-            adapter = ciencia_wire.CienciaAdapter(
-                _transport(_environment(call.link)),
-                request,
-                token=guard.token,
-                guard=guard,
-                recipient=call.client.cnpj,
-            )
-            result = call_protocol.perform(ticket, adapter)
-        if result.state == CallState.SUCCESS:
-            self.prove(call)
-        return result
+        api, days = worker(), days or {}
+        replies: list[Reply] = []
+        for call in calls:
+            with tenant_context(self.tenant_id):
+                chave = ProviderCall.objects.values_list(
+                    "fiscal_revision__document__document_key", flat=True
+                ).get(pk=call.pk)
+            index = int(chave[2:])  # capture_fixtures.key
+            day = days.get(index)
+            at = None if day is None else f"2026-09-{day}T08:00:00-03:00"
+            replies += [accepted(), provider_state(index, authorized_at=at)]
+        runs = (
+            [partial(api.process_batch, self.tenant_id, batch.pk)]
+            if batch is not None
+            else [
+                partial(api.process_registration, self.tenant_id, c.pk) for c in calls
+            ]
+        )
+        with (
+            FakeFocus(tuple(replies)) as fake,
+            override_settings(FOCUS_FAKE_ORIGIN=fake.origin),
+        ):
+            results = [outcome(run) for run in runs]
+        assert results == [None] * len(runs), results
+        assert [row.method for row in fake.requests] == ["POST", "GET"] * len(calls)
 
     def reconcile(self, call: ProviderCall) -> object:
         """Read the key back by its exact GET and confirm it: the result or refusal."""
         return outcome(lambda: ciencia_api().reconcile_ciencia(self.tenant_id, call.pk))
 
-    def registered(self) -> ActionProposal:
-        """Queue the batch, then start and prove every key (22-11's worker, later)."""
+    def registered(self, days: dict[int, int] | None = None) -> ActionProposal:
+        """Queue the batch, then run it through the worker (`register`)."""
         proposal = self.queued()
-        for call in self.calls():
-            self.start(call)
-            self.prove(call)
+        self.register(*self.calls(), days=days, batch=proposal)
         return proposal
 
     def provider_rows(self) -> tuple[int, int, int]:
