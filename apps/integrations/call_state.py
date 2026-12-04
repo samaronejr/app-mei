@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
 from apps.core.flags import tenant_row_has
-from apps.integrations.authority import client_owner
+from apps.integrations.authority import client_owner, lock_client
 from apps.integrations.budget_alerts import refused
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.budget_settlement import quarantine, release
@@ -82,19 +82,6 @@ def share_controls(tenant_id: UUID, connection_id: UUID, link_id: UUID | None) -
                 "SELECT 1 FROM integrations_clientproviderlink WHERE id = %s FOR SHARE",
                 [link_id],
             )
-
-
-def share_client(client_id: UUID) -> None:
-    """Take the client FOR KEY SHARE at its position (review :2145 condition 2).
-
-    It is the lock a client child's insert takes, moved before work rows and the
-    budget: an outside FOR UPDATE holder makes the protocol wait here, holding none.
-    """
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT 1 FROM clients_clientcompany WHERE id = %s FOR KEY SHARE",
-            [client_id],
-        )
 
 
 def admit(call: ProviderCall, tenant: Tenant, operation: Operation) -> None:
@@ -181,7 +168,7 @@ def _probe(policy: AdmissionPolicy, call: ProviderCall) -> str:
 
 def uncertain(call: ProviderCall) -> None:
     """Quarantine an ambiguous attempt; never release its maximum exposure."""
-    share_client(call.client_id)
+    lock_client(call.client_id, share=True)
     quarantine(call)
     call.state = CallState.UNCERTAIN
     call.version += 1

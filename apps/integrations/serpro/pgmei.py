@@ -36,7 +36,6 @@ from django.utils import timezone
 from apps.audit.models import Event
 from apps.audit.services import ObjectRef, record_event
 from apps.authz.services import can
-from apps.clients.models import ClientCompany
 from apps.clients.services import profile_at
 from apps.core.flags import tenant_has
 from apps.core.retention import RetentionClass
@@ -59,7 +58,7 @@ from apps.cycles.intake import (
 from apps.cycles.models import CycleEvent, ServiceCycle
 from apps.cycles.services.cycle import OPEN_STATES, load_cycle
 from apps.cycles.services.exceptions import ExceptionReason
-from apps.integrations.authority import Problem, raise_problem
+from apps.integrations.authority import Problem, lock_client, raise_problem
 from apps.integrations.budget_pricing import BudgetDeniedError, microbrl
 from apps.integrations.budget_settlement import release
 from apps.integrations.call_contracts import (
@@ -125,7 +124,7 @@ if TYPE_CHECKING:
     from datetime import date
 
     from apps.accounts.models import User
-    from apps.clients.models import TaxProfile
+    from apps.clients.models import ClientCompany, TaxProfile
     from apps.integrations.call_dispatch import Dispatch
     from apps.tenants.models import Tenant
 
@@ -697,7 +696,7 @@ def _send(
 
 def _lock_guide_client(client_id: UUID) -> ClientCompany:
     """After controls and the current call, serialize this client's guide decisions."""
-    return ClientCompany.objects.select_for_update().get(pk=client_id)
+    return lock_client(client_id)
 
 
 def _cancel_unsent(

@@ -52,7 +52,6 @@ from django.utils import timezone
 from apps.audit.services import ObjectRef, record_event
 from apps.authz.objects import load_visible_client
 from apps.authz.services import can
-from apps.clients.models import ClientCompany
 from apps.core.flags import tenant_has
 from apps.core.retention import RetentionClass
 from apps.core.tasks import assert_no_transaction
@@ -63,7 +62,12 @@ from apps.cycles.models import Exception as CycleException
 from apps.cycles.openers import CLOSED_STATES
 from apps.cycles.scanning import scan_required
 from apps.cycles.services.exceptions import ACTIVE_STATES, ExceptionReason
-from apps.integrations.authority import Problem, authority_for, raise_problem
+from apps.integrations.authority import (
+    Problem,
+    authority_for,
+    lock_client,
+    raise_problem,
+)
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.budget_settlement import release
 from apps.integrations.call_contracts import (
@@ -120,6 +124,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from apps.accounts.models import User
+    from apps.clients.models import ClientCompany
     from apps.integrations.call_dispatch import Dispatch
     from apps.integrations.serpro.codec import Parties
     from apps.integrations.transport_types import (
@@ -558,7 +563,7 @@ def _finish(
     """End the report, close its consultation receipt and own any failure."""
     report.state = state
     _save(report)
-    consultation = FederalConsultation.objects.select_for_update().get(
+    consultation = FederalConsultation.objects.select_for_update(no_key=True).get(
         pk=report.consultation_id
     )
     consultation.outcome = outcome or _OUTCOME[state]
@@ -681,7 +686,7 @@ def admit_emission(call: ProviderCall) -> None:
     its own unsent claim to RESERVED and projects the durable wait or paid PDF.
     Calls made by qualification code without a SITFIS report keep their contract.
     """
-    reports = FiscalSituationReport.objects.select_for_update().filter(
+    reports = FiscalSituationReport.objects.select_for_update(no_key=True).filter(
         client_id=call.client_id
     )
     for report in reports.order_by("pk"):
@@ -867,7 +872,9 @@ def _keeper(report_id: UUID, step: _Step) -> Callable[[ProviderCall], None]:
     """Apply the recorded reply in the transaction that finalizes the success."""
 
     def keep(call: ProviderCall) -> None:
-        report = FiscalSituationReport.objects.select_for_update().get(pk=report_id)
+        report = FiscalSituationReport.objects.select_for_update(no_key=True).get(
+            pk=report_id
+        )
         if call.request_key != step.key:
             return
         if step.operation == PROTOCOL_OPERATION:
@@ -941,7 +948,7 @@ def request_situation_report(
         ).body
     ).hexdigest()
     with transaction.atomic():
-        locked = ClientCompany.objects.select_for_update(no_key=True).get(pk=client.pk)
+        locked = lock_client(client.pk)
         report = (
             FiscalSituationReport.objects.filter(client_id=locked.pk)
             .exclude(state__in=FINAL_STATES)
@@ -990,7 +997,7 @@ def request_situation_report(
 
 def _locked(report_id: UUID) -> FiscalSituationReport:
     return (
-        FiscalSituationReport.objects.select_for_update(of=("self",))
+        FiscalSituationReport.objects.select_for_update(of=("self",), no_key=True)
         .select_related("client")
         .get(pk=report_id)
     )

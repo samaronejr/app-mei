@@ -63,7 +63,6 @@ from apps.accounts.models import User
 from apps.audit.services import ObjectRef, record_event
 from apps.authz.objects import load_visible_client
 from apps.authz.services import can
-from apps.clients.models import ClientCompany
 from apps.core.flags import tenant_has
 from apps.core.tasks import assert_no_transaction
 from apps.core.tenancy import tenant_context
@@ -74,6 +73,7 @@ from apps.integrations.authority import (
     Problem,
     authority_for,
     authority_subject,
+    lock_client,
     raise_problem,
 )
 from apps.integrations.budget_models import ProviderReservation
@@ -153,6 +153,7 @@ if TYPE_CHECKING:
 
     from django.db.models import QuerySet
 
+    from apps.clients.models import ClientCompany
     from apps.integrations.transport_types import Environment, JSONValue
     from apps.obligations.federal import PaymentRecord
 
@@ -328,7 +329,7 @@ def queue_payment_consultation(
     visible = load_visible_client(actor, client_id)
     _require(actor, visible)
     with transaction.atomic():
-        client = ClientCompany.objects.select_for_update().get(pk=visible.pk)
+        client = lock_client(visible.pk)
         _require(actor, client)
         latest = (
             PaymentQuery.objects.filter(client_id=client.pk)
@@ -369,7 +370,7 @@ def consult_payments(
             _require(actor, client)
         elif not tenant_has(client.tenant_id, FLAG):
             raise PermissionDenied
-        locked = ClientCompany.objects.select_for_update().get(pk=client.pk)
+        locked = lock_client(client.pk)
         query = open_payment_query(locked, window, actor=actor, nonce=nonce)
     return run_payment_query(query.tenant_id, query.pk)
 
@@ -473,7 +474,7 @@ def _release_unused(query: PaymentQuery) -> None:
 
 def _locked(query_id: UUID) -> PaymentQuery:
     return (
-        PaymentQuery.objects.select_for_update(of=("self",))
+        PaymentQuery.objects.select_for_update(of=("self",), no_key=True)
         .select_related("client", "link__connection", "requested_by")
         .get(pk=query_id)
     )
@@ -533,7 +534,7 @@ def _free(runner: UUID) -> Q:
 def _unowned(query_id: UUID, runner: UUID) -> PaymentQuery | None:
     """Lock an active consultation no live runner owns; None means yield."""
     return (
-        PaymentQuery.objects.select_for_update(of=("self",))
+        PaymentQuery.objects.select_for_update(of=("self",), no_key=True)
         .select_related("client", "link__connection", "requested_by")
         .filter(pk=query_id, state__in=ACTIVE_QUERY_STATES)
         .filter(_free(runner))
@@ -565,7 +566,7 @@ def _settling(query_id: UUID, index: int, runner: UUID) -> PaymentQuery | None:
     return (
         _open_page(query_id, index, runner)
         .select_related("requested_by")
-        .select_for_update(of=("self",))
+        .select_for_update(of=("self",), no_key=True)
         .first()
     )
 
@@ -706,7 +707,7 @@ def _still_absent(query: PaymentQuery) -> bool:
     The refusal stays history either way; its work is opened only while that
     same cause holds, so a re-verification since the refusal opens nothing.
     """
-    ClientCompany.objects.select_for_update().get(pk=query.client_id)
+    lock_client(query.client_id)
     return not client_authority(query).usable
 
 
