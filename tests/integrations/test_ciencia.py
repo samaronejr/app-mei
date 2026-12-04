@@ -11,20 +11,31 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from copy import copy
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
 from itertools import count
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 from django.core.files.storage import default_storage
-from django.db import transaction
+from django.db import connection, connections, transaction
 from django.utils import timezone
 
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
-from apps.cycles.models import CycleEvent, ExceptionInternal, InternalNote
+from apps.cycles.effects.manifest import canonicalize
+from apps.cycles.models import (
+    ActionProposal,
+    CycleEvent,
+    ExceptionInternal,
+    InternalNote,
+)
 from apps.cycles.models import Exception as CycleException
+from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.exceptions import transition_exception
 from apps.integrations import call_dispatch, call_protocol, provider_journal
 from apps.integrations.budget_models import ProviderReservation
@@ -35,6 +46,7 @@ from apps.integrations.call_models import (
     ProviderEffectBarrier,
 )
 from apps.integrations.ciencia_models import CienciaRecord
+from apps.integrations.focus import ciencia_recovery
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_lock import (
     CaptureLockLostError,
@@ -47,7 +59,10 @@ from apps.integrations.models import (
     ClientProviderLink,
     ProviderConnection,
 )
+from apps.integrations.transport import ProviderTransport
 from apps.integrations.transport_types import ProviderRequest
+from tests.briefing.provider_fixtures import second_client
+from tests.cycles.cycle_fixtures import PERIOD
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
 from tests.integrations.capture_fixtures import START, key
@@ -62,6 +77,7 @@ from tests.integrations.ciencia_fixtures import (
     outcome,
     provider_state,
     register_ciencia,
+    worker,
 )
 from tests.obligations.fiscal_fixtures import CLIENT
 
@@ -74,7 +90,10 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
     from apps.integrations.call_contracts import CallResult, Claim
+    from apps.integrations.call_dispatch import Dispatch
     from apps.integrations.focus.ciencia_wire import CienciaAdapter
+    from apps.integrations.journal_schema import JournalRecord
+    from apps.integrations.transport_types import ProviderResponse
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -202,24 +221,53 @@ def _entries(world: CienciaWorld) -> tuple[CycleException, list[dict[str, object
     return followups[0], internal.manifestation_documents
 
 
+def _single(world: CienciaWorld) -> tuple[ModuleType, ActionProposal]:
+    world.documents = world.documents[:1]
+    return worker(), world.queued()
+
+
+def _batch(api: ModuleType, world: CienciaWorld, proposal: ActionProposal) -> None:
+    """One worker pass over the batch; a product exception fails here, as a value."""
+    assert outcome(lambda: api.process_batch(world.tenant_id, proposal.pk)) is None
+
+
 def test_registered_keys_own_one_follow_up_and_a_replay_adds_nothing(
-    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The worker POSTs each key once and reads it back (22-11a; ref TC :123-:198)."""
+    api = worker()
     proposal = world.queued()
     calls = world.calls()
-    # Proven in reverse key order; the entries are still kept in key order.
+    # Key 3 is proved first, then the batch; the entries are still kept in key order.
     chave = {row.current_revision_id: row.document_key for row in world.documents}
-    for call in sorted(calls, key=lambda row: chave[row.fiscal_revision_id])[::-1]:
-        world.start(call)
-        world.prove(call)
-    followup, entries = _entries(world)
-    # Every proof again, under a later clock: nothing new is materialized.
-    monkeypatch.setattr(timezone, "now", lambda: START + timedelta(days=1))
-    for call in calls:
-        world.prove(call)
+    third = next(call for call in calls if chave[call.fiscal_revision_id] == key(3))
+    order = (3, 1, 2)
+    _ticking(monkeypatch)
+    replies = tuple(r for i in order for r in (accepted(), provider_state(i)))
+    with FakeFocus(replies) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        alone = outcome(lambda: api.process_registration(world.tenant_id, third.pk))
+        _batch(api, world, proposal)
+        followup, entries = _entries(world)
+        # Every key again, under a later clock: nothing is sent or materialized.
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(days=1))
+        _batch(api, world, proposal)
+    assert alone is None, alone
+    assert [(row.method, row.path.split("?")[0]) for row in fake.requests] == [
+        route
+        for index in order
+        for route in (
+            ("POST", f"/v2/nfes_recebidas/{key(index)}/manifesto"),
+            ("GET", f"/v2/nfes_recebidas/{key(index)}"),
+        )
+    ]
+    posts = [json.loads(row.body) for row in fake.requests if row.method == "POST"]
+    assert posts == [{"tipo": "ciencia"}] * 3
     replayed, replayed_entries = _entries(world)
     assert (replayed.pk, replayed.version) == (followup.pk, followup.version)
     assert replayed_entries == entries
+    journal = provider_journal.read(world.tenant_id)
+    reads = {str(row.pk): row.finalized_at for row in world.calls(operation="FC-CIE-R")}
     with tenant_context(world.tenant_id):
         records = {
             str(record.call_id): record
@@ -227,23 +275,23 @@ def test_registered_keys_own_one_follow_up_and_a_replay_adds_nothing(
         }
         internal = ExceptionInternal.objects.get(exception=followup)
         events = list(CycleEvent.objects.filter(type="ciencia_registrada"))
+        barriers = list(
+            ProviderEffectBarrier.objects.values_list("call_id", "business_effect_key")
+        )
     keyed = {record.document_key: record for record in records.values()}
     assert followup.subject_ref == proposal.pk
     assert followup.owner_id == world.graph.engagement.responsible_id
     assert followup.client_visible is False
-    assert (followup.due_on, followup.review_on) == (
-        date(2026, 12, 14),
-        date(2026, 9, 20),
-    )
+    assert (followup.due_on, followup.review_on) == (date(2026, 12, 15), None)
     assert entries == [
         {
             "record_id": str(keyed[key(index)].pk),
             "chave": key(index),
-            "authorized_on": None,
-            "basis_date": "2026-09-15",
-            "deadline_basis": "issue_date",
-            "deadline": "2026-12-14",
-            "general_deadline": "2026-12-14",
+            "authorized_on": "2026-09-16",
+            "basis_date": "2026-09-16",
+            "deadline_basis": "authorization",
+            "deadline": "2026-12-15",
+            "general_deadline": "2026-12-15",
             "deadline_rule": "general_90_days",
             "resolution": None,
             "resolved_by": None,
@@ -253,7 +301,19 @@ def test_registered_keys_own_one_follow_up_and_a_replay_adds_nothing(
     ]
     assert internal.evidence_refs == sorted(records)
     assert {row.cycle_exception_id for row in records.values()} == {followup.pk}
-    assert {row.confirmed_at for row in records.values()} == {START}
+    for call in world.calls():  # one start and one result; the write's own proof
+        record = records[str(call.pk)]
+        receipts = [row.result for row in journal if row.call_id == call.pk]
+        assert sorted((row and row.state for row in receipts), key=str) == [
+            None,
+            CallState.SUCCESS,
+        ]
+        assert (call.state, call.attempts) == (CallState.SUCCESS, 1)
+        assert (record.confirmed_at, record.verified_at) == (
+            call.finalized_at,
+            reads[str(record.read_call_id)],
+        )
+    assert sorted(barriers) == sorted((c.pk, c.business_effect_key) for c in calls)
     assert len(events) == 3
     for event in events:
         record = records[event.payload["call_id"]]
@@ -268,6 +328,80 @@ def test_registered_keys_own_one_follow_up_and_a_replay_adds_nothing(
             "record_id": str(record.pk),
             "recovered": False,
         }
+
+
+@pytest.mark.parametrize("first", ["proof", "read"])
+def test_a_proof_after_a_crash_keeps_the_first_confirmation_time(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+) -> None:
+    """The POST registered, then the worker crashed before its proof (KR-2, KR-1).
+
+    A later pass proves the key at its write's own finalization; when the exact
+    GET confirmed it first, the read's time stays.
+    """
+    api, proposal = _single(world)
+
+    def crash(*_: object) -> None:
+        message = "simulated_after_finalize"
+        raise RuntimeError(message)
+
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with monkeypatch.context() as crashed:
+            crashed.setattr(api, "keep_registered", crash)
+            refused = outcome(lambda: api.process_batch(world.tenant_id, proposal.pk))
+        (call,) = world.calls()
+        assert (call.state, _record(call).confirmed_at) == (CallState.SUCCESS, None)
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(days=1))
+        if first == "read":
+            assert world.reconcile(call) is True
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(days=2))
+        _batch(api, world, proposal)
+    assert isinstance(refused, RuntimeError), refused
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    (read,) = world.calls(operation="FC-CIE-R")
+    record = _record(call)
+    confirmed = read.finalized_at if first == "read" else call.finalized_at
+    assert (record.confirmed_at, record.verified_at) == (confirmed, read.finalized_at)
+    assert (call.finalized_at, read.finalized_at) == (
+        START,
+        START + timedelta(days=2 if first == "proof" else 1),
+    )
+    assert _due(world) == [date(2026, 12, 15)]
+
+
+def test_a_record_naming_another_clients_cycle_opens_no_duty_there(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stored edit names another client's open cycle before the proof (MZ-3)."""
+    api, proposal = _single(world)
+    other = second_client(world.graph)
+    with tenant_context(world.tenant_id):
+        foreign = open_cycle(
+            world.graph.actor,
+            other.engagement.pk,
+            PERIOD,
+            other.definition.pk,
+            idempotency_key="ciencia-another-clients-cycle",
+        ).id
+    keep = api.keep_registered
+
+    def moved(tenant_id: UUID, call_id: UUID) -> None:
+        with tenant_context(tenant_id):
+            CienciaRecord.objects.update(cycle_ref=foreign)
+        keep(tenant_id, call_id)
+
+    monkeypatch.setattr(api, "keep_registered", moved)
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+    record = _record(world.calls()[0])
+    assert (record.cycle_exception_id, record.issue_id is not None) == (None, True)
+    with tenant_context(world.tenant_id):
+        assert not CycleException.objects.filter(cycle_id=foreign).exists()
 
 
 def test_missing_authorization_date_uses_the_conservative_issue_date_and_owned_review(
@@ -1050,3 +1184,339 @@ def test_a_read_that_crashed_after_its_start_is_never_trusted_and_read_anew(
         (_read_key(call, 2), CallState.SUCCESS),
     ]
     assert world.calls()[0].state == CallState.RECONCILED
+
+
+# 22-11a: the single-POST worker (ref TC :266-:490), every pass's outcome captured.
+
+
+def test_permanent_barrier_refuses_a_second_request_identity_for_the_same_key(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    api, proposal = _single(world)
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+        original = world.calls()[0]
+        duplicate = copy(original)
+        duplicate.pk = uuid4()
+        duplicate.request_key = sha256(
+            b"another-delivery-of-the-same-ciencia"
+        ).hexdigest()
+        duplicate.state = CallState.QUEUED
+        duplicate.version = 1
+        duplicate.fence = 0
+        duplicate.lease_owner = None
+        duplicate.lease_until = None
+        duplicate.attempts = 0
+        duplicate.dispatch_started_at = None
+        duplicate.finalized_at = None
+        duplicate.x_request_tag = None
+        duplicate.http_status = None
+        duplicate.provider_code = ""
+        duplicate.response_digest = ""
+        duplicate.tariff_revision = ""
+        duplicate.settled_microbrl = None
+        with tenant_context(world.tenant_id):
+            duplicate.save(force_insert=True)
+        second = outcome(
+            lambda: api.process_registration(world.tenant_id, duplicate.pk)
+        )
+    assert second is None, second
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    with tenant_context(world.tenant_id):
+        assert (
+            ProviderEffectBarrier.objects.filter(
+                business_effect_key=original.business_effect_key
+            ).count()
+            == 1
+        )
+        assert ProviderCall.objects.get(pk=duplicate.pk).state == CallState.UNCERTAIN
+
+
+def _process_in_thread(api: ModuleType, tenant_id: UUID, proposal_id: UUID) -> None:
+    try:
+        api.process_batch(tenant_id, proposal_id)
+    finally:
+        connections.close_all()
+
+
+def test_another_approved_batch_for_the_same_key_hits_the_permanent_barrier(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, proposal = _single(world)
+    expected_effect = sha256(
+        canonicalize(
+            [
+                str(world.tenant_id),
+                str(world.capture.link.client_id),
+                world.documents[0].environment,
+                "ciencia",
+                world.documents[0].document_key,
+            ]
+        )
+    ).hexdigest()
+    validate_target = ciencia_recovery._validate_target
+    observed: list[str] = []
+
+    def observe_barrier(data: dict[str, object], receipt: JournalRecord) -> None:
+        if receipt.operation == "FC-CIE":
+            with tenant_context(receipt.tenant_id):
+                barrier = ProviderEffectBarrier.objects.get(call_id=receipt.call_id)
+                assert barrier.business_effect_key == expected_effect
+                assert barrier.request_digest == receipt.request_digest
+                observed.append(barrier.business_effect_key)
+        validate_target(data, receipt)
+
+    monkeypatch.setattr(ciencia_recovery, "_validate_target", observe_barrier)
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+        assert observed == [expected_effect]
+        second = world.queued(occurrence=2)
+        calls = world.calls()
+        assert len(calls) == 2
+        assert calls[0].business_effect_key == calls[1].business_effect_key
+        _batch(api, world, second)
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    assert world.calls()[1].state == CallState.UNCERTAIN
+    with tenant_context(world.tenant_id):
+        assert ProviderEffectBarrier.objects.count() == 1
+
+
+def test_concurrent_workers_meet_at_the_held_post_and_send_only_once(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    api, proposal = _single(world)
+    first = accepted()
+    held = Reply(status=first.status, body=first.body, held=True)
+    with (
+        FakeFocus((held, provider_state())) as fake,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        future = executor.submit(_process_in_thread, api, world.tenant_id, proposal.pk)
+        try:
+            assert fake.received.wait(5), "The first worker must reach the POST seam."
+            assert fake.requests[0].method == "POST"
+            _batch(api, world, proposal)
+            assert len(fake.requests) == 1
+        finally:
+            fake.release.set()
+        future.result(timeout=15)
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    assert world.calls()[0].attempts == 1
+
+
+def test_revision_changed_at_dispatch_invalidates_without_opening_the_socket(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api, proposal = _single(world)
+    begin = call_protocol.begin_io
+    changed: list[bool] = []
+
+    def change_before_start(ticket: Claim) -> Dispatch:
+        if not changed:
+            changed.append(True)
+            world.ingest_summary(total="1900.25")
+        return begin(ticket)
+
+    monkeypatch.setattr(call_protocol, "begin_io", change_before_start)
+    with FakeFocus(()) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+    assert changed == [True]
+    assert fake.requests == []
+    assert world.calls()[0].state == CallState.CANCELLED
+    with tenant_context(world.tenant_id):
+        assert ActionProposal.objects.get(pk=proposal.pk).state == "invalidada"
+        assert not ProviderEffectBarrier.objects.exists()
+
+
+def test_expired_queued_approval_does_not_start_a_provider_attempt(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, proposal = _single(world)
+    monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=72))
+    with FakeFocus(()) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+    assert fake.requests == []
+    token = company_token(world.capture.link)
+    assert token is not None  # revalidated before any shared quota was taken
+    assert all(SharedTokenRateLimiter().acquire(token) for _ in range(60))
+    assert world.calls()[0].attempts == 0
+    assert world.calls()[0].state == CallState.CANCELLED
+    with tenant_context(world.tenant_id):
+        assert ActionProposal.objects.get(pk=proposal.pk).state == "invalidada"
+        assert not ProviderEffectBarrier.objects.exists()
+
+
+def test_shared_quota_refuses_before_a_permanent_barrier_and_resumes_unsent_work(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, proposal = _single(world)
+    token = company_token(world.capture.link)
+    assert token is not None
+    limiter = SharedTokenRateLimiter()
+    assert all(limiter.acquire(token) for _ in range(60))
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+        assert fake.requests == []
+        call = world.calls()[0]
+        assert call.state == CallState.QUEUED
+        assert call.attempts == 0
+        with tenant_context(world.tenant_id):
+            assert not ProviderEffectBarrier.objects.exists()
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(seconds=61))
+        _batch(api, world, proposal)
+    assert [request.method for request in fake.requests] == ["POST", "GET"]
+    assert world.calls()[0].pk == call.pk
+    assert world.calls()[0].attempts == 1
+
+
+def test_every_provider_send_occurs_after_the_database_transaction_commits(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api, proposal = _single(world)
+    send = ProviderTransport.send
+    sent: list[bool] = []
+
+    def assert_outside(
+        transport: ProviderTransport, operation: str, request: ProviderRequest
+    ) -> ProviderResponse:
+        assert not connection.in_atomic_block
+        sent.append(True)
+        return send(transport, operation, request)
+
+    monkeypatch.setattr(ProviderTransport, "send", assert_outside)
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+    assert sent == [True, True]
+
+
+def test_http_success_without_a_registered_event_is_not_a_success(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    api, proposal = _single(world)
+    rejected = Reply(body=b'{"status":"erro","status_sefaz":"596","tipo":"ciencia"}')
+    with FakeFocus((rejected,)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+    assert [request.method for request in fake.requests] == ["POST"]
+    assert world.calls()[0].state == CallState.FAILED
+    with tenant_context(world.tenant_id):
+        assert not CycleEvent.objects.filter(type="ciencia_registrada").exists()
+
+
+# The worker's own guards (22-11a): each refusal is a value, and nothing is sent.
+WORKER_GUARDS: dict[str, tuple[str, type[RuntimeError] | None]] = {
+    "batch-in-transaction": ("batch", RuntimeError),
+    "key-in-transaction": ("key", RuntimeError),
+    "no-batch-in-transaction": ("none", RuntimeError),
+    "no-token": ("batch", None),
+    "token-held": ("batch", None),
+}
+
+
+@pytest.mark.parametrize("guard", list(WORKER_GUARDS))
+def test_the_worker_settles_its_preconditions_without_any_io(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    guard: str,
+) -> None:
+    """An open transaction refuses before any write, even the cancellation of a
+    lapsed approval; no company token, or one held elsewhere, leaves the key queued."""
+    api, proposal = _single(world)
+    (call,) = world.calls()
+    entry, refusal = WORKER_GUARDS[guard]
+    token = company_token(world.capture.link)
+    assert token is not None
+    if refusal is not None:
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=72))
+    if guard == "no-token":
+        monkeypatch.setattr(api, "company_token", lambda _link: None)
+    commands: dict[str, Callable[[], object]] = {
+        "batch": lambda: api.process_batch(world.tenant_id, proposal.pk),
+        "key": lambda: api.process_registration(world.tenant_id, call.pk),
+        "none": lambda: api.process_batch(world.tenant_id, uuid4()),
+    }
+    held = token_guard(token) if guard == "token-held" else nullcontext()
+    atomic = transaction.atomic() if refusal is not None else nullcontext()
+    with FakeFocus((accepted(), provider_state())) as fake, held, atomic:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        result = outcome(commands[entry])
+    assert type(result) is (refusal or type(None)), result
+    assert fake.requests == []
+    assert [(row.state, row.attempts) for row in world.calls()] == [
+        (CallState.QUEUED, 0)
+    ]
+
+
+@pytest.mark.parametrize("seam", ["claim-held", "lease-lost", "crashed"])
+def test_a_pass_that_loses_its_claim_sends_nothing_and_a_crashed_one_resumes(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    seam: str,
+) -> None:
+    """Between the reservation and the start: another worker's claim, or a lease
+    quarantined before its start, sends nothing, and the next pass leaves the key
+    uncertain; a pass that crashed after its reservation is resumed, with one POST."""
+    api, proposal = _single(world)
+    claim, perform = call_protocol.claim, call_protocol.perform
+
+    def raced(tenant_id: UUID, call_id: UUID) -> Claim | None:
+        if seam == "crashed":
+            message = "simulated_after_reserve"
+            raise RuntimeError(message)
+        assert claim(tenant_id, call_id) is not None  # another worker's lease
+        return claim(tenant_id, call_id)
+
+    def lapsed(ticket: Claim, adapter: CienciaAdapter) -> CallResult:
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
+        assert claim(ticket.tenant_id, ticket.call_id) is None  # quarantined
+        return perform(ticket, adapter)
+
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with monkeypatch.context() as seams:
+            if seam == "lease-lost":
+                seams.setattr(call_protocol, "perform", lapsed)
+            else:
+                seams.setattr(call_protocol, "claim", raced)
+            first = outcome(lambda: api.process_batch(world.tenant_id, proposal.pk))
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=2))
+        _batch(api, world, proposal)  # the next pass, once every lease lapsed
+    crashed = seam == "crashed"
+    assert type(first) is (RuntimeError if crashed else type(None)), first
+    assert [request.method for request in fake.requests] == ["POST", "GET"] * crashed
+    state = CallState.SUCCESS if crashed else CallState.UNCERTAIN
+    assert [(row.state, row.attempts) for row in world.calls()] == [(state, crashed)]
+
+
+def test_a_batch_runs_only_its_own_queued_keys(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    api = worker()
+    documents = world.documents
+    world.documents = documents[:1]
+    proposal = world.queued()
+    world.documents = documents[1:2]
+    world.queued(occurrence=2)
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        _batch(api, world, proposal)
+    assert [(row.method, row.path.split("?")[0]) for row in fake.requests] == [
+        ("POST", f"/v2/nfes_recebidas/{key(1)}/manifesto"),
+        ("GET", f"/v2/nfes_recebidas/{key(1)}"),
+    ]
+    assert [row.state for row in world.calls()] == [CallState.SUCCESS, CallState.QUEUED]

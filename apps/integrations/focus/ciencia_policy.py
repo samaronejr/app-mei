@@ -10,11 +10,14 @@ from django.utils import timezone
 from apps.cycles.models import ActionExecution
 from apps.cycles.services.approvals import revalidate
 from apps.integrations.authority import authority_for
+from apps.integrations.budget import BudgetPolicy
 from apps.integrations.budget_settlement import release
+from apps.integrations.call_contracts import Operation, register_operation
 from apps.integrations.call_models import CallState, ProviderCall, ProviderEffectBarrier
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest
+from apps.integrations.focus.ciencia_recovery import before_io, recover
 from apps.integrations.transport_types import ProviderRequest
 from apps.obligations.fiscal_dates import CienciaDates
 
@@ -137,4 +140,35 @@ def read_authority(call: ProviderCall) -> bool:
             call=original,
             business_effect_key=original.business_effect_key,
         ).exists()
+    )
+
+
+def register() -> None:
+    """Register one irreversible write and its separately journaled state read."""
+    register_operation(
+        Operation(
+            "FC-CIE",
+            "focus",
+            "v1",
+            "registration",
+            "document_capture",
+            "incluido_no_plano",
+            BudgetPolicy(write_authority),
+            decision_lock=decision_lock,
+            before_io=before_io,
+            recover=recover,
+        )
+    )
+    register_operation(
+        Operation(
+            "FC-CIE-R",
+            "focus",
+            "v1",
+            "read",
+            "document_capture",
+            "incluido_no_plano",
+            BudgetPolicy(read_authority),
+            before_io=before_io,
+            recover=recover,
+        )
     )

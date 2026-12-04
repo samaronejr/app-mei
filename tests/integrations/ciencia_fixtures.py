@@ -115,6 +115,15 @@ def ciencia_api() -> ModuleType:
     return import_module(name)
 
 
+def worker() -> ModuleType:
+    """The worker, resolved at call time: a parent fails on this assertion."""
+    api = ciencia_api()
+    assert hasattr(api, "process_batch"), (
+        "AXRM-022 22-11 must deliver the single-POST Ciencia worker."
+    )
+    return api
+
+
 def resolution() -> ModuleType:
     """The 22-09a commands, resolved at call time: a parent fails on an assertion."""
     assert find_spec(RESOLUTION) is not None, (
@@ -147,10 +156,11 @@ def register_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
 def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
     """Install FC-CIE's complete policy and its exact read, for this one test.
 
-    Production registers nothing until 22-14; at 22-11 this gives way to the shipped
-    `register()`. Resolved at call time: a parent without a policy installs nothing,
-    and its protocol refuses the unregistered operation on its own; one without
-    `recover` (22-10c) installs both operations without it, and replays nothing.
+    Production registers nothing until 22-14; 22-11a pins the shipped `register()`
+    equal to this, on a copied registry. Resolved at call time: a parent without a
+    policy installs nothing, and its protocol refuses the unregistered operation on
+    its own; one without `recover` (22-10c) installs both operations without it, and
+    replays nothing.
     """
     if find_spec("apps.integrations.focus.ciencia_policy") is None:
         return
@@ -241,6 +251,7 @@ class CienciaWorld:
         documents: tuple[FiscalDocument, ...] | None = None,
         expires_at: datetime | None = None,
         not_before: datetime | None = None,
+        occurrence: int = 1,
     ) -> object:
         """Propose exactly the selected keys and the Focus link: a row or a refusal."""
         selected = self.documents if documents is None else documents
@@ -250,6 +261,7 @@ class CienciaWorld:
                 ProposalInput(
                     action_kind=manifestation_kind(),
                     step_key="ciencia",
+                    occurrence=occurrence,
                     fiscal_document_ids=tuple(row.pk for row in selected),
                     provider_link_id=self.capture.link.pk,
                 ),
@@ -271,15 +283,21 @@ class CienciaWorld:
         actor: User | None = None,
         documents: tuple[FiscalDocument, ...] | None = None,
         expires_at: datetime | None = None,
+        occurrence: int = 1,
     ) -> ActionProposal:
         """The frozen batch; a refusal fails here, on this assertion."""
-        result = self.attempt(actor=actor, documents=documents, expires_at=expires_at)
+        result = self.attempt(
+            actor=actor,
+            documents=documents,
+            expires_at=expires_at,
+            occurrence=occurrence,
+        )
         assert isinstance(result, ActionProposal), result
         return result
 
-    def approved(self) -> ActionProposal:
+    def approved(self, *, occurrence: int = 1) -> ActionProposal:
         """The owner approves the assigned accountant's exact finite batch."""
-        proposal = self.proposal()
+        proposal = self.proposal(occurrence=occurrence)
         with tenant_context(self.tenant_id):
             result = outcome(
                 lambda: approve(
@@ -290,9 +308,9 @@ class CienciaWorld:
         assert result.executable, result.reasons
         return result.proposal
 
-    def queued(self) -> ActionProposal:
+    def queued(self, *, occurrence: int = 1) -> ActionProposal:
         """Queue the approved batch through the real executor; a refusal fails here."""
-        proposal = self.approved()
+        proposal = self.approved(occurrence=occurrence)
         with tenant_context(self.tenant_id):
             result = outcome(
                 lambda: execute(
