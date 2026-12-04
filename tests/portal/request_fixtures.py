@@ -58,11 +58,11 @@ class PortalSetup:
         browser.cookies[cookie["name"]] = cookie["value"]
         return browser
 
-    def firm(self, user: User | None = None) -> Client:
-        """A firm-host session for the owner (or `user`)."""
+    def firm(self, user: User | None = None, *, enforce_csrf: bool = False) -> Client:
+        """A firm-host session for the owner (or `user`), checking CSRF if asked."""
         account = user or self.graph.actor
         host = f"{self.graph.tenant.slug}.localhost"
-        browser = Client(SERVER_NAME=host)
+        browser = Client(SERVER_NAME=host, enforce_csrf_checks=enforce_csrf)
         cookie = mfa_session_cookie(account, f"http://{host}/")
         browser.cookies[cookie["name"]] = cookie["value"]
         return browser
