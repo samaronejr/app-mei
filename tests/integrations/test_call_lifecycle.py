@@ -469,13 +469,13 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"B", "C", "D-ii-2", "E", "F", "G"})
+LATER: Final = frozenset({"B", "C", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "receipt"): test_a_receipt_refused_after_its_401_survives_the_replay,
     ("restore", "guide"): test_a_guide_finished_after_its_401_survives_the_replay,
     ("restore", "termo"): test_a_termo_refused_after_its_401_survives_the_replay,
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
-    **order.CELLS,  # D-ii-1: the guide's client (K6), SITFIS's reports (K7)
+    **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
     ("lease-expiry", "termo"): "C",  # C6 (i)
     **{("renewal-401", c): "N/A: only SP-TERMO renews a termo" for c in CLIENTS},
     **{("termo-uncertain-item", c): "N/A: a firm submission's item" for c in CLIENTS},
