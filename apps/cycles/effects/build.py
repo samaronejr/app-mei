@@ -1,6 +1,7 @@
 """Load selected live facts under their real writers' transaction fences."""
 
 import hashlib
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -38,6 +39,7 @@ from apps.cycles.evidence import PORTAL_SERVABLE_STATES, ReviewDecision
 from apps.cycles.models import (
     ActionProposal,
     ClientPublication,
+    CycleEvent,
     DocumentIntake,
     EvidenceLink,
     EvidenceRequest,
@@ -253,20 +255,36 @@ def _fiscal_documents(
 
     A new batch must be inside every key's window and expires within 72 hours and with
     its latest window; a rebuild keeps the frozen expiry, whose passing invalidates it.
+    A rebuild keeps a member this batch registered pinned once its full document
+    replaces the summary, and revalidates every remaining exact selection.
     """
     result: list[FiscalDocumentEffect] = []
     details: list[JSONValue] = []
+    frozen_documents: dict[str, FiscalDocumentEffect] = {}
+    frozen_details: dict[str, dict[str, JSONValue]] = {}
+    registered: set[str] = set()
     admission_ends: list[datetime] = []
     proposing = not proposal.manifest_bytes
+    if not proposing:
+        frozen = json.loads(bytes(proposal.manifest_bytes))
+        frozen_documents = {row["chave"]: row for row in frozen["documents"]}
+        frozen_details = {
+            row["chave"]: row for row in frozen["payload"]["document_details"]
+        }
+        registered = {
+            str(pk)
+            for pk in CycleEvent.objects.filter(
+                cycle=cycle,
+                type="ciencia_registrada",
+                payload__proposal_id=str(proposal.pk),
+            ).values_list("aggregate_id", flat=True)
+        }
     for document in sources.fiscal_documents:
         revision = document.current_revision
-        dates = CienciaDates.from_document(document)
         if (
             revision is None
-            or dates is None
             or document.family != "nfe"
             or document.client_role != "destinatario"
-            or not document.summary_only
             or document.source != "captura"
             or document.provider != "focus"
             or document.environment != binding.environment
@@ -277,6 +295,23 @@ def _fiscal_documents(
             or not document.document_key.isascii()
             or not document.document_key.isalnum()
         ):
+            code = "fiscal_document_ineligible"
+            raise BuildError(code)
+        if not document.summary_only:
+            pinned = frozen_documents.get(document.document_key)
+            if (
+                pinned is None
+                or pinned["fiscal_revision_id"] not in registered
+                or revision.source_namespace != "focus:nfe_recebidas"
+                or document.role_verification != "confirmed"
+            ):
+                code = "fiscal_document_ineligible"
+                raise BuildError(code)
+            result.append(pinned)
+            details.append(frozen_details[document.document_key])
+            continue
+        dates = CienciaDates.from_document(document)
+        if dates is None:
             code = "fiscal_document_ineligible"
             raise BuildError(code)
         if proposing and now >= dates.admission_end:

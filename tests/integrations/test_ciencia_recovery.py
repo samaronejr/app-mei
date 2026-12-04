@@ -766,12 +766,19 @@ def test_a_registered_write_is_recreated_from_its_own_receipt_first(
             record.save(update_fields=["authorized_on", "annex_ii"])
         return record
 
+    def stopped(*_: object) -> bool:
+        message = "simulated_before_read"
+        raise RuntimeError(message)
+
+    api = worker()
     replies = (accepted(), provider_state()) if read else (accepted(),)
     with FakeFocus(replies) as fake, monkeypatch.context() as seam:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
         seam.setattr(ciencia_recovery, "_prepare", known)
-        assert getattr(world.post(call), "state", None) == CallState.SUCCESS
-        assert not read or world.reconcile(call) is True
+        if not read:  # the worker stops after its proof, before its own read-back
+            seam.setattr(api, "_reconcile", stopped)
+        result = outcome(lambda: api.process_registration(world.tenant_id, call.pk))
+    assert (result is None, world.calls()[0].state) == (read, CallState.SUCCESS), result
     before = _record(world)
     (receipt,) = [
         row
