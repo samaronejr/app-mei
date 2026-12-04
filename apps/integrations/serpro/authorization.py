@@ -40,7 +40,6 @@ from apps.integrations.serpro.adapter import (
 )
 from apps.integrations.serpro.broker_handoff import store_procurador
 from apps.integrations.serpro.denials import DenialCause
-from apps.integrations.serpro.models import ACTIVE_STATES, FirmIntegrationIssue
 from apps.integrations.serpro.reauthentication import definitive_401
 from apps.integrations.serpro.registration import (
     MANAGE,
@@ -52,7 +51,11 @@ from apps.integrations.serpro.termo import (
     read_signed_termo,
     stored_termo,
 )
-from apps.integrations.serpro.work import PROC_MISSING, own_firm_condition
+from apps.integrations.serpro.work import (
+    PROC_MISSING,
+    own_firm_condition,
+    resolve_termo_issues,
+)
 from apps.integrations.services import STALE_MESSAGE, IntegrationConflictError
 from apps.integrations.transport import ProviderTransport
 from apps.integrations.transport_types import Environment, JSONValue, TransportFailure
@@ -200,8 +203,12 @@ def submit_termo(
     # A success without one is left `enviado` for the daily sweep to own.
     token = adapter.termo
     if result.state != CallState.SUCCESS or token is None:
-        # A complete authentication rejection says nothing about the signed termo.
-        if definitive_401(result):
+        # Neither a complete authentication rejection nor a 401 whose encoding
+        # the transport refused decides the termo. Only a complete first 401 can retry.
+        if definitive_401(result) or (
+            result.http_status == HTTPStatus.UNAUTHORIZED
+            and result.provider_code == "codificacao_nao_permitida"
+        ):
             return result
         # Among 403s only a termo-owned code records a refusal outcome (A6).
         if (
@@ -249,21 +256,7 @@ def submit_termo(
             obj=ObjectRef("FirmAuthorization", str(accepted.pk)),
             metadata={"submission": str(row.pk)},
         )
-        for issue in FirmIntegrationIssue.objects.select_for_update().filter(
-            connection_id=submission.connection_id,
-            reason=PROC_MISSING,
-            state__in=ACTIVE_STATES,
-        ):
-            issue.state = "resolvida"
-            issue.version += 1
-            issue.updated_at = timezone.now()
-            issue.save()
-            record_event(
-                action="integrations.firm_issue_resolved",
-                tenant_id=tenant_id,
-                obj=ObjectRef("FirmIntegrationIssue", str(issue.pk)),
-                metadata={"authorization": str(accepted.pk)},
-            )
+        resolve_termo_issues(submission.connection_id, accepted)
     if prepared.environment == "producao":
         store_procurador(submission.parties.firm, token)
     return result
