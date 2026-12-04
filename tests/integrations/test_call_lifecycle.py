@@ -1,4 +1,4 @@
-"""45-call-lifecycle Parts A and B: replay never rewrites a finished call (AXRM-045).
+"""45-call-lifecycle witnesses for Parts A to C-1 (AXRM-045).
 
 Witnesses drive real callers past a complete first 401 and its refused or answered
 retry, replay the journal (review :882) and end with `assert_call_invariants`; its
@@ -7,7 +7,9 @@ self-test and the caller x cut table follow (:666, :667, :720; :1988, F-2). B-1
 403's dispatch (C2), and a SITFIS retry vetoed before its first byte survives the
 replay of its first 401 (the unopened replay edge, :2420). B-2 (:3506, :3643): a
 worker dying at a second 401, or at the termo's result, leaves it owned where it was
-finalized or restored (C3, :2270), and a late 403 is owned by its cause (C4).
+finalized or restored (C3, :2270), and a late 403 is owned by its cause (C4). C-1
+(:3801): a definitive 401 is neither a termo outcome nor unknown work (C5), and
+the live 019 has no second issue opener after finalization (O1).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from django.utils import timezone
 
 from apps.audit.models import Event
 from apps.core.tenancy import tenant_context
+from apps.cycles.tasks import open_exceptions_for_tenant
 from apps.integrations import call_dispatch, call_protocol, firm_calls, provider_replay
 from apps.integrations.authority import head_record, revoke_authority
 from apps.integrations.budget_models import ProviderBudget
@@ -44,6 +47,7 @@ from apps.integrations.operator_alerts import (
     serpro_held,
 )
 from apps.integrations.platform_models import OperatorAlert, SerproPlatformHold
+from apps.integrations.serpro import authorization as termo_writer
 from apps.integrations.serpro import payments, pgmei, reauthentication, sitfis_tasks
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
 from apps.integrations.serpro.denials import DenialCause
@@ -52,7 +56,8 @@ from apps.integrations.serpro.models import (
     FirmIntegrationIssue,
     PaymentQuery,
 )
-from apps.integrations.serpro.work import PROC_MISSING
+from apps.integrations.serpro.termo_state import termo_head, termo_in_force
+from apps.integrations.serpro.work import PROC_MISSING, UNCERTAIN, firm_block
 from apps.obligations.models import FederalPayment, FiscalSituationReport
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
@@ -77,7 +82,7 @@ if TYPE_CHECKING:
 
     from apps.integrations.call_contracts import CallResult, Claim
     from apps.integrations.call_dispatch import Adapter, Dispatch
-    from apps.integrations.firm_calls import FirmDispatch
+    from apps.integrations.firm_calls import FirmClaim, FirmDispatch
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["clock", "guide_world", "report_world", "world"]
@@ -95,6 +100,7 @@ NOT_OBTAINED: Final = "exception:guia_das_nao_obtida:aberta"
 AUTH_FAILED: Final = "exception:autenticacao_serpro_recusada:aberta"
 DENIED: Final = pagtoweb_support.denied(code="AcessoNegado-ICGERENCIADOR-033")
 FIRM_ISSUE: Final = "firm-issue:autorizacao_procurador_ausente:aberta"
+FIRM_AUTH_FAILED: Final = "autenticacao_serpro_recusada"
 # One 403 per owner (A6): the client's procuracao, the firm's termo, the platform.
 CLIENT_403: Final = "AcessoNegado-ICGERENCIADOR-022"
 TERMO_403: Final = "AcessoNegado-ICGERENCIADOR-019"
@@ -982,18 +988,319 @@ def test_a_late_403_is_owned_by_its_cause(
     )
 
 
+def _termo_outcomes(call: FirmProviderCall) -> list[str]:
+    sent = call.authorization
+    return list(
+        FirmAuthorization.objects.filter(
+            signed_document_id=sent.signed_document_id, submitted_at=sent.submitted_at
+        )
+        .order_by("created_at", "pk")
+        .values_list("status", flat=True)
+    )
+
+
+def _firm_slots(snap: Snapshot, call_id: UUID) -> list[tuple[int, str, int]]:
+    return sorted(
+        (s["attempt_number"], s["state"], s["microbrl"])
+        for s in snap.slots
+        if s["call_id"] == call_id
+    )
+
+
+def _one_firm_issue(
+    world: World, call_id: UUID, reason: str, state: str = "aberta"
+) -> UUID:
+    issues = list(FirmIntegrationIssue.objects.all())
+    assert [
+        (i.connection_id, i.reason, i.state, i.owner_id, i.call_id, i.evidence_refs)
+        for i in issues
+    ] == [
+        (
+            world.termo.connection.pk,
+            reason,
+            state,
+            world.termo.actor.pk,
+            call_id,
+            [str(call_id)],
+        )
+    ]
+    [issue] = issues
+    assert (
+        Event.objects.filter(
+            action="integrations.firm_issue_opened", object_id=str(issue.pk)
+        ).count()
+        == 1
+    )
+    return issue.pk
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["twice", "then-accepted"])
+def test_a_renewal_401_does_not_refuse_the_termo(
+    world: World, monkeypatch: pytest.MonkeyPatch, accepted: bool
+) -> None:
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    with tenant_context(tenant):
+        prior = termo_head(connection)
+        assert prior is not None
+        assert termo_in_force(connection, timezone.localdate())
+    recorder, submit = _termo(world, monkeypatch, TWICE[0])
+    world.script(pagtoweb_support.termo_reply() if accepted else TWICE[1])
+
+    end = CallState.SUCCESS if accepted else CallState.FAILED
+    assert recorder.run("submit", submit) == end
+    final = recorder.trace[-1]
+    target = final.target
+    assert target is not None
+    http, code = (200, "serpro_http_200") if accepted else (401, "serpro_401")
+    assert _observed(final) == [FIRST_401, (2, "result", end, http, code)]
+    assert _firm_slots(final, target) == [(1, "released", 0), (2, "released", 0)]
+    assert len(world.sent("/Apoiar")) == 2
+    with tenant_context(tenant):
+        call = FirmProviderCall.objects.get(pk=target)
+        head = termo_head(connection)
+        assert head is not None
+        if accepted:
+            assert head.submitted_at == call.authorization.submitted_at
+            assert _termo_outcomes(call) == ["enviado", "aceito"]
+        else:
+            assert head == prior
+            assert _termo_outcomes(call) == ["enviado"]
+        assert termo_in_force(connection, timezone.localdate())
+        owned = None if accepted else _one_firm_issue(world, call.pk, FIRM_AUTH_FAILED)
+    for _ in range(2):
+        open_exceptions_for_tenant(tenant)
+        with tenant_context(tenant):
+            if owned is None:
+                assert not FirmIntegrationIssue.objects.exists()
+            else:
+                assert _one_firm_issue(world, target, FIRM_AUTH_FAILED) == owned
+            assert termo_head(connection) == head
+    recorder.settle()
+    work = (
+        frozenset()
+        if accepted
+        else frozenset({f"firm-issue:{FIRM_AUTH_FAILED}:aberta"})
+    )
+    assert_call_invariants(
+        recorder.trace, passes=[("returned", end)], sends=2, owned=work
+    )
+
+
+def test_a_401_header_alone_does_not_skip_the_failed_termo_outcome(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The transport refuses the encoding, not a verified complete 401.
+    invalid = Reply(status=401, headers=(("Content-Encoding", "gzip"),))
+    recorder, submit = _termo(world, monkeypatch, invalid)
+    assert recorder.run("submit", submit) == CallState.FAILED
+    recorder.settle()
+    assert _observed(recorder.trace[-1]) == [
+        (1, "result", CallState.FAILED, 401, "codificacao_nao_permitida"),
+    ]
+    target = recorder.trace[-1].target
+    assert target is not None
+    with tenant_context(world.termo.tenant.pk):
+        call = FirmProviderCall.objects.get(pk=target)
+        assert _termo_outcomes(call) == ["enviado", "recusado"]
+    assert_call_invariants(
+        recorder.trace, passes=[("returned", CallState.FAILED)], sends=1
+    )
+
+
+def test_a_refused_renewal_retry_leaves_no_uncertain_termo_work(
+    world: World, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
+) -> None:
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    # Move the version before the real retry claim; the first send is unaffected.
+    _refuse_the_retry(monkeypatch, settings, "moved", (firm_calls, "firm_claim"))
+    with tenant_context(tenant):
+        prior = termo_head(connection)
+        assert prior is not None
+        assert termo_in_force(connection, timezone.localdate())
+    recorder, submit = _termo(world, monkeypatch, TWICE[0])
+    recorder.run("submit", submit)
+    recorder.settle()
+    before_lapse = recorder.trace[-1]
+    target = before_lapse.target
+    assert target is not None
+    refused = ("raised", "AdmissionDeniedError", CallState.AUTHORITY)
+    assert recorder.trace[-2].outcome == refused
+    assert _observed(before_lapse) == [FIRST_401]
+    assert len(world.sent("/Apoiar")) == 1
+    assert _firm_slots(before_lapse, target) == [(1, "released", 0)]
+    [sent] = [s.calls[target] for s in recorder.trace if s.kind == "send"]
+    with tenant_context(tenant):
+        call = FirmProviderCall.objects.get(pk=target)
+        assert (call.state, call.attempts, call.fence) == (CallState.RETRY, 1, 1)
+        current = ProviderConnection.objects.get(pk=connection)
+        assert current.version == call.connection_version + 1
+        assert call.lease_until == sent["lease_until"]
+        assert _termo_outcomes(call) == ["enviado"]
+        assert not FirmIntegrationIssue.objects.exists()
+        FirmProviderCall.objects.filter(pk=target).update(
+            lease_until=timezone.now() - timedelta(seconds=1)
+        )
+    for _ in range(2):
+        open_exceptions_for_tenant(tenant)
+        with tenant_context(tenant):
+            assert not FirmIntegrationIssue.objects.exists()
+            assert termo_head(connection) == prior
+            assert termo_in_force(connection, timezone.localdate())
+    # Judge the live pass, not a fabricated continuation after the cut's lease lapse.
+    assert_call_invariants(recorder.trace, passes=[refused], sends=1)
+
+
+@pytest.mark.parametrize("worker_dies", [False, True], ids=["finalized", "late-first"])
+def test_a_started_renewal_retry_with_a_lost_reply_is_still_owned(
+    world: World, monkeypatch: pytest.MonkeyPatch, worker_dies: bool
+) -> None:
+    tenant = world.termo.tenant.pk
+    recorder, submit = _termo(world, monkeypatch, TWICE[0])
+    world.script(Reply(status=401, body=b"longer-than-chunk", chunks=(b"x",)))
+    finalize = firm_calls.firm_finalize
+    seen: list[tuple[FirmClaim, CallResult]] = []
+
+    def through_wire(ticket: FirmClaim, result: CallResult) -> bool:
+        seen.append((ticket, result))
+        if worker_dies and result.state == CallState.UNCERTAIN:
+            raise SystemExit
+        return finalize(ticket, result)
+
+    monkeypatch.setattr(firm_calls, "firm_finalize", through_wire)
+    recorder.run("submit", submit)
+    recorder.settle()
+    [(first, proof), (second, lost)] = seen
+    assert (lost.state, lost.http_status) == (CallState.UNCERTAIN, None)
+    assert len(world.sent("/Apoiar")) == 2
+    target = second.call_id
+    owned = None
+    if worker_dies:
+        # The old worker's real receipt is appended as late when the retry owns
+        # the fence; even as attempt 2 it is not the retry's result.
+        assert not finalize(first, proof)
+        with tenant_context(tenant):
+            call = FirmProviderCall.objects.get(pk=target)
+            assert (call.state, call.attempts, call.http_status) == (
+                CallState.STARTED,
+                2,
+                401,
+            )
+            assert not FirmIntegrationIssue.objects.exists()
+            FirmProviderCall.objects.filter(pk=target).update(
+                lease_until=timezone.now() - timedelta(seconds=1)
+            )
+        recorder.capture("after-lease", "late observation")
+        assert _observed(recorder.trace[-1]) == [
+            FIRST_401,
+            (2, "late", CallState.FAILED, 401, "serpro_401"),
+        ]
+    else:
+        with tenant_context(tenant):
+            owned = _one_firm_issue(world, target, UNCERTAIN)
+    for _ in range(2):
+        open_exceptions_for_tenant(tenant)
+        with tenant_context(tenant):
+            issue_id = _one_firm_issue(world, target, UNCERTAIN)
+        assert owned is None or issue_id == owned
+        owned = issue_id
+    ended = (
+        ("raised", "SystemExit", "")
+        if worker_dies
+        else ("returned", CallState.UNCERTAIN)
+    )
+    assert_call_invariants(
+        recorder.trace,
+        passes=[ended],
+        sends=2,
+        owned=frozenset({f"firm-issue:{UNCERTAIN}:aberta"}),
+    )
+
+
+@pytest.mark.parametrize(
+    "decision", ["before-finalize", "before-consumer", "undecided"]
+)
+def test_a_live_019_does_not_reopen_work_after_a_newer_termo(
+    world: World, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    recorder, submit = _termo(
+        world, monkeypatch, pagtoweb_support.denied(code=TERMO_403)
+    )
+    if decision == "before-finalize":
+        _at_the_403(
+            monkeypatch, firm=True, decide=lambda: _accept(world), restored=False
+        )
+    if decision == "before-consumer":
+        perform = firm_calls.firm_perform
+
+        def after_finalize(
+            ticket: FirmClaim, adapter: firm_calls.FirmAdapter
+        ) -> CallResult:
+            result = perform(ticket, adapter)
+            if result.provider_code == TERMO_403:
+                with tenant_context(tenant):
+                    _one_firm_issue(world, ticket.call_id, PROC_MISSING)
+                _accept(world)
+            return result
+
+        monkeypatch.setattr(termo_writer, "firm_perform", after_finalize)
+
+    assert recorder.run("submit", submit) == CallState.DENIED
+    recorder.settle()
+    target = recorder.trace[-1].target
+    assert target is not None
+    assert _observed(recorder.trace[-1]) == [
+        (1, "result", CallState.DENIED, 403, TERMO_403)
+    ]
+    decided = decision != "undecided"
+    assert len(world.sent("/Apoiar")) == 1 + decided
+    owned: frozenset[str] = frozenset()
+    with tenant_context(tenant):
+        old = FirmProviderCall.objects.get(pk=target)
+        assert _termo_outcomes(old) == ["enviado", "recusado"]
+        head = termo_head(connection)
+        assert head is not None
+        if decided:
+            assert old.dispatch_started_at is not None
+            assert head.status == "aceito"
+            assert head.created_at > old.dispatch_started_at
+            assert not FirmIntegrationIssue.objects.filter(
+                state__in=ACTIVE_STATES
+            ).exists()
+            assert firm_block(ProviderConnection.objects.get(pk=connection)) == ""
+            if decision == "before-consumer":
+                issue = _one_firm_issue(world, target, PROC_MISSING, "resolvida")
+                assert (
+                    Event.objects.filter(
+                        action="integrations.firm_issue_resolved", object_id=str(issue)
+                    ).count()
+                    == 1
+                )
+                owned = frozenset({f"firm-issue:{PROC_MISSING}:resolvida"})
+        else:
+            assert head.submitted_at == old.authorization.submitted_at
+            assert head.status == "recusado"
+            _one_firm_issue(world, target, PROC_MISSING)
+            owned = frozenset({FIRM_ISSUE})
+    assert_call_invariants(
+        recorder.trace, passes=[("returned", CallState.DENIED)], sends=1, owned=owned
+    )
+
+
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
-# owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii-1, D-ii-2, B-1, B-2, C, E, F, G (plan
-# :1341; review :1988, :2145, :2306, :2535, :2974, :3506).
+# owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii-1, D-ii-2, B-1, B-2, C-1, C-2,
+# E, F, G (plan :1341; review :1988, :2145, :2306, :2535, :2974, :3506, :3801).
 CUTS: Final = {
     "restore": "B-1",  # the page and SITFIS restore controls (scope section 4)
     "second-401-death": "B-2",  # C3
     "late-403": "B-2",  # C4
     "restored-403-after-a-decision": "B-1",  # C2
-    "renewal-401": "C",  # C5
-    "termo-uncertain-item": "C",  # C6
+    "renewal-401": "C-1",  # C5a
+    "renewal-401-retry-refused": "C-1",  # C5b
+    "live-termo-019-after-a-decision": "C-1",  # O1
+    "termo-uncertain-item": "C-2",  # C6
     "claim-contention": "D-ii-1",  # every caller's cell below (K1, K6, K7)
     "settlement-contention": "D-ii-2",  # consumer settlement (K5, K8-K10)
     "lease-expiry": "E",  # C8, with every cut down to scanner-off
@@ -1007,7 +1314,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"C", "E", "F", "G"})
+LATER: Final = frozenset({"C-2", "E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -1025,8 +1332,25 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     **{("late-403", c): test_a_late_403_is_owned_by_its_cause for c in CALLERS},
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
-    ("lease-expiry", "termo"): "C",  # C6 (i)
-    **{("renewal-401", c): "N/A: only SP-TERMO renews a termo" for c in CLIENTS},
+    ("lease-expiry", "termo"): "C-2",  # C6 (i)
+    ("renewal-401", "termo"): test_a_renewal_401_does_not_refuse_the_termo,
+    (
+        "renewal-401-retry-refused",
+        "termo",
+    ): test_a_refused_renewal_retry_leaves_no_uncertain_termo_work,
+    (
+        "live-termo-019-after-a-decision",
+        "termo",
+    ): test_a_live_019_does_not_reopen_work_after_a_newer_termo,
+    **{
+        (cut, c): "N/A: only SP-TERMO renews a termo"
+        for cut in (
+            "renewal-401",
+            "renewal-401-retry-refused",
+            "live-termo-019-after-a-decision",
+        )
+        for c in CLIENTS
+    },
     **{("termo-uncertain-item", c): "N/A: a firm submission's item" for c in CLIENTS},
     ("link-lost", "termo"): "N/A: a firm call has no client link",
     ("termo-lost", "termo"): "N/A: the call is the termo's own submission",
