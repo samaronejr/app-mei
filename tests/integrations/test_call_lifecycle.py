@@ -1176,7 +1176,7 @@ def test_a_started_renewal_retry_with_a_lost_reply_is_still_owned(
     owned = None
     if worker_dies:
         # The old worker's real receipt is appended as late when the retry owns
-        # the fence; even at ordinal 2 it is not the retry's result.
+        # the fence; even as attempt 2 it is not the retry's result.
         assert not finalize(first, proof)
         with tenant_context(tenant):
             call = FirmProviderCall.objects.get(pk=target)
