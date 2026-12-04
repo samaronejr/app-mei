@@ -1,4 +1,4 @@
-"""45-call-lifecycle D-i-1: a finalizer meets an admission at the controls (AXRM-045).
+"""45-call-lifecycle D-i and D-ii-1: two transactions meet at a lock (AXRM-045).
 
 Each witness races two real entry points (`lock_order_support`). On the parent,
 PostgreSQL ends one session with `deadlock detected`; at the head, the finalizer
@@ -7,7 +7,10 @@ committed outcome and ends with the shared check (review :2145, :2306, :2535).
 The finalize cells record R2, R3 and owners vs keep (D-i-1b); the protocol cells
 record every transaction of a run, and a lapsed claim, under R1-R5 (D-i-2). Labels:
 ub (a1), (a2), (b), (b3) and (b'), and (f), which is architect (e); the notice
-witness (:2145 condition 2) has neither consult's label.
+witness (:2145 condition 2) has neither consult's label. D-ii-1 (:2974): ub (k)
+and (e) meet at the client's mutex, a review is inserted beside held reports, and
+the report run and the guide click name client, report and consultation only in
+their modes (K6, K7).
 """
 
 from __future__ import annotations
@@ -24,7 +27,12 @@ from apps.audit.models import Event
 from apps.audit.services import ObjectRef, record_event
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
-from apps.cycles.models import ServiceCycle
+from apps.cycles.models import Exception as CycleException
+from apps.cycles.models import FederalReportReview, ServiceCycle
+from apps.cycles.services.federal_review import (
+    record_federal_report_review,
+    report_input_digest,
+)
 from apps.delivery.notice_authority import NoticeOrigin, lock_notice_scope
 from apps.integrations import call_finalization, call_protocol, call_reservation
 from apps.integrations.call_contracts import AdmissionDeniedError, CallRequest
@@ -34,7 +42,7 @@ from apps.integrations.serpro import tasks as serpro_tasks
 from apps.integrations.serpro.codec import build_request
 from apps.integrations.serpro.models import PaymentQuery
 from apps.integrations.serpro.work import own_recorded_denial
-from apps.obligations.models import FiscalSituationReport
+from apps.obligations.models import FederalConsultation, FiscalSituationReport
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
@@ -48,12 +56,16 @@ from tests.integrations.lock_order_support import (
     Recorder,
     Session,
     deadlocked,
+    edge,
     faults,
     finalizer,
     judge,
     lock_on,
+    named,
     protocol,
+    r3,
     race,
+    recorded,
 )
 from tests.integrations.pgmei_support import GuideWorld, guide_world
 from tests.integrations.sitfis_support import (
@@ -68,6 +80,7 @@ from tests.integrations.sitfis_support import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from uuid import UUID
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -82,6 +95,13 @@ def _keyed(*keys: str) -> set[UUID]:
     return set(
         ProviderCall.objects.filter(request_key__in=keys).values_list("pk", flat=True)
     )
+
+
+def _request(step: Any) -> CallRequest:  # noqa: ANN401 - sitfis' private step
+    """The call request a SITFIS step's run reserves."""
+    body = build_request(step.operation, step.parties, step.data).body
+    digest = hashlib.sha256(body).hexdigest()
+    return CallRequest(step.operation, step.key, digest, step.key)
 
 
 def _protocol(
@@ -158,11 +178,7 @@ def test_a2_a_refused_emission_and_the_protocol_finalize_meet_at_the_report(
         attempt=1,
         data={"protocoloRelatorio": "x"},
     )
-    body = build_request(emission.operation, emission.parties, emission.data).body
-    request = CallRequest(
-        emission.operation, emission.key, hashlib.sha256(body).hexdigest(), emission.key
-    )
-    row = call_protocol.reserve(world.tenant_id, emission.link_id, request)
+    row = call_protocol.reserve(world.tenant_id, emission.link_id, _request(emission))
     world.script(protocol_reply(0))
     refused = Gate("refused", pause=True)
     refused.at(monkeypatch, mod, "release", "release")
@@ -271,8 +287,10 @@ def test_each_protocol_transaction_keeps_the_order(
     # and its reservation inserted, a second 401 owned on the open cycle.
     recorder.run("protocol", lambda: mod._run(world.tenant_id, report.pk, step))
     recorder.settle()
-    # Then each took the client before its work rows and the budget (R1-R5).
+    # Then each took the client before its work rows and the budget (R1-R5), only
+    # in KEY SHARE: the protocol shares the client, never as its mutex (:2974).
     assert faults(locks) == {}
+    assert named(recorded(locks), 6) == {(CLIENT, "KEY SHARE")}
     assert_call_invariants(
         recorder.trace, passes=[("returned", None)], sends=sends, owned=frozenset(owned)
     )
@@ -285,13 +303,10 @@ def test_a_lapsed_claim_takes_the_client_before_its_quarantine(
     _, step, recorder = _protocol(world, monkeypatch)
     locks = LockRecorder()
     locks.watch(monkeypatch, call_protocol, "claim")
-    body = build_request(step.operation, step.parties, step.data).body
-    digest = hashlib.sha256(body).hexdigest()
-    request = CallRequest(step.operation, step.key, digest, step.key)
     tenant = world.tenant_id
 
     def claimed() -> object:
-        row = call_protocol.reserve(tenant, step.link_id, request)
+        row = call_protocol.reserve(tenant, step.link_id, _request(step))
         return call_protocol.claim(tenant, row.pk)
 
     ticket = recorder.run("claim", claimed)
@@ -489,18 +504,8 @@ def test_f_a_staff_payments_request_and_a_guide_claim_meet_at_the_link(
         queue_payment_consultation,
     )
 
-    key = _sha(f"lock-order-f:{world.link.pk}")
-    with tenant_context(world.tenant_id):
-        record_event(
-            action=pgmei.REQUESTED_EVENT,
-            tenant_id=world.tenant_id,
-            actor=world.termo.actor,
-            obj=ObjectRef("ServiceCycle", str(world.cycle.pk)),
-            metadata={"request_key": key},
-        )
-    guide = call_protocol.reserve(
-        world.tenant_id, world.link.pk, CallRequest("SP-DAS", key, _sha(key), key)
-    )
+    guide = _reserved_guide(world, "lock-order-f")
+    key = guide.request_key
     recorder = Recorder(monkeypatch, world.tenant_id, lambda: key, lambda: _keyed(key))
     # The request's run, enqueued on commit, is held here at the module attribute
     # it is imported from: never through a task object another test may shadow.
@@ -544,3 +549,228 @@ def test_f_a_staff_payments_request_and_a_guide_claim_meet_at_the_link(
         assert ProviderCall.objects.get(pk=guide.pk).state == CallState.CLAIMED
     assert runs == [(str(world.tenant_id), str(query.pk))]
     assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
+
+
+def _reserved_guide(world: World, label: str) -> ProviderCall:
+    """A guide reserved for the open cycle, its request recorded first."""
+    key = _sha(f"{label}:{world.link.pk}")
+    with tenant_context(world.tenant_id):
+        record_event(
+            action=pgmei.REQUESTED_EVENT,
+            tenant_id=world.tenant_id,
+            actor=world.termo.actor,
+            obj=ObjectRef("ServiceCycle", str(world.cycle.pk)),
+            metadata={"request_key": key},
+        )
+    request = CallRequest("SP-DAS", key, _sha(key), key)
+    return call_protocol.reserve(world.tenant_id, world.link.pk, request)
+
+
+CLIENT: Final = ClientCompany._meta.db_table
+EXCEPTION: Final = rf'^\s*INSERT INTO "?{CycleException._meta.db_table}"?'
+REVIEW: Final = rf'^\s*INSERT INTO "?{FederalReportReview._meta.db_table}"?'
+
+
+def test_k_a_client_owner_and_a_stalled_report_owner_meet_at_the_client(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a protocol call answered 403/022, its owner holding the client to
+    # append the absence it then opens on the open cycle, and a stalled report's
+    # owner holding that cycle (ub (k); :2974).
+    mod = sitfis()
+    report, step, recorder = _protocol(world, monkeypatch)
+    world.script(denied_403())
+    owner = Gate("owner", {"client": ("after", lock_on(ClientCompany))}, pause=True)
+    owner.at(monkeypatch, work, "record_authority_denial", armed=True)
+    ready = Gate("stalled", {"exception": ("before", EXCEPTION)})
+    # When the stalled report's owner inserts its exception, a child of the client.
+    outcome = recorder.run(
+        "race",
+        lambda: race(
+            (
+                Session("owner", lambda: mod._run(world.tenant_id, report.pk, step)),
+                owner,
+            ),
+            (
+                Session(
+                    "stalled",
+                    lambda: mod.own_stalled_report(world.tenant_id, report.pk),
+                    ready,
+                ),
+                ready,
+            ),
+        ),
+    )
+    recorder.settle()
+    # Then that insert never waited for the client's mutex: the call is denied, and
+    # both owners opened their work on the cycle.
+    assert (owner.fired, ready.fired) == ("client", "exception")
+    assert outcome == {"owner": RETURNED, "stalled": RETURNED}
+    assert [call.state for call in world.calls(step.operation)] == [CallState.DENIED]
+    with tenant_context(world.tenant_id):
+        opened = CycleException.objects.filter(cycle_id=world.cycle.pk)
+        assert set(opened.values_list("reason_code", flat=True)) == {
+            "autorizacao_ausente",
+            mod.REPORT_FAILED,
+        }
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
+
+
+def test_e_a_guide_claim_and_a_refused_report_meet_at_the_client(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a reserved guide, and a report whose protocol call was refused for the
+    # client's absent authority: `_refused` holds the budget once it released the
+    # call, before it owns the report's failure on the open cycle (ub (e); :2974).
+    mod = sitfis()
+    report, step, recorder = _protocol(world, monkeypatch)
+    row = call_protocol.reserve(world.tenant_id, step.link_id, _request(step))
+    guide = _reserved_guide(world, "lock-order-e")
+    refused = Gate("refused", pause=True)
+    refused.at(monkeypatch, mod, "release", "release", after=True)
+    ready = Gate("claim", {"client": ("after", lock_on(ClientCompany))})
+    error = AdmissionDeniedError(CallState.AUTHORITY, reason="autorizacao_ausente")
+    # When the guide's claim locks the client as the guide's mutex.
+    outcome = recorder.run(
+        "race",
+        lambda: race(
+            (
+                Session(
+                    "refused",
+                    lambda: mod._refused(
+                        world.tenant_id, report.pk, step, error, row.pk
+                    ),
+                ),
+                refused,
+            ),
+            (
+                Session(
+                    "claim",
+                    lambda: call_protocol.claim(world.tenant_id, guide.pk),
+                    ready,
+                ),
+                ready,
+            ),
+        ),
+    )
+    recorder.settle()
+    # Then the report's exception never waited for that mutex: the report is denied
+    # with its call cancelled, and the guide is claimed.
+    assert (refused.fired, ready.fired) == ("release", "client")
+    assert outcome == {"refused": RETURNED, "claim": RETURNED}
+    assert _reports(world, report) == ("negado", ["cancelada"])
+    with tenant_context(world.tenant_id):
+        assert ProviderCall.objects.get(pk=guide.pk).state == CallState.CLAIMED
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
+
+
+def _emitted(world: World) -> FiscalSituationReport:
+    """A report run from its protocol to its emitted PDF."""
+    world.script(protocol_reply(30_000))
+    report = world.advance(world.request())
+    world.clock.advance(seconds=30)
+    world.script(report_reply())
+    return world.advance(report)
+
+
+def _review(world: World, report: FiscalSituationReport) -> Callable[[], object]:
+    """The responsible's review of an emitted report, as the cycle's form posts it."""
+
+    def review() -> object:
+        with tenant_context(world.tenant_id):
+            current = FiscalSituationReport.objects.get(pk=report.pk)
+            cycle = ServiceCycle.objects.get(pk=world.cycle.pk)
+            return record_federal_report_review(
+                world.responsible,
+                cycle.pk,
+                current.pk,
+                outcome="sem_pendencias_nas_fontes",
+                pendencias=[],
+                expected_version=cycle.version,
+                input_digest=report_input_digest(current),
+            )
+
+    return review
+
+
+def test_a_review_is_recorded_beside_the_next_reports_admission(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an emitted, scanned report, and the next report's emission admitted at
+    # its reservation, holding every report of the client (claim x SITFIS; K7).
+    mod = sitfis()
+    first = _emitted(world)
+    world.scan()
+    world.script(protocol_reply(30_000))
+    second = world.advance(world.request())
+    world.clock.advance(seconds=30)
+    keys, key = mod._call_keys(second), mod.emission_request_key(second.pk, 1)
+    recorder = Recorder(
+        monkeypatch, world.tenant_id, lambda: key, lambda: _keyed(*keys)
+    )
+    world.script(report_reply())
+    runner = Gate("runner", pause=True)
+    runner.at(monkeypatch, mod, "admit_emission", "reports", after=True)
+    insert = Gate("MainThread", {"insert": ("before", REVIEW)})
+    # When the first report's review is inserted, under a 2 s lock_timeout.
+    outcome = recorder.run(
+        "edge",
+        lambda: edge(
+            (Session("runner", lambda: world.advance(second)), runner),
+            _review(world, first),
+            insert,
+        ),
+    )
+    recorder.settle()
+    # Then the review never waits on the reports' mutex, and the next one is emitted.
+    assert (runner.fired, insert.fired) == ("reports", "insert")
+    assert outcome == {"actor": RETURNED, "runner": RETURNED}
+    assert world.reload(second).state == "emitido"
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
+
+
+REPORTS: Final = {
+    FiscalSituationReport._meta.db_table,
+    FederalConsultation._meta.db_table,
+}
+
+
+def test_a_report_run_names_reports_and_consultation_no_key(world: World) -> None:
+    # Given every statement of a report's run, from its protocol to its emitted
+    # PDF: its decisions, admissions, keep and ending (K7; :2974).
+    with LockRecorder().everything() as locks:
+        report = _emitted(world)
+    # Then it never locked a report or the consultation FOR UPDATE (R3).
+    assert r3(locks) == []
+    assert (report.state, named(locks, 5)) == (
+        "emitido",
+        {(table, "NO KEY UPDATE") for table in REPORTS},
+    )
+
+
+def test_a_guide_click_names_the_client_in_its_two_modes(
+    guide_world: GuideWorld,
+) -> None:
+    # Given every statement of a guide click its provider never answers: its claim
+    # and dispatch take the client as the guide's mutex (K6; :2974).
+    world = guide_world
+    with FakeSerpro((Reply(reset=True),)) as peer, LockRecorder().everything() as locks:
+        pgmei.obtain_das_guide(
+            world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
+        )
+    # Then it never locked the client FOR UPDATE (R3): the mutex, or KEY SHARE.
+    assert r3(locks) == []
+    assert named(locks, 6) == {(CLIENT, "NO KEY UPDATE"), (CLIENT, "KEY SHARE")}
+
+
+# D-ii-1's cells in Part A's caller x cut table (review :1988, F-2; :2974).
+CELLS: Final = {
+    (
+        "claim-contention",
+        "guide",
+    ): test_e_a_guide_claim_and_a_refused_report_meet_at_the_client,
+    (
+        "claim-contention",
+        "sitfis",
+    ): test_a_review_is_recorded_beside_the_next_reports_admission,
+}
