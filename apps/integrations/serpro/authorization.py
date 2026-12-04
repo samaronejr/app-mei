@@ -203,8 +203,12 @@ def submit_termo(
     # A success without one is left `enviado` for the daily sweep to own.
     token = adapter.termo
     if result.state != CallState.SUCCESS or token is None:
-        # A complete authentication rejection says nothing about the signed termo.
-        if definitive_401(result):
+        # Neither a complete authentication rejection nor a 401 whose encoding
+        # the transport refused decides the termo. Only a complete first 401 can retry.
+        if definitive_401(result) or (
+            result.http_status == HTTPStatus.UNAUTHORIZED
+            and result.provider_code == "codificacao_nao_permitida"
+        ):
             return result
         # Among 403s only a termo-owned code records a refusal outcome (A6).
         if (
