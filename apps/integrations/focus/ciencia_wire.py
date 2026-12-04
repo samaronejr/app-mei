@@ -119,6 +119,13 @@ class CienciaAdapter(CaptureAdapter):
         super().__init__(transport, request, token=token, guard=guard)
         self.recipient = recipient
 
+    def _wire_result(
+        self, dispatch: Dispatch, response: ProviderResponse | TransportFailure
+    ) -> CallResult:
+        if dispatch.receipt.operation == "FC-CIE":
+            return _registration_result(response)
+        return super()._wire_result(dispatch, response)
+
     def _unsent(self, dispatch: Dispatch) -> CallResult | None:
         # The worker acquires the shared quota before any irreversible barrier.
         # CaptureAdapter's in-send acquisition would burn a permanent write slot

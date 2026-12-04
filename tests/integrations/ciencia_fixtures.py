@@ -17,7 +17,6 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.clients.models import ClientAssignment
-from apps.core.tasks import assert_no_transaction
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
@@ -25,11 +24,7 @@ from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import ActionProposal, ServiceCycle
 from apps.cycles.services.approvals import DecisionResult, approve, propose
 from apps.integrations import call_contracts, call_protocol
-from apps.integrations.call_contracts import (
-    AdmissionDeniedError,
-    CallRequest,
-    StaleClaimError,
-)
+from apps.integrations.call_contracts import CallRequest
 from apps.integrations.call_models import (
     CallState,
     ProviderCall,
@@ -37,13 +32,12 @@ from apps.integrations.call_models import (
     ProviderEffectBarrier,
 )
 from apps.integrations.call_protocol import begin_io, claim, reserve
-from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus import ciencia_wire
 from apps.integrations.focus.capture_lock import SharedTokenRateLimiter, token_guard
 from apps.integrations.focus.capture_wire import company_token
+from apps.integrations.focus.ciencia_binding import registration_request
 from apps.integrations.focus.company import _environment, _transport
 from apps.integrations.models import AuthorityRecord
-from apps.integrations.transport_types import ProviderRequest
 from apps.obligations.models import Document, FiscalDocument
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
@@ -67,12 +61,25 @@ if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
     from apps.accounts.models import User
-    from apps.integrations.focus.capture_lock import TokenGuard
+    from apps.integrations.ciencia_models import CienciaRecord
     from tests.cycles.cycle_fixtures import CycleSetup
 
 AUTHORIZATION_AT = "2026-09-16T08:00:00-03:00"
 FOLLOW_UP = "manifestacao_conclusiva_pendente"
 RESOLUTION = "apps.integrations.focus.ciencia_resolution"
+
+
+def accepted() -> Reply:
+    return Reply(
+        body=json.dumps(
+            {
+                "status": "evento_registrado",
+                "status_sefaz": "135",
+                "tipo": "ciencia",
+                "protocolo": "891170005150285",
+            }
+        ).encode()
+    )
 
 
 def provider_state(
@@ -192,50 +199,6 @@ def outcome(call: Callable[[], object]) -> object:
         return call()
     except Exception as error:  # noqa: BLE001 - the outcome is the assertion
         return error
-
-
-def _reconcile(call: ProviderCall, guard: TokenGuard) -> bool:
-    """22-10b's `_reconcile` (ref :109-:147) up to the GET, less its confirmation."""
-    with tenant_context(call.tenant_id):
-        record = CienciaRecord.objects.filter(call=call).first()
-    if record is None or record.verified_at is not None:
-        return record is not None
-    chave = record.document_key
-    request = ProviderRequest(
-        subject=chave,
-        query=(("cnpj", call.client.cnpj), ("completa", "1")),
-    )
-    read = ciencia_api()._read_call(call, request)
-    if read.state != CallState.SUCCESS:
-        if not SharedTokenRateLimiter().acquire(guard.token):
-            return False
-        try:
-            read = call_protocol.reserve(
-                call.tenant_id,
-                call.link_id,
-                CallRequest(
-                    read.operation,
-                    read.request_key,
-                    read.request_digest,
-                    read.business_effect_key,
-                ),
-            )
-            ticket = call_protocol.claim(call.tenant_id, read.pk)
-            if ticket is None:
-                return False
-            adapter = ciencia_wire.CienciaAdapter(
-                _transport(_environment(call.link)),
-                request,
-                token=guard.token,
-                guard=guard,
-                recipient=call.client.cnpj,
-            )
-            result = call_protocol.perform(ticket, adapter)
-        except (AdmissionDeniedError, StaleClaimError):
-            return False
-        if result.state != CallState.SUCCESS:
-            return False
-    return True
 
 
 @dataclass
@@ -372,19 +335,40 @@ class CienciaWorld:
         monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
         assert claim(self.tenant_id, call.pk) is None
 
-    def read(self, call: ProviderCall) -> bool:
-        """22-10b's `reconcile_ciencia` (ref :229-:239) less `_confirmed`: it reads."""
-        assert_no_transaction()
+    def post(self, call: ProviderCall) -> object:
+        """22-11's `_register` POST (ref :156-:181), then `prove` (:185).
+
+        It never reads back (ref :186): the witnesses read for themselves.
+        """
         call = ciencia_api()._load(self.tenant_id, call.pk)
-        if call.state == CallState.RECONCILED:
-            return True
-        if call.state not in {CallState.UNCERTAIN, CallState.SUCCESS}:
-            return False
+        revision = call.fiscal_revision
         token = company_token(call.link)
-        if token is None:
-            return False
+        assert revision is not None
+        assert token is not None
         with token_guard(token) as guard:
-            return guard is not None and _reconcile(call, guard)
+            assert guard is not None
+            assert SharedTokenRateLimiter().acquire(guard.token)
+            request = registration_request(revision.document.document_key)
+            reserved = call_protocol.reserve(
+                self.tenant_id, call.link_id, request_of(call)
+            )
+            ticket = call_protocol.claim(self.tenant_id, reserved.pk)
+            assert ticket is not None
+            adapter = ciencia_wire.CienciaAdapter(
+                _transport(_environment(call.link)),
+                request,
+                token=guard.token,
+                guard=guard,
+                recipient=call.client.cnpj,
+            )
+            result = call_protocol.perform(ticket, adapter)
+        if result.state == CallState.SUCCESS:
+            self.prove(call)
+        return result
+
+    def reconcile(self, call: ProviderCall) -> object:
+        """Read the key back by its exact GET and confirm it: the result or refusal."""
+        return outcome(lambda: ciencia_api().reconcile_ciencia(self.tenant_id, call.pk))
 
     def registered(self) -> ActionProposal:
         """Queue the batch, then start and prove every key (22-11's worker, later)."""

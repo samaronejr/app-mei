@@ -13,7 +13,9 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.models import CycleEvent, ExceptionInternal, ServiceCycle
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.services.exceptions import ExceptionReason, open_exception
-from apps.integrations.call_models import ProviderCall
+from apps.integrations.budget_settlement import settle
+from apps.integrations.call_contracts import CallResult
+from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.models import ACTIVE_ISSUE_STATES, IntegrationIssue, IssueState
 from apps.obligations.fiscal_dates import CienciaDates, authorization_day
@@ -21,6 +23,7 @@ from apps.obligations.fiscal_dates import CienciaDates, authorization_day
 if TYPE_CHECKING:
     from uuid import UUID
 
+    from apps.integrations.focus.ciencia_wire import Readback
     from apps.obligations.models import FiscalDocument
 
 FOLLOW_UP = "manifestacao_conclusiva_pendente"
@@ -230,3 +233,59 @@ def refresh_fiscal_dates(document: FiscalDocument) -> None:
             record.version += 1
             record.save(update_fields=["authorized_on", "version"])
             materialize(record)
+
+
+def keep_confirmation(
+    tenant_id: UUID, original_id: UUID, read_id: UUID, proof: Readback
+) -> None:
+    """Finalize attributable GET evidence without requiring the old approval."""
+    with tenant_context(tenant_id):
+        candidate = ProviderCall.objects.get(pk=original_id)
+        ClientCompany.objects.select_for_update(no_key=True).get(pk=candidate.client_id)
+        record = CienciaRecord.objects.select_for_update().get(call=candidate)
+        call = ProviderCall.objects.select_for_update().get(pk=original_id)
+        read = ProviderCall.objects.get(
+            pk=read_id,
+            client_id=call.client_id,
+            operation="FC-CIE-R",
+            state=CallState.SUCCESS,
+        )
+        if record.read_call_id != read.pk:
+            message = "ciencia_read_target_changed"
+            raise ValueError(message)
+        record.confirmed_at = record.confirmed_at or read.finalized_at or timezone.now()
+        record.verified_at = read.finalized_at or timezone.now()
+        record.authorized_on = proof.authorized_on or record.authorized_on
+        record.version += 1
+        record.save(
+            update_fields=["confirmed_at", "verified_at", "authorized_on", "version"]
+        )
+        if call.state == CallState.UNCERTAIN:
+            settle(
+                call,
+                CallResult(
+                    CallState.SUCCESS, read.http_status, "ciencia_por_get", "nao"
+                ),
+            )
+            ProviderCallAttempt.objects.get_or_create(
+                tenant_id=tenant_id,
+                client_id=call.client_id,
+                call=call,
+                attempt_id=read.pk,
+                observation="reconciliation",
+                defaults={
+                    "attempt_number": call.attempts,
+                    "fence": call.fence,
+                    "outcome": CallState.RECONCILED,
+                    "http_status": read.http_status,
+                    "provider_code": "ciencia_por_get",
+                    "billed": "nao",
+                    "response_digest": read.response_digest,
+                    "settled_microbrl": 0,
+                },
+            )
+            call.state = CallState.RECONCILED
+            call.provider_code = "ciencia_por_get"
+            call.version += 1
+            call.save(update_fields=["state", "provider_code", "version"])
+        materialize(record)
