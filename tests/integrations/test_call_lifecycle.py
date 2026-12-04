@@ -1,4 +1,4 @@
-"""45-call-lifecycle witnesses for Parts A to C-1 (AXRM-045).
+"""45-call-lifecycle witnesses for Parts A to C-2 (AXRM-045).
 
 Witnesses drive real callers past a complete first 401 and its refused or answered
 retry, replay the journal (review :882) and end with `assert_call_invariants`; its
@@ -9,7 +9,9 @@ replay of its first 401 (the unopened replay edge, :2420). B-2 (:3506, :3643): a
 worker dying at a second 401, or at the termo's result, leaves it owned where it was
 finalized or restored (C3, :2270), and a late 403 is owned by its cause (C4). C-1
 (:3801): a definitive 401 is neither a termo outcome nor unknown work (C5), and
-the live 019 has no second issue opener after finalization (O1).
+the live 019 has no second issue opener after finalization (O1). C-2 owns only
+sent uncertainty, resolves it on a newer acceptance, and records the daily
+task opening the termo's firm work (C6, :3438, :3801).
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ from tests.integrations.lifecycle_support import (
     Snapshot,
     assert_call_invariants,
 )
+from tests.integrations.lock_order_support import LockRecorder, conform
 from tests.integrations.pagtoweb_support import World, world
 from tests.integrations.pgmei_support import GuideWorld, guide_world
 from tests.integrations.sitfis_support import World as ReportWorld
@@ -1287,6 +1290,321 @@ def test_a_live_019_does_not_reopen_work_after_a_newer_termo(
     )
 
 
+FIRM_UNCERTAIN: Final = f"firm-issue:{UNCERTAIN}:aberta"
+OPENED: Final = "integrations.firm_issue_opened"
+RESOLVED: Final = "integrations.firm_issue_resolved"
+TERMO_WORKER_DIED: Final = ("raised", "SystemExit", "")
+
+
+def _lose_termo_reply(world: World, monkeypatch: pytest.MonkeyPatch) -> UUID:
+    with monkeypatch.context() as setup:
+        recorder, submit = _termo(world, setup, Reply(reset=True))
+        assert recorder.run("send", submit) == CallState.UNCERTAIN
+        recorder.settle()
+    target = recorder.trace[-1].target
+    assert target is not None
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", CallState.UNCERTAIN)],
+        sends=1,
+        owned=frozenset({FIRM_UNCERTAIN}),
+    )
+    return target
+
+
+def _expire_firm_lease(tenant: UUID, call: UUID) -> None:
+    with tenant_context(tenant):
+        FirmProviderCall.objects.filter(pk=call).update(
+            lease_until=timezone.now() - timedelta(seconds=1)
+        )
+
+
+@pytest.mark.parametrize("gate", ["claim", "dispatch", "live", "convergence"])
+def test_an_unopened_termo_lease_cannot_own_uncertainty(
+    world: World, monkeypatch: pytest.MonkeyPatch, gate: str
+) -> None:
+    tenant = world.termo.tenant.pk
+    cited = _lose_termo_reply(world, monkeypatch) if gate == "convergence" else None
+    with tenant_context(tenant):
+        before = list(FirmIntegrationIssue.objects.values())
+    sends = len(world.sent("/Apoiar"))
+    recorder, submit = _termo(world, monkeypatch, Reply(reset=True))
+
+    def cut(ticket: FirmClaim, _: firm_calls.FirmAdapter) -> CallResult:
+        if gate != "live":
+            _expire_firm_lease(tenant, ticket.call_id)
+        if gate == "dispatch":
+            firm_calls.firm_begin_io(ticket)
+            pytest.fail("the expired claim was allowed to dispatch")
+        assert firm_calls.firm_claim(tenant, ticket.call_id) is None
+        raise SystemExit
+
+    monkeypatch.setattr(termo_writer, "firm_perform", cut)
+    recorder.run("lease", submit)
+    recorder.settle()
+    settled = recorder.trace[-1]
+    target = settled.target
+    assert target is not None
+    assert _observed(settled) == []
+    assert len(world.sent("/Apoiar")) == sends
+    kept = gate == "live"
+    assert (
+        settled.calls[target]["state"],
+        settled.calls[target]["attempts"],
+        settled.calls[target]["dispatch_started_at"],
+    ) == (CallState.CLAIMED if kept else CallState.UNCERTAIN, 0, None)
+    assert _firm_slots(settled, target) == [(1, "reserved" if kept else "released", 0)]
+    # Check the live owner before daily, and convergence again after daily.
+    for repeat in range(3):
+        if repeat:
+            open_exceptions_for_tenant(tenant)
+        with tenant_context(tenant):
+            assert list(FirmIntegrationIssue.objects.values()) == before
+            assert Event.objects.filter(action=OPENED).count() == (cited is not None)
+    expected = (
+        ("raised", "StaleClaimError", "") if gate == "dispatch" else TERMO_WORKER_DIED
+    )
+    assert_call_invariants(recorder.trace, passes=[expected], sends=0)
+
+
+@pytest.mark.parametrize("decision", ["newer-acceptance", "no-decision"])
+def test_lapsed_started_termo_respects_a_newer_acceptance(
+    world: World, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    recorder, submit = _termo(world, monkeypatch, Reply(reset=True))
+    finalize = firm_calls.firm_finalize
+
+    def after_send(ticket: FirmClaim, result: CallResult) -> bool:
+        if result.state == CallState.UNCERTAIN:
+            if decision == "newer-acceptance":
+                _accept(world)
+                with tenant_context(tenant):
+                    assert not FirmIntegrationIssue.objects.exists()
+            _expire_firm_lease(tenant, ticket.call_id)
+        return finalize(ticket, result)
+
+    monkeypatch.setattr(firm_calls, "firm_finalize", after_send)
+    assert recorder.run("send", submit) == CallState.UNCERTAIN
+    recorder.settle()
+    ended = recorder.trace[-1]
+    target = ended.target
+    assert target is not None
+    [(ordinal, observation, state, status, _)] = _observed(ended)
+    assert (ordinal, observation, state, status) == (
+        1,
+        "late",
+        CallState.UNCERTAIN,
+        None,
+    )
+    assert _firm_slots(ended, target) == [(1, "released", 0)]
+    decided = decision == "newer-acceptance"
+    assert len(world.sent("/Apoiar")) == 1 + decided
+    with tenant_context(tenant):
+        call = FirmProviderCall.objects.get(pk=target)
+        head = termo_head(connection)
+        assert head is not None
+        assert head.status == "aceito"
+        assert (head.submitted_at > call.authorization.submitted_at) is decided
+        assert (call.state, call.attempts) == (CallState.UNCERTAIN, 1)
+        assert _termo_outcomes(call) == ["enviado"]
+    for repeat in range(3):
+        if repeat:
+            open_exceptions_for_tenant(tenant)
+        with tenant_context(tenant):
+            if decided:
+                assert not FirmIntegrationIssue.objects.exists()
+            else:
+                _one_firm_issue(world, target, UNCERTAIN)
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", CallState.UNCERTAIN)],
+        sends=1,
+        owned=frozenset() if decided else frozenset({FIRM_UNCERTAIN}),
+    )
+
+
+@pytest.mark.parametrize("later_evidence", [False, True], ids=["resolve", "keep-newer"])
+def test_acceptance_resolves_only_superseded_uncertain_work(
+    world: World, monkeypatch: pytest.MonkeyPatch, later_evidence: bool
+) -> None:
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    target = _lose_termo_reply(world, monkeypatch)
+    with tenant_context(tenant):
+        issue = _one_firm_issue(world, target, UNCERTAIN)
+        call = FirmProviderCall.objects.get(pk=target)
+        version = FirmIntegrationIssue.objects.get(pk=issue).version
+    with monkeypatch.context() as unrelated:
+        auth_recorder, twice = _termo(world, unrelated, TWICE[0])
+        world.script(TWICE[1])
+        assert auth_recorder.run("refused", twice) == CallState.FAILED
+        assert_call_invariants(
+            auth_recorder.trace,
+            passes=[("returned", CallState.FAILED)],
+            sends=2,
+            owned=frozenset({f"firm-issue:{FIRM_AUTH_FAILED}:aberta"}),
+        )
+    with tenant_context(tenant):
+        auth_issue = FirmIntegrationIssue.objects.filter(reason=FIRM_AUTH_FAILED)
+        untouched = auth_issue.values().get()
+
+    later: list[UUID] = []
+    if later_evidence:
+        perform = firm_calls.firm_perform
+
+        def accept_after_newer_unknown(
+            ticket: FirmClaim, adapter: firm_calls.FirmAdapter
+        ) -> CallResult:
+            result = perform(ticket, adapter)
+            if result.state == CallState.SUCCESS:
+                later.append(_lose_termo_reply(world, monkeypatch))
+            return result
+
+        monkeypatch.setattr(termo_writer, "firm_perform", accept_after_newer_unknown)
+
+    # Judge the repair as a separate pass over the same immutable old call.
+    recorder = Recorder(monkeypatch, tenant, lambda: call.request_key, lambda: {target})
+    recorder.run("accept", lambda: _accept(world))
+    recorder.settle()
+    assert recorder.trace[-2].outcome == ("returned", None)
+    want = "aberta" if later_evidence else "resolvida"
+    for repeat in range(3):
+        if repeat:
+            open_exceptions_for_tenant(tenant)
+        with tenant_context(tenant):
+            head = termo_head(connection)
+            assert head is not None
+            assert head.status == "aceito"
+            assert call.authorization.submitted_at < head.submitted_at
+            if later_evidence:
+                [newer] = later
+                sent = FirmProviderCall.objects.get(pk=newer).authorization
+                assert head.submitted_at < sent.submitted_at < head.created_at
+            current = FirmIntegrationIssue.objects.get(pk=issue)
+            assert current.state == want
+            assert current.call_id == target
+            assert current.evidence_refs == [str(pk) for pk in (target, *later)]
+            assert current.version == version + 1
+            assert FirmIntegrationIssue.objects.count() == 2
+            assert auth_issue.values().get() == untouched
+            assert list(
+                Event.objects.filter(action=RESOLVED, object_id=str(issue)).values_list(
+                    "metadata", flat=True
+                )
+            ) == ([] if later_evidence else [{"authorization": str(head.pk)}])
+            assert (
+                Event.objects.filter(action=OPENED, object_id=str(issue)).count() == 1
+            )
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", None)],
+        sends=0,
+        owned=frozenset({f"firm-issue:{UNCERTAIN}:{want}"}),
+    )
+
+
+def _record_worker_lost_before_acceptance(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> Recorder:
+    # The call finished, but its worker died before committing the termo outcome.
+    recorder, submit = _termo(world, monkeypatch, pagtoweb_support.termo_reply())
+    perform = firm_calls.firm_perform
+
+    def die(ticket: FirmClaim, adapter: firm_calls.FirmAdapter) -> CallResult:
+        assert perform(ticket, adapter).state == CallState.SUCCESS
+        raise SystemExit
+
+    monkeypatch.setattr(termo_writer, "firm_perform", die)
+    recorder.run("worker dies", submit)
+    target = recorder.trace[-1].target
+    assert target is not None
+    assert recorder.trace[-1].calls[target]["state"] == CallState.SUCCESS
+    assert_call_invariants(recorder.trace, passes=[TERMO_WORKER_DIED], sends=1)
+    return recorder
+
+
+@pytest.mark.parametrize(
+    "sent", [False, True], ids=["missing-only", "with-uncertainty"]
+)
+def test_the_real_daily_opens_termo_work_in_lock_order(
+    world: World, monkeypatch: pytest.MonkeyPatch, sent: bool
+) -> None:
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    with tenant_context(tenant):
+        head = termo_head(connection)
+        assert head is not None
+        assert head.valid_until is not None
+        tomorrow = head.valid_until + timedelta(days=1)
+
+    target = None
+    recorder = None
+    start = 0
+    if sent:
+        recorder = _record_worker_lost_before_acceptance(world, monkeypatch)
+        target = recorder.trace[-1].target
+        assert target is not None
+        start = len(recorder.trace)
+        recorder.capture("seed", "before daily")
+    with tenant_context(tenant):
+        assert not FirmIntegrationIssue.objects.exists()
+
+    monkeypatch.setattr(timezone, "localdate", lambda: tomorrow)
+    table = FirmIntegrationIssue._meta.db_table
+    prior = None
+    for repeat in range(2):
+        with LockRecorder().transactions() as found:
+            if recorder is not None and not repeat:
+                counts = recorder.run(
+                    "daily", lambda: open_exceptions_for_tenant(tenant)
+                )
+            else:
+                counts = open_exceptions_for_tenant(tenant)
+        assert counts == {"evaluated": 0, "skipped_no_owner": 0}
+        [phase] = [tx for tx in found if any(lock.table == table for lock in tx)]
+        with tenant_context(tenant):
+            issues = FirmIntegrationIssue.objects.order_by("reason")
+            want: list[tuple[str, UUID | None, list[str]]] = [
+                (PROC_MISSING, None, [str(head.pk)])
+            ]
+            if sent:
+                want.append((UNCERTAIN, target, [str(target)]))
+            assert (
+                list(issues.values_list("reason", "call_id", "evidence_refs")) == want
+            )
+            snapshot = list(issues.values())
+            assert prior is None or snapshot == prior
+            prior = snapshot
+            opened = list(
+                Event.objects.filter(action=OPENED).values_list("object_id", flat=True)
+            )
+            assert sorted(opened) == sorted(str(i.pk) for i in issues)
+        assert sum(lock.mode == "INSERT" for lock in phase if lock.table == table) == (
+            0 if repeat else 1 + sent
+        )
+        daily_faults = [fault for tx in found for fault in conform(tx)]
+        assert not daily_faults, "\n".join(daily_faults)
+        assert [lock.position for lock in phase if lock.table == table] == (
+            ([8, 11] if repeat else [8, 8, 11, 11])
+            if sent
+            else ([8] if repeat else [8, 8])
+        )
+        parents = [
+            (lock.position, lock.mode, lock.row) for lock in phase if not lock.via
+        ]
+        expected = [(1, "SHARE", str(tenant)), (2, "SHARE", str(connection))]
+        if sent:
+            expected.append((4, "KEY SHARE", str(target)))
+        assert parents[: len(expected)] == expected
+    if recorder is not None:
+        recorder.settle()
+        assert_call_invariants(
+            recorder.trace[start:],
+            passes=[("returned", counts)],
+            sends=0,
+            owned=frozenset({FIRM_UNCERTAIN}),
+        )
+
+
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
@@ -1314,7 +1632,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"C-2", "E", "F", "G"})
+LATER: Final = frozenset({"E", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -1332,7 +1650,11 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     **{("late-403", c): test_a_late_403_is_owned_by_its_cause for c in CALLERS},
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
-    ("lease-expiry", "termo"): "C-2",  # C6 (i)
+    ("lease-expiry", "termo"): test_an_unopened_termo_lease_cannot_own_uncertainty,
+    (
+        "termo-uncertain-item",
+        "termo",
+    ): test_acceptance_resolves_only_superseded_uncertain_work,
     ("renewal-401", "termo"): test_a_renewal_401_does_not_refuse_the_termo,
     (
         "renewal-401-retry-refused",
