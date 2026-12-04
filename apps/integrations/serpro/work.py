@@ -1,11 +1,13 @@
 """Route minimized SERPRO failures to owned client or firm work."""
 
 from datetime import date, datetime
+from http import HTTPStatus
 from typing import Final
 from uuid import UUID
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
 from apps.audit.services import ObjectRef, record_event
@@ -19,7 +21,12 @@ from apps.integrations.authority import (
     record_authority_denial,
 )
 from apps.integrations.call_contracts import CallResult
-from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
+from apps.integrations.call_models import (
+    CallState,
+    FirmProviderCall,
+    FirmProviderCallAttempt,
+    ProviderCall,
+)
 from apps.integrations.models import (
     AUTHORITY_CATALOG,
     CODE_NOT_REQUIRED,
@@ -37,6 +44,7 @@ from apps.integrations.serpro.denials import (
     denial_cause,
 )
 from apps.integrations.serpro.models import ACTIVE_STATES, FirmIntegrationIssue
+from apps.integrations.serpro.reauthentication import COMPLETE_401
 from apps.integrations.serpro.termo_state import termo_head, termo_in_force
 from apps.tenants.models import Tenant
 
@@ -391,11 +399,21 @@ def _own_unsettled_submission(connection: ProviderConnection) -> None:
     older termo keeps the connection in force. Only a call that began dispatch
     (`attempts > 0`) counts: one never sent has no reply to own, and a later retry
     refused or abandoned before its first byte must not hide an earlier one that
-    was sent. A submission older than the latest settled outcome is superseded:
-    its reply can no longer change which termo is in force.
+    was sent. A complete 401 settles the last started attempt, but a 401 on an older
+    attempt or a late observation does not prove the latest outcome. A submission
+    older than the latest settled outcome is superseded.
     """
+    complete_401 = FirmProviderCallAttempt.objects.filter(
+        call_id=OuterRef("pk"),
+        attempt_number=OuterRef("attempts"),
+        observation="result",
+        outcome=CallState.FAILED,
+        http_status=HTTPStatus.UNAUTHORIZED,
+        provider_code=COMPLETE_401,
+    )
     calls = (
         FirmProviderCall.objects.filter(connection=connection, attempts__gt=0)
+        .exclude(Exists(complete_401))
         .select_related("authorization")
         .order_by("authorization__submitted_at", "pk")
     )

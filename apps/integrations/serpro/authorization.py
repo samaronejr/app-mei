@@ -41,6 +41,7 @@ from apps.integrations.serpro.adapter import (
 from apps.integrations.serpro.broker_handoff import store_procurador
 from apps.integrations.serpro.denials import DenialCause
 from apps.integrations.serpro.models import ACTIVE_STATES, FirmIntegrationIssue
+from apps.integrations.serpro.reauthentication import definitive_401
 from apps.integrations.serpro.registration import (
     MANAGE,
     SUBMITTED,
@@ -199,9 +200,10 @@ def submit_termo(
     # A success without one is left `enviado` for the daily sweep to own.
     token = adapter.termo
     if result.state != CallState.SUCCESS or token is None:
-        # Only the termo's own 403 refuses it (A6). A platform 403 holds SERPRO
-        # through the firm-call hook; an unknown or provider one leaves the
-        # submission unsettled for the daily sweep. Neither displaces the head.
+        # A complete authentication rejection says nothing about the signed termo.
+        if definitive_401(result):
+            return result
+        # Among 403s only a termo-owned code records a refusal outcome (A6).
         if (
             result.state == CallState.FAILED
             or result.denial_cause == DenialCause.TERMO_ESCRITORIO
@@ -219,8 +221,11 @@ def submit_termo(
                         else FirmAuthorizationStatus.RECUSADO
                     ),
                 )
-                # A second 401 is already owned as autenticacao_serpro_recusada.
-                if result.http_status != HTTPStatus.UNAUTHORIZED:
+                # The finalizer owns the termo's 403 under the connection lock.
+                if (
+                    result.state == CallState.FAILED
+                    and result.http_status != HTTPStatus.UNAUTHORIZED
+                ):
                     own_firm_condition(
                         ProviderConnection.objects.get(pk=submission.connection_id),
                         PROC_MISSING,
