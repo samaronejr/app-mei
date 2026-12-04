@@ -2,6 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import timedelta
 from threading import Barrier
 from uuid import UUID
@@ -20,9 +21,15 @@ from apps.integrations.call_contracts import (
     Claim,
     StaleClaimError,
 )
-from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
+from apps.integrations.call_models import (
+    CallState,
+    ProviderCall,
+    ProviderCallAttempt,
+    ProviderEffectBarrier,
+)
 from apps.integrations.call_protocol import claim, perform
 from apps.integrations.models import ClientProviderLink, IntegrationIssue
+from apps.integrations.serpro.reauthentication import prior_401
 from apps.integrations.transport_types import ProviderResponse, TransportFailure
 from apps.integrations.transport_wire import WireLimits
 from tests.fakes.provider import Reply
@@ -115,6 +122,37 @@ def test_second_401_is_terminal_owned_work_and_never_a_third_send(
             owner__isnull=False,
             state="aberta",
         ).exists()
+
+
+def test_effect_barrier_quarantines_a_reopened_non_401_serpro_call(
+    spend_link: ClientProviderLink,
+) -> None:
+    with FakeSerpro((Reply(status=200), Reply(status=200))) as peer:
+        row, ticket, adapter = client_dispatch(spend_link, peer.origin)
+        assert (perform(ticket, adapter).state, len(peer.requests)) == (
+            CallState.SUCCESS,
+            1,
+        )
+        with tenant_context(spend_link.tenant_id):
+            saved = ProviderCall.objects.get(pk=row.pk)
+            assert (saved.attempts, saved.http_status) == (1, 200)
+            assert not prior_401(saved)
+            barriers = ProviderEffectBarrier.objects.values_list(
+                "pk", "call_id", "first_start_receipt", "request_digest"
+            )
+            identity = barriers.get(call=row)
+            ProviderCall.objects.filter(pk=row.pk).update(state=CallState.RETRY)
+        retry = claim(spend_link.tenant_id, row.pk)
+        assert retry is not None
+        assert retry.fence > ticket.fence
+        with suppress(StaleClaimError):
+            perform(retry, adapter)
+        quarantined = reload_call(spend_link, row.pk)
+        with tenant_context(spend_link.tenant_id):
+            assert list(barriers) == [identity]
+        assert (len(peer.requests), quarantined.state) == (1, CallState.UNCERTAIN), (
+            "BB-9: no second request; quarantine the reopened call"
+        )
 
 
 @pytest.mark.parametrize(

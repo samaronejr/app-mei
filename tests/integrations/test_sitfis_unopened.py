@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -27,7 +27,12 @@ from apps.integrations import (
 )
 from apps.integrations import call_unopened as unopened
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
-from apps.integrations.call_contracts import CallResult, operation_for
+from apps.integrations.call_contracts import (
+    CallRequest,
+    CallResult,
+    StaleClaimError,
+    operation_for,
+)
 from apps.integrations.call_models import (
     CallState,
     ProviderCall,
@@ -47,6 +52,7 @@ from tests.integrations.sitfis_support import (
     EMISSAO_MICROBRL,
     World,
     clock,
+    processing_204,
     protocol_reply,
     report_reply,
     sitfis,
@@ -203,6 +209,75 @@ def test_veto_reuses_the_same_logical_slot_and_keeps_the_effect_barrier(
             )
             == 1
         )
+
+
+def test_a_no_wire_result_on_another_sitfis_call_does_not_open_the_barrier(
+    world: World,
+) -> None:
+    mod = sitfis()
+    world.script(protocol_reply(30_000))
+    report = world.advance(world.request())
+    world.clock.advance(seconds=30)
+    world.script(processing_204())
+    report = world.advance(report)
+    (first,) = world.calls("SP-SIT-R")
+    assert (
+        len(world.sent("/Emitir")),
+        first.http_status,
+        report.emission_attempts,
+    ) == (1, 204, 1)
+    world.clock.advance(seconds=5)
+    second_key = mod.emission_request_key(report.pk, 2)
+    with tenant_context(world.tenant_id):
+        step = mod._step(report, "SP-SIT-R", second_key, 2)
+        barriers = ProviderEffectBarrier.objects.filter(
+            business_effect_key=first.business_effect_key,
+        ).values_list("pk", "call_id", "first_start_receipt", "request_digest")
+        identity = barriers.get(call=first)
+    assert step is not None
+
+    # The second SITFIS identity carries its own stored no-wire observation, but
+    # the first emission still owns the permanent barrier for this effect.
+    second = call_protocol.reserve(
+        world.tenant_id,
+        first.link_id,
+        CallRequest(
+            "SP-SIT-R", second_key, first.request_digest, first.business_effect_key
+        ),
+    )
+    no_wire = uuid4()
+    with tenant_context(world.tenant_id):
+        ProviderCall.objects.filter(pk=second.pk).update(x_request_tag=no_wire)
+        ProviderCallAttempt.objects.create(
+            tenant_id=world.tenant_id,
+            client_id=second.client_id,
+            call=second,
+            attempt_id=no_wire,
+            attempt_number=1,
+            outcome=CallState.FAILED,
+            observation="result",
+            provider_code="wire_veto",
+            billed="nao",
+            settled_microbrl=0,
+        )
+        second.refresh_from_db()
+        assert (second.attempts, unopened.prior_unopened(second)) == (0, True)
+    ticket = call_protocol.claim(world.tenant_id, second.pk)
+    assert ticket is not None
+    adapter = mod.SitfisAdapter(
+        mod.SerproAdapter(mod._transport("fake"), step.parties, step.data),
+        world.tenant_id,
+        report.pk,
+    )
+    world.script(report_reply())
+    with suppress(StaleClaimError):
+        call_protocol.perform(ticket, adapter)
+    with tenant_context(world.tenant_id):
+        second.refresh_from_db()
+        assert list(barriers) == [identity]
+    assert (len(world.sent("/Emitir")), second.state) == (1, CallState.UNCERTAIN), (
+        "BB-6: no second emission; quarantine the call that does not own the barrier"
+    )
 
 
 @pytest.mark.parametrize("variant", ["clone", "fence", "call", "owner", "journal"])
