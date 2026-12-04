@@ -66,7 +66,4 @@ def perform(ticket: Claim, adapter: Adapter, *, keep: Keep | None = None) -> Cal
             retry = None  # The claim recorded the refusal and released it (AXRM-045).
         if retry is not None:
             result = _perform_once(retry, adapter, keep)
-    from apps.integrations.serpro.work import own_client_result  # noqa: PLC0415
-
-    own_client_result(ticket)
     return result

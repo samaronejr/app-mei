@@ -15,7 +15,9 @@ the budget, ub (h) and a keep adopting its report meet a client owner at the cyc
 a stalled report's owner shares the client before a notice's cycle, a budget alert
 waits in its own transaction after commit (and ub (g), K5's killer), and the daily
 task runs each evaluator in its own transaction (K11). B-1 (:2931, :3506): a wire
-veto closes its attempt in the order, and the call goes back to its retry.
+veto closes its attempt in the order, and the call goes back to its retry. B-2
+(:3506): a late 403's owner acts before the quarantine (C4), and the notice witness
+is a probe: the second 401's owner, in finalize now, waits at the tenant first.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
 
 import pytest
+from django.db import connection
 from django.db.models import F
 from django.utils import timezone
 
@@ -58,7 +61,6 @@ from apps.integrations.serpro import tasks as serpro_tasks
 from apps.integrations.serpro.adapter import SerproAdapter
 from apps.integrations.serpro.codec import build_request
 from apps.integrations.serpro.models import PaymentQuery
-from apps.integrations.serpro.work import own_recorded_denial
 from apps.obligations.models import FederalConsultation, FiscalSituationReport
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
@@ -244,17 +246,34 @@ def test_a2_a_refused_emission_and_the_protocol_finalize_meet_at_the_report(
     assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=1)
 
 
+UNCERTAIN: Final = "issue:chamada_provedor_incerta:aberta"
+FIRM: Final = "firm-issue:autorizacao_procurador_ausente:aberta"
 FINALIZE: Final = {
-    # case: (the protocol's reply, the phase that acts, the work it owns)
-    "success": (protocol_reply(0), "keep", set()),
-    "client-403": (denied_403(), "owner", set()),
+    # case: (the protocol's reply, whether its lease lapses before it finalizes,
+    # the phases that act, in order, the work it owns)
+    "success": (protocol_reply(0), False, ["keep"], set()),
+    "client-403": (denied_403(), False, ["owner"], set()),
     "termo-403": (
         denied_403("AcessoNegado-ICGERENCIADOR-019"),
-        "owner",
-        {"firm-issue:autorizacao_procurador_ausente:aberta"},
+        False,
+        ["owner"],
+        {FIRM},
     ),
     # The platform's: its owner holds SERPRO and raises the operator alert (:2900).
-    "platform-403": (denied_403("AcessoNegado-ICGERENCIADOR-021"), "owner", set()),
+    "platform-403": (
+        denied_403("AcessoNegado-ICGERENCIADOR-021"),
+        False,
+        ["owner"],
+        set(),
+    ),
+    # A late 403's owner acts before the call turns uncertain (C4; :2145).
+    "late client-403": (denied_403(), True, ["owner", "uncertain"], {UNCERTAIN}),
+    "late termo-403": (
+        denied_403("AcessoNegado-ICGERENCIADOR-019"),
+        True,
+        ["owner", "uncertain"],
+        {FIRM, UNCERTAIN},
+    ),
 }
 
 
@@ -262,32 +281,43 @@ FINALIZE: Final = {
 def test_finalize_shares_its_controls_before_the_call_row(
     world: World, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # Given a recorder on finalize, its owner step and its keep (R2, R3; :2306).
-    reply, acting, work = FINALIZE[case]
+    # Given a recorder on finalize, its owner step, its keep and its quarantine
+    # (R2, R3; :2306), and in the late cases a lease lapsed before it finalizes.
+    reply, lapsed, acting, work = FINALIZE[case]
     mod = sitfis()
     report, step, recorder = _protocol(world, monkeypatch)
     locks = LockRecorder()
     locks.watch(monkeypatch, call_protocol, "finalize", keep_at=2)
-    owner = locks.phased("owner", own_recorded_denial)
-    monkeypatch.setattr(
-        "apps.integrations.call_finalization.own_recorded_denial", owner
-    )
+    for name, phase in (("own_recorded_denial", "owner"), ("uncertain", "uncertain")):
+        real = getattr(call_finalization, name)
+        monkeypatch.setattr(call_finalization, name, locks.phased(phase, real))
+    record = call_protocol.record_result
+
+    def recorded(dispatch: Any, result: Any) -> None:  # noqa: ANN401
+        record(dispatch, result)
+        with tenant_context(world.tenant_id):
+            lapsed_at = timezone.now() - timedelta(seconds=1)
+            calls = ProviderCall.objects.filter(pk=dispatch.claim.call_id)
+            calls.update(lease_until=lapsed_at)
+
+    if lapsed:
+        monkeypatch.setattr(call_protocol, "record_result", recorded)
     world.script(reply)
     # When the report's protocol call is sent and finalized.
     recorder.run("protocol", lambda: mod._run(world.tenant_id, report.pk, step))
     recorder.settle()
-    # Then tenant, connection and link came first, FOR SHARE, and the owner step
-    # and keep never both acted.
+    # Then tenant, connection and link came first, FOR SHARE, the owner step and
+    # keep never both acted, and a late 403's owner acted before the quarantine.
     [finalized] = locks.calls["finalize"]
     assert judge(finalized) == []
-    assert acting in {lock.phase for lock in finalized}
+    phases = dict.fromkeys(lock.phase for lock in finalized)
+    assert [phase for phase in phases if phase != "body"] == acting
     assert_call_invariants(
         recorder.trace, passes=[("returned", None)], sends=1, owned=frozenset(work)
     )
 
 
 AUTH_FAILED: Final = "exception:autenticacao_serpro_recusada:aberta"
-UNCERTAIN: Final = "issue:chamada_provedor_incerta:aberta"
 PROTOCOL: Final = {
     # case: (the protocol's replies, its sends, the work it owns)
     "success": ((protocol_reply(0),), 1, set()),
@@ -350,60 +380,60 @@ def test_a_lapsed_claim_takes_the_client_before_its_quarantine(
     )
 
 
-def test_notice_a_notice_and_a_second_401_owner_meet_at_the_client(
+def test_notice_a_second_401_owner_waits_at_the_tenant_a_notice_holds(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Given a protocol call answered 401 twice, its owner about to open the failure
-    # on the open cycle, and a notice holding the client row before that cycle.
+    # Given a protocol call answered 401 twice, about to finalize the second, whose
+    # owner is now finalize's owner step, and a notice holding the client row
+    # before its cycle (the probe :3506 asked for, as the holder probe, :2535).
     mod = sitfis()
     report, step, recorder = _protocol(world, monkeypatch)
     world.script(Reply(status=401), Reply(status=401))
     notice = Gate("notice", {"client": ("after", lock_on(ClientCompany))}, pause=True)
-    y0, ready = (
-        Gate("owner", pause=True),
-        Gate(
-            "owner",
-            {
-                "cycle": ("after", lock_on(ServiceCycle)),
-                "client": ("before", lock_on(ClientCompany)),
-            },
-        ),
-    )
-    y0.at(monkeypatch, work, "own_client_result", "owner")
-    ready.at(monkeypatch, work, "own_client_result", armed=True)
+    tenant = lock_on(Tenant)
+    y0, ready = Gate("owner", pause=True), Gate("owner", {"tenant": ("before", tenant)})
+    passed = Gate("owner", {"passed": ("after", tenant)})
+    finalize, finalized = call_protocol.finalize, list[object]()
+
+    def second(*args: Any) -> bool:  # noqa: ANN401
+        finalized.append(args)
+        if len(finalized) == 1:
+            return finalize(*args)
+        y0.hit("owner")
+        with connection.execute_wrapper(ready), connection.execute_wrapper(passed):
+            return finalize(*args)
+
+    monkeypatch.setattr(call_protocol, "finalize", second)
     origin = NoticeOrigin("notice", world.termo.client.pk, world.cycle.pk)
 
     def scope() -> object:
         with tenant_context(world.tenant_id):
             return lock_notice_scope(world.termo.actor, origin)
 
-    # When the owner holds the cycle (parent) or reaches the client (head).
+    def run() -> object:
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '2s'")
+        return mod._run(world.tenant_id, report.pk, step)
+
+    # When the second 401's finalization reaches the tenant row under a 2 s
+    # lock_timeout.
     outcome = recorder.run(
-        "race",
+        "probe",
         lambda: race(
             (Session("notice", scope, notice), notice),
-            (
-                Session("owner", lambda: mod._run(world.tenant_id, report.pk, step)),
-                ready,
-            ),
+            (Session("owner", run), ready),
             y0,
+            hold=True,
         ),
     )
     recorder.settle()
-    # Then the owner waited at the client: the notice commits, and the second 401
-    # is owned once on the cycle.
-    assert (notice.fired, ready.fired) == (
-        "client",
-        "cycle" if deadlocked(outcome) else "client",
-    )
-    assert outcome == {"notice": RETURNED, "owner": RETURNED}
-    assert [call.state for call in world.calls(step.operation)] == [CallState.FAILED]
-    assert_call_invariants(
-        recorder.trace,
-        passes=[("returned", outcome)],
-        sends=2,
-        owned=frozenset({AUTH_FAILED}),
-    )
+    # Then it timed out there and nowhere later, holding nothing: the owner waits
+    # before the client and the cycle, so it can no longer meet the notice.
+    assert (notice.fired, ready.fired, passed.fired) == ("client", "tenant", "")
+    timed_out = ("raised", "OperationalError", "55P03")
+    assert outcome == {"notice": RETURNED, "owner": timed_out}
+    assert [call.state for call in world.calls(step.operation)] == [CallState.STARTED]
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=2)
 
 
 def _guide(world: GuideWorld, monkeypatch: pytest.MonkeyPatch) -> Recorder:

@@ -40,7 +40,7 @@ from apps.integrations.models import FirmAuthorization, ProviderConnection
 from apps.integrations.operator_alerts import serpro_held
 from apps.integrations.serpro.firm_budget import FirmBudgetPolicy
 from apps.integrations.serpro.reauthentication import prior_401, schedule_firm_retry
-from apps.integrations.serpro.work import own_firm_result
+from apps.integrations.serpro.work import own_firm_denial, own_firm_result
 from apps.tenants.models import Tenant
 
 LEASE: Final = timedelta(seconds=120)
@@ -191,6 +191,17 @@ def observe_firm(
     ):
         raise IntentConflictError
     return created
+
+
+def _observe_late(
+    call: FirmProviderCall, late: FirmProviderCallAttempt, result: CallResult
+) -> None:
+    """Keep a late reply, owning a 403 its attempt never recorded (C4)."""
+    recorded = FirmProviderCallAttempt.objects.filter(
+        call=call, attempt_id=late.attempt_id, observation="result"
+    ).exists()
+    if observe_firm(call, late, result) and not recorded:
+        own_firm_denial(call, result.provider_code)
 
 
 def firm_reserve(
@@ -373,7 +384,7 @@ def firm_finalize(ticket: FirmClaim, result: CallResult) -> bool:
             occurred_at=call.dispatch_started_at or now,
         )
         if not current:
-            observe_firm(call, late, result)
+            _observe_late(call, late, result)
             return False
         if call.state != CallState.STARTED:
             if (
@@ -382,10 +393,10 @@ def firm_finalize(ticket: FirmClaim, result: CallResult) -> bool:
                     call=call, attempt_id=ticket.owner, observation="result"
                 ).exists()
             ):
-                observe_firm(call, late, result)
+                _observe_late(call, late, result)
             return False
         if call.lease_until is None or call.lease_until <= now:
-            observe_firm(call, late, result)
+            _observe_late(call, late, result)
             _uncertain(call)
             return False
         # A registration is never retried after an ambiguous outcome (INV-R6).
@@ -402,15 +413,25 @@ def firm_finalize(ticket: FirmClaim, result: CallResult) -> bool:
         call.version += 1
         call.updated_at = now
         call.save()
-        settle_firm_attempt(call)
+        finish_firm_attempt(call)
         return True
 
 
-def settle_firm_attempt(call: FirmProviderCall) -> None:
-    """Settle the attempt's firm reservation once its outcome is recorded."""
+def finish_firm_attempt(call: FirmProviderCall) -> None:
+    """Own the attempt's recorded outcome and settle its reservation, in the order.
+
+    A 401 or 403 owner comes before the reservation, an uncertainty issue after it
+    (review :2145). In `firm_finalize` the owner reads under the shared controls, so
+    a termo acceptance serializes with it at the connection (:2270, :3643).
+    """
+    uncertain = call.state == CallState.UNCERTAIN
+    if not uncertain:
+        own_firm_result(call)
     policy = _operation(call.operation).policy
     if isinstance(policy, FirmBudgetPolicy):
         policy.settle(call)
+    if uncertain:
+        own_firm_result(call)
 
 
 def _firm_perform_once(ticket: FirmClaim, adapter: FirmAdapter) -> CallResult:
@@ -439,6 +460,4 @@ def firm_perform(ticket: FirmClaim, adapter: FirmAdapter) -> CallResult:
         retry = firm_claim(ticket.tenant_id, ticket.call_id)
         if retry is not None:
             result = _firm_perform_once(retry, adapter)
-    with tenant_context(ticket.tenant_id):
-        own_firm_result(FirmProviderCall.objects.get(pk=ticket.call_id))
     return result
