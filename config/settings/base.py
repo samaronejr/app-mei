@@ -393,6 +393,12 @@ CREDENTIAL_ROUTE_EXEMPTIONS = {
         "Authentication, tenant RLS and live portfolio scope protect the card; "
         "decision commands recheck capability and version under their locks."
     ),
+    "ciencia-conclusive-resolution": (
+        "AXRM-022. The UUID and NF-e key identify private follow-up evidence. "
+        "Login, tenant RLS, live portfolio scope and cycles.operate authorize the "
+        "command; client, cycle, exception and version checks repeat under locks. "
+        "This records an external event and never authorizes a provider request."
+    ),
     "ciencia-xml-import": (
         "AXRM-022. The cycle UUID and received key identify a private XML import. "
         "Login, tenant RLS, live portfolio scope and cycles.operate protect it. "

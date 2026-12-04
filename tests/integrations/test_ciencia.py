@@ -259,6 +259,10 @@ def test_missing_authorization_date_uses_the_conservative_issue_date_and_owned_r
             "resolved_at": None,
         }
     ]
+    # The card shows the key's conservative basis (22-08 D-3; P4: the exact lines).
+    html = world.card(proposal)
+    assert "Autorização: não obtida · prazo: 2026-12-14." in html
+    assert "Base conservadora: emissão em 2026-09-15. O prazo será atualizado" in html
 
 
 def test_professional_annex_ii_note_shortens_the_unconditional_followup(
@@ -283,13 +287,14 @@ def test_professional_annex_ii_note_shortens_the_unconditional_followup(
             ),
         )
     world.documents = world.documents[:1]
-    world.registered()
+    proposal = world.registered()
     followup, entries = _entries(world)
     assert followup.client_visible is False
     assert followup.due_on == date(2026, 9, 25)
     assert entries[0]["deadline"] == "2026-09-25"
     assert entries[0]["general_deadline"] == "2026-12-14"
     assert entries[0]["deadline_rule"] == "annex_ii_minimum"
+    assert "prazo mais curto possivel (Anexo II)" in world.card(proposal)
 
 
 def test_staff_records_the_external_conclusive_resolution_without_a_provider_write(

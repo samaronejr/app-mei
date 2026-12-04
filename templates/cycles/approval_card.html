@@ -86,6 +86,7 @@ Empty collections share one compact line, and the technical identity of this ver
           <p class="mt-1 text-sm">Revisão: {{ document.review_state }} · vínculo {{ document.link_revision }} · {{ document.size }} bytes</p>
           <p class="text-sm">Verificação do arquivo: {{ document.intake_state }}</p>
         </li>{% endfor %}</ul>
+        {% if ciencia_followup %}{% include "integrations/_ciencia_followups.html" %}{% endif %}
       </section>{% endif %}
       {% if frozen.evidence %}<section class="ui-panel" aria-labelledby="frozen-evidence">
         <h2 id="frozen-evidence" class="ui-panel-heading">Evidências selecionadas</h2>
