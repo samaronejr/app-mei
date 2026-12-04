@@ -35,6 +35,7 @@ __all__ = [
     "epoch_floor",
     "read",
     "read_firm",
+    "read_protected",
     "record_epoch",
     "save_protected",
     "tenant_ids",
@@ -81,6 +82,17 @@ def save_protected(path: str, raw: bytes) -> None:
         _save(path, raw)
         if _bytes(path) != raw:
             raise JournalError
+    except (OSError, BotoCoreError, ClientError):
+        raise JournalError from None
+
+
+def read_protected(path: str) -> bytes:
+    """Read recovery bytes outside transactions under the same private store."""
+    assert_no_transaction()
+    if not path.startswith("provider-recovery/"):
+        raise JournalError
+    try:
+        return _bytes(path)
     except (OSError, BotoCoreError, ClientError):
         raise JournalError from None
 

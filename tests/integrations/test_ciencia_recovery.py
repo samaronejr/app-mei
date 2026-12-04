@@ -4,28 +4,47 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import timedelta
+from dataclasses import replace
+from datetime import date, timedelta
+from itertools import count
 from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
 
 import pytest
+from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
-from django.db import DatabaseError
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import DatabaseError, connection
+from django.test import override_settings
 from django.utils import timezone
 
-from apps.clients.models import Engagement
+from apps.clients.models import ClientCompany, Engagement
 from apps.core.tenancy import tenant_context
-from apps.integrations import call_dispatch, provider_journal
-from apps.integrations.call_models import CallState, ProviderCall
+from apps.cycles.models import Exception as CycleException
+from apps.integrations import (
+    call_contracts,
+    call_dispatch,
+    call_protocol,
+    call_reservation,
+    provider_journal,
+)
+from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
 from apps.integrations.call_protocol import begin_io, claim, reserve
 from apps.integrations.ciencia_models import CienciaRecord
+from apps.integrations.focus import ciencia_recovery
 from apps.integrations.focus.adapter import request_digest
-from apps.integrations.focus.capture_wire import digest
+from apps.integrations.focus.capture_wire import digest, response_key
 from apps.integrations.focus.ciencia_binding import registration_request
 from apps.integrations.journal_schema import JournalError
+from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.fakes.focus import FakeFocus
-from tests.integrations.capture_fixtures import START, key
+from tests.fakes.provider import Reply
+from tests.integrations.capture_fixtures import START, capture_api, key, page
 from tests.integrations.ciencia_fixtures import (
+    FOLLOW_UP,
     CienciaWorld,
+    accepted,
     ciencia_world,
     install_ciencia,
     outcome,
@@ -40,8 +59,9 @@ if TYPE_CHECKING:
     from django.core.files.base import File
     from pytest_django.fixtures import SettingsWrapper
 
-    from apps.integrations.call_contracts import Claim
+    from apps.integrations.call_contracts import CallResult, Claim
     from apps.integrations.call_dispatch import Dispatch
+    from apps.integrations.focus.ciencia_wire import CienciaAdapter
     from apps.integrations.journal_schema import JournalRecord
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -257,3 +277,461 @@ def test_the_read_recovery_is_verified_before_its_permit_is_issued(
         "request_digest": read.request_digest,
         "business_effect_key": digest(call.business_effect_key, "readback", "1"),
     }
+
+
+def test_a_start_whose_call_left_focus_gets_no_permit(world: CienciaWorld) -> None:
+    """KD-4 closes: `before_io` decodes what it stores again (gate review :3746)."""
+    call, ticket = _claimed(world)
+    with tenant_context(world.tenant_id):
+        ProviderCall.objects.filter(pk=call.pk).update(provider="serpro")
+    _no_permit(world, ticket)
+
+
+# 22-10c: a paused replay rebuilds each key from stored evidence only, through the real
+# command and never by calling `recover` (answer 3, gate review :5132).
+
+INCOMPLETE = "Provider reconciliation incomplete; keep PROVIDERS_PAUSED."
+OTHER = "00000000-0000-4000-8000-000000000001"
+
+
+def _replay() -> object:
+    """One paused replay: None once complete, or what it raised."""
+    with override_settings(PROVIDERS_PAUSED=True):
+        return outcome(
+            lambda: call_command(
+                "reconcile_provider_operations",
+                restore_ref=str(uuid4()),
+                stdout=io.StringIO(),
+            )
+        )
+
+
+def _truncate() -> None:
+    """Answer 3's one-table restore: TRUNCATE (0020 keeps it), never a DELETE."""
+    with connection.cursor() as cursor:
+        cursor.execute("RESET ROLE")
+        try:
+            cursor.execute("TRUNCATE integrations_cienciarecord")
+        finally:
+            cursor.execute("SET ROLE app_runtime")
+
+
+def _record(world: CienciaWorld) -> CienciaRecord:
+    with tenant_context(world.tenant_id):
+        record = CienciaRecord.objects.filter(document_key=key(1)).first()
+    assert record is not None, "no record for the key"
+    return record
+
+
+def _objects(call: ProviderCall) -> list[str]:
+    """Each attempt's recovery object, oldest first."""
+    starts = [
+        row
+        for row in provider_journal.read(call.tenant_id)
+        if row.call_id == call.pk and row.result is None
+    ]
+    return [
+        f"provider-recovery/ciencia/{row.tenant_id}/{row.call_id}-{row.attempt_id}.json"
+        for row in sorted(starts, key=lambda row: row.attempt_number)
+    ]
+
+
+def _rejournal(call: ProviderCall, *, days: int = 0, revision: str = "v1") -> None:
+    """Rewrite a call's receipts: a stored edit whose paths stay valid."""
+    for row in provider_journal.read(call.tenant_id):
+        if row.call_id == call.pk:
+            moved = replace(
+                row,
+                occurred_at=row.occurred_at + timedelta(days=days),
+                operation_revision=revision,
+            )
+            default_storage.delete(row.path)
+            default_storage.save(moved.path, ContentFile(moved.encode()))
+
+
+def _read_unconfirmed(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> tuple[ProviderCall, ProviderCall]:
+    """An uncertain write whose attributable GET was never confirmed (22-10b's c13).
+
+    Before it, one read crashed before its result (start only), one was reset, and
+    a 503 was retried by the same read: two attempts, their ids in claim order.
+    """
+    owners = count(1)
+    monkeypatch.setattr(call_reservation, "uuid4", lambda: UUID(int=next(owners)))
+    world.queued()
+    (call,) = world.calls()
+    world.uncertain(call, monkeypatch)
+    perform = call_protocol.perform
+
+    def crash(*_: object) -> None:
+        raise JournalError
+
+    def perform_then_lose(ticket: Claim, adapter: CienciaAdapter) -> CallResult:
+        result = perform(ticket, adapter)
+        adapter.guard.connection.close()
+        return result
+
+    replies = (provider_state(), Reply(reset=True), Reply(status=503), provider_state())
+    with FakeFocus(replies) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with monkeypatch.context() as crashed:
+            crashed.setattr(call_protocol, "record_result", crash)
+            world.reconcile(call)
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=2))
+        for _ in range(3):  # the lapsed read quarantined, then a reset, then a 503
+            world.reconcile(call)
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=3))
+        with monkeypatch.context() as lost:
+            lost.setattr(call_protocol, "perform", perform_then_lose)
+            world.reconcile(call)
+    reads = world.calls(operation="FC-CIE-R")
+    assert [(read.state, read.attempts) for read in reads] == [
+        (CallState.UNCERTAIN, 1),
+        (CallState.UNCERTAIN, 1),
+        (CallState.SUCCESS, 2),
+    ]
+    assert (world.calls()[0].state, _record(world).verified_at) == (
+        CallState.UNCERTAIN,
+        None,
+    )
+    return call, reads[-1]
+
+
+@pytest.mark.parametrize("pointer", ["kept", "lost"])
+def test_a_paused_replay_confirms_a_read_from_its_stored_evidence_only(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    pointer: str,
+) -> None:
+    """Twice, with no request: the stored page alone dates and confirms the key."""
+    call, read = _read_unconfirmed(world, settings, monkeypatch)
+    if pointer == "lost":  # a stored edit: the record kept its ordinal, not its read
+        with tenant_context(world.tenant_id):
+            CienciaRecord.objects.update(read_call=None)
+    with FakeFocus(()) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert (_replay(), _replay()) == (None, None)
+    assert fake.requests == []
+    record, at = _record(world), START + timedelta(hours=3)  # the read's own receipt
+    with tenant_context(world.tenant_id):
+        settled = ProviderCallAttempt.objects.filter(
+            call=call, observation="reconciliation"
+        ).count()
+        duties = CycleException.objects.filter(reason_code=FOLLOW_UP).count()
+    assert (world.calls()[0].state, settled, duties) == (CallState.RECONCILED, 1, 1)
+    assert (record.recovered, record.read_call_id, record.read_sequence) == (
+        True,
+        read.pk,
+        3,
+    )
+    assert (record.confirmed_at, record.verified_at, record.authorized_on) == (
+        at,
+        at,
+        date(2026, 9, 16),
+    )
+
+
+PAGE = provider_state(authorized_at="2026-09-17T08:00:00-03:00").body
+CORRUPTIONS: dict[str, tuple[str, object]] = {
+    "object-gone": ("write", None),
+    "not-json": ("write", b"{"),
+    "extra-field": ("write", {"extra": 1}),
+    "schema-type": ("write", {"schema_version": True}),
+    **{
+        name: ("write", {name: value})
+        for name, value in (
+            ("schema_version", 2),
+            ("tenant_id", OTHER),
+            ("client_id", OTHER),
+            ("environment", "homologacao"),
+            ("call_id", OTHER),
+            ("attempt_id", OTHER),
+            ("link_id", OTHER),
+            ("operation", "FC-CIE-R"),
+            ("request_key", "0" * 64),
+            ("request_digest", "0" * 64),
+            ("business_effect_key", "0" * 64),
+        )
+    },
+    **{
+        name: ("write", {name: str.upper})
+        for name in (
+            "owner_ref",
+            "engagement_ref",
+            "proposal_ref",
+            "cycle_ref",
+            "fiscal_revision_ref",
+            "record_id",
+        )
+    },
+    "ref-type": ("write", {"owner_ref": 7}),
+    "annex-type": ("write", {"annex_ii": 0}),
+    "ordinal-type": ("write", {"read_sequence": False}),
+    "ordinal-negative": ("write", {"read_sequence": -1}),
+    "issued-on": ("write", {"issued_on": "2026-02-30"}),
+    "issued-on-type": ("write", {"issued_on": 7}),
+    "authorized-on": (
+        "write",
+        {"authorized_on": "16/09/2026", "date_basis": "authorization_date"},
+    ),
+    "date-basis": ("write", {"date_basis": "authorization_date"}),
+    "read-ordinal": ("read", {"read_sequence": 2}),
+    "retried-attempt": ("retried", {"extra": 1}),
+    "revision": ("revision", "v2"),
+    "page-gone": ("page", None),
+    "page-altered": ("page", PAGE),
+    "page-over-limit": ("limit", None),
+    "recipient-moved": ("client", "99888777000166"),
+    **{
+        f"record-{name}": ("record", {name: value})
+        for name, value in (
+            ("id", OTHER),
+            ("proposal_ref", OTHER),
+            ("cycle_ref", OTHER),
+            ("fiscal_revision_ref", OTHER),
+            ("engagement_ref", OTHER),
+            ("issued_on", date(2026, 9, 14)),
+            ("annex_ii", True),
+        )
+    },
+    "record-call": ("record-call", None),
+}
+
+
+def _corrupt(
+    world: CienciaWorld,
+    call: ProviderCall,
+    read: ProviderCall,
+    corruption: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, change = CORRUPTIONS[corruption]
+    page_path = response_key(read, page=True)
+    with tenant_context(world.tenant_id):
+        if target == "record":
+            assert isinstance(change, dict)
+            CienciaRecord.objects.update(**change)
+        elif target == "record-call":  # the record names another of its calls
+            CienciaRecord.objects.update(call=read)
+        elif target == "client":
+            ClientCompany.objects.filter(pk=call.client_id).update(cnpj=change)
+        elif target == "revision":
+            ProviderCall.objects.filter(pk=read.pk).update(operation_revision=change)
+    if target == "revision":
+        _rejournal(read, revision="v2")
+    if target == "limit":
+        with default_storage.open(page_path, "rb") as stored:
+            size = len(stored.read())
+        monkeypatch.setattr(ciencia_recovery, "XML_LIMIT", size - 1, raising=False)
+    paths = {"write": (call, 0), "read": (read, -1), "retried": (read, 0)}
+    if target not in {*paths, "page"}:
+        return
+    path = (
+        page_path if target == "page" else _objects(paths[target][0])[paths[target][1]]
+    )
+    with default_storage.open(path, "rb") as stored:
+        raw = stored.read()
+    default_storage.delete(path)
+    if isinstance(change, dict):
+        data = json.loads(raw)
+        edits = {k: v(data[k]) if callable(v) else v for k, v in change.items()}
+        change = json.dumps({**data, **edits}).encode()
+    if isinstance(change, bytes):
+        default_storage.save(path, ContentFile(change))
+
+
+@pytest.mark.parametrize("corruption", list(CORRUPTIONS))
+def test_a_replay_refuses_evidence_no_longer_exact_and_confirms_nothing(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    corruption: str,
+) -> None:
+    """Each stored corruption keeps providers paused and the write unconfirmed."""
+    call, read = _read_unconfirmed(world, settings, monkeypatch)
+    _corrupt(world, call, read, corruption, monkeypatch)
+    with FakeFocus(()) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        refused = _replay()
+    assert (type(refused), str(refused)) == (CommandError, INCOMPLETE)
+    assert fake.requests == []
+    record = _record(world)
+    assert (world.calls()[0].state, record.verified_at, record.authorized_on) == (
+        CallState.UNCERTAIN,
+        None,
+        None,
+    )
+
+
+OWNERS = (
+    "named-seated",
+    "inactive-seat",
+    "inactive-user",
+    "absent-seat",
+    "seat-elsewhere",
+    "no-owner",
+)
+
+
+def _revoke(world: CienciaWorld, owner: str) -> None:
+    """The client's owner moves to the actor; the named one may lose its seat."""
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        current = None if owner == "no-owner" else graph.actor
+        Engagement.objects.update(responsible=current)
+        seats = Membership.objects.filter(
+            tenant_id=world.tenant_id, client__isnull=True
+        )
+        named = seats.filter(user=graph.staff)
+        if owner in {"inactive-seat", "seat-elsewhere"}:
+            assert named.update(is_active=False) == 1
+        elif owner == "absent-seat":
+            assert named.delete()[0] == 1
+        elif owner == "no-owner":  # and no firm fallback either
+            seats.update(is_active=False)
+    if owner == "inactive-user":
+        graph.staff.is_active = False
+        graph.staff.save(update_fields=["is_active"])
+    elif owner == "seat-elsewhere":  # an active seat, but in another firm
+        other = Tenant.objects.create(name="Escritorio Beta", slug="beta")
+        Membership.objects.create(
+            user=graph.staff, tenant=other, role=TenantRole.STAFF_ACCOUNTANT
+        )
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_a_truncated_record_is_recreated_from_its_objects_for_its_current_owner(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+) -> None:
+    """Answer 3: TRUNCATE the record table, then replay (REC ref :341's arms)."""
+    with tenant_context(world.tenant_id):  # the write names the staff as its owner
+        Engagement.objects.update(responsible=world.graph.staff)
+    _call, read = _read_unconfirmed(world, settings, monkeypatch)
+    before = _record(world)
+    _truncate()
+    _revoke(world, owner)
+    with FakeFocus(()) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        result = _replay()
+    assert fake.requests == []
+    if owner == "no-owner":
+        assert (type(result), str(result)) == (CommandError, INCOMPLETE)
+        with tenant_context(world.tenant_id):
+            assert not CienciaRecord.objects.exists()
+        return
+    assert result is None, result
+    record = _record(world)
+    expected = world.graph.staff if owner == "named-seated" else world.graph.actor
+    kept = (
+        *("pk", "call_id", "proposal_ref", "cycle_ref", "fiscal_revision_ref"),
+        *("engagement_ref", "issued_on", "annex_ii"),
+    )
+    assert [getattr(record, name) for name in kept] == [
+        getattr(before, name) for name in kept
+    ]
+    assert (record.owner_id, record.recovered, record.read_call_id) == (
+        expected.pk,
+        True,
+        read.pk,
+    )
+    assert (record.read_sequence, record.confirmed_at, record.authorized_on) == (
+        3,
+        START + timedelta(hours=3),
+        date(2026, 9, 16),
+    )
+    with tenant_context(world.tenant_id):
+        duty = CycleException.objects.get(reason_code=FOLLOW_UP)
+    assert (duty.owner_id, world.calls()[0].state) == (
+        expected.pk,
+        CallState.RECONCILED,
+    )
+
+
+@pytest.mark.parametrize(
+    "read", [False, True], ids=["registered", "registered-then-read"]
+)
+def test_a_registered_write_is_recreated_from_its_own_receipt_first(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    read: bool,
+) -> None:
+    """Its receipt confirms the key; a later read keeps that, even journaled first."""
+    world.queued()
+    (call,) = world.calls()
+    ticks = count(1)  # each reading of the clock a later instant (22-10b's D-5)
+    monkeypatch.setattr(
+        timezone, "now", lambda: START + timedelta(microseconds=next(ticks))
+    )
+    prepare = ciencia_recovery._prepare
+
+    def known(receipt: JournalRecord) -> CienciaRecord:
+        """The key's verified day and Annex II note, known before its start (P4)."""
+        record = prepare(receipt)
+        record.authorized_on, record.annex_ii = date(2026, 9, 17), True
+        with tenant_context(receipt.tenant_id):
+            record.save(update_fields=["authorized_on", "annex_ii"])
+        return record
+
+    replies = (accepted(), provider_state()) if read else (accepted(),)
+    with FakeFocus(replies) as fake, monkeypatch.context() as seam:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        seam.setattr(ciencia_recovery, "_prepare", known)
+        assert getattr(world.post(call), "state", None) == CallState.SUCCESS
+        assert not read or world.reconcile(call) is True
+    before = _record(world)
+    (receipt,) = [
+        row
+        for row in provider_journal.read(world.tenant_id)
+        if row.call_id == call.pk and row.result is not None
+    ]
+    if read:  # its receipts move a month on, after its read's: still valid paths
+        _rejournal(call, days=31)
+    _truncate()
+    with FakeFocus(()) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert _replay() is None
+    assert fake.requests == []
+    record, reads = _record(world), world.calls(operation="FC-CIE-R")
+    assert (record.confirmed_at, record.annex_ii, record.recovered) == (
+        receipt.occurred_at + timedelta(days=31 * read),
+        True,
+        True,
+    )
+    assert (record.read_call_id, record.read_sequence, record.authorized_on) == (
+        reads[0].pk if read else None,
+        len(reads),
+        date(2026, 9, 16) if read else date(2026, 9, 17),
+    )
+    assert record.cycle_exception_id == before.cycle_exception_id is not None
+
+
+def test_a_replay_runs_each_recover_once_after_every_call_is_restored(
+    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One callback per distinct `recover`, with every receipt, once `_restore` ran."""
+    _call, _read = _read_unconfirmed(world, settings, monkeypatch)
+    with FakeFocus((page([]),)) as fake:  # a capture read journaled without `recover`
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        capture_api().synchronize(world.tenant_id, world.capture.stream().pk)
+    recover, version = vars(ciencia_recovery).get("recover"), world.calls()[0].version
+    seen: list[tuple[list[str], bool]] = []
+
+    def spy(records: list[JournalRecord]) -> None:
+        operations = sorted({row.operation for row in records})
+        seen.append((operations, world.calls()[0].version > version))
+        assert recover is not None
+        recover(records)
+
+    for name, operation in list(call_contracts._OPERATIONS.items()):
+        if getattr(operation, "recover", None) is not None:
+            spied = replace(operation, recover=spy)
+            monkeypatch.setitem(call_contracts._OPERATIONS, name, spied)
+    assert _replay() is None
+    assert seen == [(["FC-CIE", "FC-CIE-R", "FC-NFE"], True)]
+    assert world.calls()[0].state == CallState.RECONCILED

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from hashlib import sha256
 from html import unescape
@@ -148,9 +148,9 @@ def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
     """Install FC-CIE's complete policy and its exact read, for this one test.
 
     Production registers nothing until 22-14; at 22-11 this gives way to the shipped
-    `register()`, and FC-CIE-R gains `recover` at 22-10c. Resolved at call time: a
-    parent without a policy installs nothing, and its protocol refuses the
-    unregistered operation on its own.
+    `register()`. Resolved at call time: a parent without a policy installs nothing,
+    and its protocol refuses the unregistered operation on its own; one without
+    `recover` (22-10c) installs both operations without it, and replays nothing.
     """
     if find_spec("apps.integrations.focus.ciencia_policy") is None:
         return
@@ -160,6 +160,7 @@ def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
         ciencia_recovery,
     )
 
+    recover = vars(ciencia_recovery).get("recover")
     operation = call_contracts.Operation(
         "FC-CIE",
         "focus",
@@ -171,6 +172,8 @@ def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
         decision_lock=ciencia_policy.decision_lock,
         before_io=ciencia_recovery.before_io,
     )
+    if recover is not None:
+        operation = replace(operation, recover=recover)
     monkeypatch.setitem(call_contracts._OPERATIONS, "FC-CIE", operation)
     if hasattr(ciencia_policy, "read_authority"):
         read = call_contracts.Operation(
@@ -183,6 +186,8 @@ def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
             BudgetPolicy(ciencia_policy.read_authority),
             before_io=ciencia_recovery.before_io,
         )
+        if recover is not None:
+            read = replace(read, recover=recover)
         monkeypatch.setitem(call_contracts._OPERATIONS, "FC-CIE-R", read)
 
 
