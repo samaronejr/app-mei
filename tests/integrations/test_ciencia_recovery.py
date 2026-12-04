@@ -15,7 +15,7 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import DatabaseError, connection
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import override_settings
 from django.utils import timezone
 
@@ -37,6 +37,7 @@ from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest, response_key
 from apps.integrations.focus.ciencia_binding import registration_request
 from apps.integrations.journal_schema import JournalError
+from apps.integrations.models import IntegrationIssue, IssueReason
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
@@ -51,6 +52,7 @@ from tests.integrations.ciencia_fixtures import (
     provider_state,
     register_ciencia,
     request_of,
+    worker,
 )
 
 if TYPE_CHECKING:
@@ -201,6 +203,92 @@ def test_unverified_recovery_never_authorizes_a_post(
     state = CallState.RECONCILED if recorded else CallState.UNCERTAIN
     assert [(row.state, row.attempts) for row in world.calls()] == [(state, 1)]
     assert len(world.calls(operation="FC-CIE-R")) == recorded
+
+
+@pytest.mark.parametrize("failure", ["write", "readback", "record"])
+def test_the_worker_quarantines_a_failed_start_and_never_posts(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """The worker's half of :4163 and :5644 (22-11a; ref REC :389-:422).
+
+    The worker's start fails its own check and nothing is sent. Its next pass
+    quarantines the lapsed start with an uncertainty issue; only the record's exact
+    GET reconciles it, and with no record nothing is ever read.
+    """
+    api = worker()
+    proposal = world.queued()
+    save = default_storage.save
+    read = default_storage.open
+
+    def broken_save(
+        name: str, content: File[bytes], max_length: int | None = None
+    ) -> str:
+        if name.startswith("provider-recovery/ciencia/") and failure == "write":
+            message = "synthetic recovery write failure"
+            raise OSError(message)
+        return save(name, content, max_length=max_length)
+
+    def broken_read(name: str, mode: str = "rb") -> File[bytes] | io.BytesIO:
+        if name.startswith("provider-recovery/ciencia/") and failure == "readback":
+            return io.BytesIO(b"{}")
+        return read(name, mode)
+
+    def unrecorded(**_: object) -> object:
+        message = "synthetic record write failure"
+        raise DatabaseError(message)
+
+    recorded = failure != "record"
+    with FakeFocus((provider_state(),)) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with monkeypatch.context() as broken:
+            broken.setattr(default_storage, "save", broken_save)
+            broken.setattr(default_storage, "open", broken_read)
+            if not recorded:
+                broken.setattr(CienciaRecord.objects, "get_or_create", unrecorded)
+            refused = outcome(lambda: api.process_batch(world.tenant_id, proposal.pk))
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=1))
+        for _ in range(2):  # the lapsed start is quarantined once, never sent
+            assert (
+                outcome(lambda: api.process_batch(world.tenant_id, proposal.pk)) is None
+            )
+        (call,) = world.calls()
+        with tenant_context(world.tenant_id):
+            issues = list(
+                IntegrationIssue.objects.filter(
+                    reason=IssueReason.CHAMADA_PROVEDOR_INCERTA, service="FC-CIE"
+                ).values_list("evidence_refs", flat=True)
+            )
+        assert (call.state, issues) == (CallState.UNCERTAIN, [[str(call.pk)]])
+        assert world.reconcile(call) is recorded
+    assert isinstance(refused, JournalError if recorded else DatabaseError), refused
+    assert [request.method for request in fake.requests] == ["GET"] * recorded
+    state = CallState.RECONCILED if recorded else CallState.UNCERTAIN
+    assert [(row.state, row.attempts) for row in world.calls()] == [(state, 1)]
+    assert len(world.calls(operation="FC-CIE-R")) == recorded
+
+
+def test_recovery_call_remains_unique_within_its_client(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    """One record per registration call (ref REC :317-:335), reached by the worker."""
+    api = worker()
+    proposal = world.queued()
+    with FakeFocus((accepted(), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert outcome(lambda: api.process_batch(world.tenant_id, proposal.pk)) is None
+    with tenant_context(world.tenant_id):
+        record = CienciaRecord.objects.get(call_id=world.calls()[0].pk)
+        record.pk = uuid4()
+        record.document_key = key(2)
+        with (
+            pytest.raises(IntegrityError, match="cienciarecord_call_uniq"),
+            transaction.atomic(),
+        ):
+            record.save(force_insert=True)
+        assert CienciaRecord.objects.count() == 1
 
 
 @pytest.mark.parametrize("unbound", ["request_digest", "business_effect_key"])

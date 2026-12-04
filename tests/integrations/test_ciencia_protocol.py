@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -20,7 +20,7 @@ from apps.integrations.call_contracts import (
 )
 from apps.integrations.call_models import CallState, ProviderCall, ProviderEffectBarrier
 from apps.integrations.call_protocol import begin_io, claim, reserve
-from apps.integrations.focus import ciencia_binding
+from apps.integrations.focus import ciencia_binding, ciencia_policy
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest
 from apps.integrations.models import ClientProviderLink, ProviderConnection
@@ -188,6 +188,31 @@ def test_production_still_registers_no_ciencia_operation() -> None:
     for operation in ("FC-CIE", "FC-CIE-R"):  # 22-10a's read included
         with pytest.raises(AdmissionDeniedError):
             call_contracts.operation_for(operation)
+
+
+def test_register_installs_exactly_what_the_fixture_installs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """22-11a pins the shipped `register()` to `install_ciencia`, field by field.
+
+    Each runs on its own copy of the registry, never the live one, which still
+    registers neither operation (gate review :5903, answer 4).
+    """
+    assert hasattr(ciencia_policy, "register"), "AXRM-022 22-11 must ship register()."
+    codes = {"FC-CIE", "FC-CIE-R"}
+    live = call_contracts._OPERATIONS
+    monkeypatch.setattr(call_contracts, "_OPERATIONS", dict(live))
+    install_ciencia(monkeypatch)
+    installed = call_contracts._OPERATIONS
+    shipped = dict(live)
+    monkeypatch.setattr(call_contracts, "_OPERATIONS", shipped)
+    ciencia_policy.register()
+    assert (set(shipped) - set(live), set(installed) - set(live)) == (codes, codes)
+    for code in sorted(codes):
+        for field in fields(call_contracts.Operation):
+            pinned = getattr(installed[code], field.name)
+            assert getattr(shipped[code], field.name) == pinned, (code, field.name)
+    assert not codes & set(live)
 
 
 @pytest.mark.django_db(transaction=True)
