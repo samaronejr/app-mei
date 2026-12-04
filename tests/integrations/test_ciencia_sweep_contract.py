@@ -80,7 +80,11 @@ def test_duplicate_barrier_call_does_not_abort_sweep_before_later_work(
             assert not CienciaRecord.objects.filter(call=duplicate_call).exists()
         world.documents = (later_document,)
         later = world.queued(occurrence=3)
-        assert run() == 1
+        with patch.object(
+            tasks, "reconcile_ciencia", wraps=ciencia.reconcile_ciencia, create=True
+        ) as recover:
+            visited = run()
+        assert (visited, recover.call_args_list) == (1, [])
         assert [row.state for row in world.calls()] == [
             CallState.SUCCESS,
             CallState.UNCERTAIN,
@@ -472,8 +476,11 @@ def test_sweep_quarantines_recordless_failed_start_before_later_work(
 
         world.documents = (later,)
         later_proposal = world.queued(occurrence=2)
-        assert run() == 1  # only the new work, not the recordless write
-        assert run() == 0
+        with patch.object(
+            tasks, "reconcile_ciencia", wraps=ciencia.reconcile_ciencia, create=True
+        ) as recover:
+            visits = [run(), run()]
+        assert (visits, recover.call_args_list) == ([1, 0], [])
     calls = {call.pk: call for call in world.calls()}
     still_quarantined = calls.pop(started.pk)
     (completed,) = calls.values()

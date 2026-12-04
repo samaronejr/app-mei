@@ -27,6 +27,7 @@ from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.focus import tasks
 from config.celery import app
 from tests.fakes.focus import FakeFocus
+from tests.fakes.provider import Reply
 from tests.integrations.capture_fixtures import START, key
 from tests.integrations.ciencia_fixtures import (
     accepted,
@@ -120,6 +121,63 @@ def test_scheduled_dispatch_runs_only_the_frozen_finite_queue(
     assert (after.pk, after.state, after.attempts) == (before.pk, CallState.SUCCESS, 1)
     with tenant_context(world.tenant_id):
         assert CycleEvent.objects.filter(type="ciencia_registrada").count() == 1
+
+
+def test_scheduled_uncertain_write_is_reconciled_without_another_post(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    run = dispatcher()
+    world.documents = world.documents[:1]
+    world.queued()
+    with FakeFocus((Reply(reset=True), provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        assert run() == 1
+        (write,) = world.calls()
+        assert (write.state, write.attempts) == (CallState.UNCERTAIN, 1)
+
+        # Recovered history can retain the record after losing the old approval.
+        peer = connections.create_connection(DEFAULT_DB_ALIAS)
+        try:
+            peer.set_autocommit(False)
+            with peer.cursor() as cursor:
+                cursor.execute("SET LOCAL ROLE app_runtime")
+                cursor.execute(
+                    "SELECT set_config('app.tenant_id', %s, true)",
+                    [str(world.tenant_id)],
+                )
+                cursor.execute(
+                    "UPDATE integrations_providercall"
+                    " SET proposal_id = NULL, fiscal_revision_id = NULL WHERE id = %s",
+                    [write.pk],
+                )
+                assert cursor.rowcount == 1
+            peer.commit()
+        finally:
+            peer.close()
+        assert run() == 1, "record-backed uncertainty needs its own exact GET"
+        (recovered,) = world.calls()
+        (read,) = world.calls(operation="FC-CIE-R")
+        assert (recovered.pk, recovered.state, recovered.attempts) == (
+            write.pk,
+            CallState.RECONCILED,
+            1,
+        )
+        assert (read.state, read.proposal_id, read.fiscal_revision_id) == (
+            CallState.SUCCESS,
+            None,
+            None,
+        )
+        assert run() == 0
+        with tenant_context(world.tenant_id):
+            ProviderCall.objects.filter(pk=write.pk).update(state=CallState.UNCERTAIN)
+        assert run() == 0, "already verified history must not be visited"
+    assert [(request.method, request.path) for request in fake.requests] == [
+        ("POST", f"/v2/nfes_recebidas/{key(1)}/manifesto"),
+        (
+            "GET",
+            f"/v2/nfes_recebidas/{key(1)}?cnpj={world.graph.client.cnpj}&completa=1",
+        ),
+    ]
 
 
 @pytest.mark.parametrize("switch", ["PROVIDERS_PAUSED", "FOCUS_PAUSED"])
