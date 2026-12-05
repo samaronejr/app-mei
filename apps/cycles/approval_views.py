@@ -337,7 +337,8 @@ def _card(
             {
                 **row,
                 "event_label": FISCAL_EVENT_LABELS.get(
-                    (row["resolution"] or {}).get("event"), "Evento não identificado"
+                    (row["resolution"] or {}).get("event", ""),
+                    "Evento não identificado",
                 ),
                 "checked_at": (
                     datetime.fromisoformat(checked_at)
