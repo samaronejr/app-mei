@@ -11,7 +11,7 @@ from apps.delivery.models import AutomationPause
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.capture import sweep
-from apps.integrations.focus.ciencia import process_registration
+from apps.integrations.focus.ciencia import process_registration, reconcile_ciencia
 
 DISPATCH_LIMIT = 100
 
@@ -47,6 +47,7 @@ def dispatch_ciencia() -> int:
                         CallState.CLAIMED,
                         CallState.STARTED,
                         CallState.SUCCESS,
+                        CallState.UNCERTAIN,
                     ),
                 )
                 .annotate(
@@ -57,11 +58,15 @@ def dispatch_ciencia() -> int:
                     Q(proposal__isnull=False, fiscal_revision__isnull=False)
                     | Q(has_recovery=True)
                 )
+                .exclude(state=CallState.UNCERTAIN, has_recovery=False)
                 .filter(read_verified=False)
                 .order_by("created_at", "pk")
-                .values_list("pk", flat=True)[:DISPATCH_LIMIT]
+                .values_list("pk", "state")[:DISPATCH_LIMIT]
             )
-        for call_id in pending:
-            process_registration(tenant_id, call_id)
+        for call_id, state in pending:
+            if state == CallState.UNCERTAIN:
+                reconcile_ciencia(tenant_id, call_id)
+            else:
+                process_registration(tenant_id, call_id)
             visited += 1
     return visited
