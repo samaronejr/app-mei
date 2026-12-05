@@ -12,29 +12,48 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from celery import Task
 from django.conf import settings
 from django.db import DatabaseError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
+from django.test import override_settings
 from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
+from apps.integrations import call_protocol, provider_replay
 from apps.integrations.call_models import CallState
+from apps.integrations.call_state import Disposition, dispose
 from apps.integrations.serpro import payments as payment_service
 from apps.integrations.serpro import tasks
 from apps.integrations.serpro.models import PaymentPage, PaymentQuery
+from apps.integrations.serpro.pagtoweb import PAGE_SIZE
 from apps.integrations.serpro.payments import open_payment_query
 from apps.integrations.serpro.qualification import synthetic_termo
-from tests.integrations.pagtoweb_support import WINDOW, World, darfs, item, page, world
+from apps.obligations.models import FederalConsultation
+from apps.tenants.models import TenantRole
+from tests.integrations.pagtoweb_support import (
+    WINDOW,
+    World,
+    darfs,
+    denied,
+    item,
+    page,
+    world,
+)
 from tests.integrations.test_migration_rollback import _as_migrator
 from tests.integrations.test_pagtoweb import runner, scheduled_query, settled
+from tests.integrations.test_pagtoweb_locked_pages import _expire, _page_call, _slot
 from tests.integrations.test_pagtoweb_ownership import (
     Stop,
     WorkerDiedError,
+    access,
     dies_right_after_paying,
     lease_runs_out,
     redeliver,
     run,
     stop_at,
+    stored,
+    untouched,
 )
 
 __all__ = ["world"]
@@ -56,11 +75,16 @@ KEPT_FIELDS = {
 }
 
 
-def paid_and_orphaned(world: World, monkeypatch: pytest.MonkeyPatch) -> PaymentQuery:
+def paid_and_orphaned(
+    world: World, monkeypatch: pytest.MonkeyPatch, *, full: bool = False
+) -> PaymentQuery:
     """A paid for page 1 of a scheduled consultation and died at once."""
     query = scheduled_query(world)
     dies_right_after_paying(monkeypatch, "owner")
-    world.script(page([item("DAS-KEPT-01", total=76.6, principal=None)]))
+    records = (
+        darfs(PAGE_SIZE) if full else [item("DAS-KEPT-01", total=76.6, principal=None)]
+    )
+    world.script(page(records))
     pool, first = runner("owner", lambda: run(query))
     with pytest.raises(WorkerDiedError):
         first.result(timeout=25)
@@ -71,6 +95,178 @@ def paid_and_orphaned(world: World, monkeypatch: pytest.MonkeyPatch) -> PaymentQ
 def kept(world: World) -> list[PaymentPage]:
     with tenant_context(world.termo.tenant.pk):
         return list(PaymentPage.objects.order_by("created_at"))
+
+
+def _lost_delivery(*_args: object, **_kwargs: object) -> None:
+    pytest.fail("No broker I/O is allowed while recovering a recorded page")
+
+
+def _new_reservation(*_args: object, **_kwargs: object) -> None:
+    pytest.fail("Recorded recovery may not reserve another page")
+
+
+@pytest.mark.parametrize("discover", [True, False], ids=["lost-message", "redelivery"])
+def test_a_restored_denial_is_settled_from_its_recorded_cause(
+    world: World, monkeypatch: pytest.MonkeyPatch, discover: bool
+) -> None:
+    code = "AcessoNegado-ICGERENCIADOR-022"
+    with tenant_context(world.termo.tenant.pk):
+        query = open_payment_query(
+            world.termo.client, WINDOW, actor=world.termo.actor, nonce="orphan-denial"
+        )
+    world.script(denied(code=code))
+
+    def die(*_args: object) -> bool:
+        raise SystemExit
+
+    with monkeypatch.context() as worker:
+        worker.setattr(call_protocol, "finalize", die)
+        with pytest.raises(SystemExit):
+            run(query)
+    monkeypatch.setattr(Task, "apply_async", _lost_delivery)
+    with override_settings(PROVIDERS_PAUSED=True):
+        provider_replay.reconcile(uuid4())
+        [call] = world.calls()
+        assert (call.state, call.provider_code) == (CallState.DENIED, code)
+        assert stored(world, query.pk).state == "em_andamento"
+        assert settled(world, query.pk)["receipts"] == []
+        lease_runs_out(world, query.pk)
+        liability = world.budget().known_liability
+        if discover:
+            access(world, TenantRole.STAFF_ACCOUNTANT)
+            tasks.purge_payment_pages.apply().get()
+        else:
+            # A surviving delivery is not evidence that lost messages are found.
+            redeliver(query)
+        assert stored(world, query.pk).state == "sem_procuracao"
+        assert stored(world, query.pk).failure_code == code
+        after = untouched(world, query.pk)
+        tasks.purge_payment_pages.apply().get()
+        assert untouched(world, query.pk) == after
+    with tenant_context(query.tenant_id):
+        receipt = FederalConsultation.objects.get()
+        assert receipt.provider_ref == str(call.pk)
+        assert receipt.scope_digest == call.request_digest
+    assert after["finished_events"] == 1
+    assert liability > 0
+    assert world.budget().known_liability == liability
+    assert len(world.sent()) == 1
+
+
+def test_discovery_adopts_kept_bytes_after_the_owner_is_gone(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    query = paid_and_orphaned(world, monkeypatch)
+    [saved] = kept(world)
+    [call] = world.calls()
+    assert (saved.query_id, saved.index, saved.call_id) == (query.pk, 0, call.pk)
+    assert call.state == CallState.SUCCESS
+    blocked = untouched(world, query.pk)
+    monkeypatch.setattr(Task, "apply_async", _lost_delivery)
+    tasks.purge_payment_pages.apply().get()
+    assert untouched(world, query.pk) == blocked
+    lease_runs_out(world, query.pk)
+    liability = world.budget().known_liability
+    tasks.purge_payment_pages.apply().get()
+    assert stored(world, query.pk).state == "encontrado"
+    assert kept(world) == []
+    assert settled(world, query.pk)["payments"] == 1
+    with tenant_context(query.tenant_id):
+        receipt = FederalConsultation.objects.get()
+        assert (receipt.provider_ref, receipt.scope_digest) == (
+            str(call.pk),
+            call.request_digest,
+        )
+    after = untouched(world, query.pk)
+    tasks.purge_payment_pages.apply().get()
+    assert untouched(world, query.pk) == after
+    assert after["finished_events"] == 1
+    assert world.budget().known_liability == liability
+    assert len(world.sent()) == 1
+
+
+def test_discovery_leaves_a_lapsed_lease_with_a_live_session_alone(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    query = scheduled_query(world)
+    stop = Stop()
+    stop_at(monkeypatch, "_settle_page", owner=stop)
+    world.script(page([item("DAS-LIVE-OWNER")]))
+    pool, first = runner("owner", lambda: run(query))
+    try:
+        assert stop.entered.wait(timeout=10)
+        lease_runs_out(world, query.pk)
+        before = untouched(world, query.pk)
+        tasks.purge_payment_pages.apply().get()
+        assert untouched(world, query.pk) == before
+        assert len(kept(world)) == 1
+    finally:
+        stop.release.set()
+        pool.shutdown(wait=True)
+    assert first.result(timeout=10) == "encontrado"
+
+
+def test_discovery_cannot_continue_after_a_full_kept_page(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    query = paid_and_orphaned(world, monkeypatch, full=True)
+    lease_runs_out(world, query.pk)
+    liability = world.budget().known_liability
+    monkeypatch.setattr(Task, "apply_async", _lost_delivery)
+    monkeypatch.setattr(payment_service, "reserve", _new_reservation)
+    tasks.purge_payment_pages.apply().get()
+    assert stored(world, query.pk).state == "em_andamento"
+    assert world.budget().known_liability == liability
+    assert len(world.sent()) == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "lapses"),
+    [
+        pytest.param(CallState.RESERVED, 1, id="reserved"),
+        pytest.param(CallState.CANCELLED, 1, id="cancelled-one"),
+        pytest.param(CallState.CANCELLED, 2, id="cancelled-two"),
+    ],
+)
+def test_discovery_does_not_treat_a_recovered_grant_as_a_result(
+    world: World, monkeypatch: pytest.MonkeyPatch, state: CallState, lapses: int
+) -> None:
+    query = scheduled_query(world)
+    call = _page_call(world, query)
+    with tenant_context(query.tenant_id):
+        PaymentQuery.objects.filter(pk=query.pk).update(state="em_andamento")
+        call.abandoned_leases = lapses - 1
+        call.save(update_fields=["abandoned_leases"])
+    ticket = call_protocol.claim(query.tenant_id, call.pk)
+    assert ticket is not None
+    _expire(ticket)
+    with tenant_context(query.tenant_id):
+        assert dispose(query.tenant_id, call.pk).kind == Disposition.ABANDONED_UNSENT
+        if state == CallState.CANCELLED:
+            # A restored consultation can still be open alongside a cancelled page.
+            call.refresh_from_db()
+            call.state = state
+            call.save(update_fields=["state"])
+    [recovered] = world.calls()
+    slot = _slot(recovered)
+    assert (recovered.state, recovered.abandoned_leases, slot.state) == (
+        state,
+        lapses,
+        "released",
+    )
+    before = untouched(world, query.pk)
+    monkeypatch.setattr(Task, "apply_async", _lost_delivery)
+    monkeypatch.setattr(payment_service, "reserve", _new_reservation)
+    tasks.purge_payment_pages.apply().get()
+    assert untouched(world, query.pk) == before
+    [after] = world.calls()
+    assert (after.pk, after.state, after.version) == (
+        recovered.pk,
+        recovered.state,
+        recovered.version,
+    )
+    held = _slot(after)
+    assert (held.pk, held.version, world.sent()) == (slot.pk, slot.version, [])
 
 
 def test_the_paid_page_is_kept_with_its_success_and_only_its_payment_fields(
