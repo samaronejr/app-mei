@@ -189,22 +189,26 @@ def verifies(call: ProviderCall) -> bool:
     )
 
 
-def _resolve_call(
+def _locked_call(
     client: ClientCompany, call: ConsultationCall, *, failure: str | None
 ) -> ProviderCall | None:
-    """Lock the actual protocol receipt before any client/domain locks or writes."""
+    """Validate the persisted receipt without ever waiting on a call row.
+
+    PAGTOWEB has already locked its page; standalone writers fail closed if
+    the call cannot be locked. Neither reads a stale result to write a receipt.
+    """
     if not call.provider_ref:
         if failure is None:
             msg = "Uma consulta concluída exige a chamada do provedor."
             raise ValidationError(msg)
         return None
     persisted = (
-        ProviderCall.objects.select_for_update(no_key=True)
+        ProviderCall.objects.select_for_update(no_key=True, skip_locked=True)
         .filter(pk=call.provider_ref, client_id=client.pk)
         .first()
     )
     if persisted is None:
-        msg = "Chamada do provedor não encontrada para este cliente."
+        msg = "Não foi possível bloquear a chamada do provedor para este cliente."
         raise ValidationError(msg)
     if (
         persisted.environment != call.environment
@@ -320,7 +324,7 @@ def record_payment_consultation(
         else FederalConsultationOutcome.NADA_LOCALIZADO
     )
     with transaction.atomic():
-        persisted = _resolve_call(client, call, failure=failure)
+        persisted = _locked_call(client, call, failure=failure)
         locked = ClientCompany.objects.select_for_update(no_key=True).get(pk=client.pk)
         subjects = _check_matches(locked, payments)
         if call.provider_ref:

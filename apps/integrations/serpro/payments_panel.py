@@ -529,14 +529,15 @@ def present_text(query: PaymentQuery, present: Present) -> str:
 def query_detail(
     query: PaymentQuery, pages: list[PageFact], present: Present | None = None
 ) -> str:
-    """Explain one ended consultation, then which of its pages were sent and billed.
+    """Explain the consultation's state and which of its pages were sent and billed.
 
     The page facts come from the consultation's recorded page calls and their
     attempts, never from its page counter (AXRM-045). With `present`, a refusal
     then states its recorded condition as it is now.
     """
     if query.state in ACTIVE_QUERY_STATES:
-        return "Consulta em andamento. A página é atualizada ao recarregar."
+        active = "Consulta em andamento. A página é atualizada ao recarregar."
+        return f"{active} {page_facts(pages)}" if any(p.sent for p in pages) else active
     if quota_refusal(query, pages):
         return f"{_quota_text(query, pages)} {page_facts(pages)}"
     detail = f"{_outcome(query)} {page_facts(pages)}"
