@@ -88,6 +88,10 @@ class FiscalEffect(Protocol):
         """Persist one unsent call per approved key, in the execution transaction."""
         ...
 
+    def statuses(self, proposal: ActionProposal) -> dict[str, str]:
+        """Return per-key provider certainty without issuing any request."""
+        ...
+
 
 # By action kind: empty in production until 22-14; tests register through a fixture.
 FISCAL_EFFECTS: dict[str, FiscalEffect] = {}

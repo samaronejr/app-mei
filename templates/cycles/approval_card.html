@@ -79,14 +79,29 @@ Empty collections share one compact line, and the technical identity of this ver
           <p class="break-all text-sm text-ink-600">{{ amount.name }} · {{ amount.rounding_rule }}</p>
         </li>{% endfor %}</ul>
       </section>{% endif %}
-      {% if frozen.documents %}<section class="ui-panel" aria-labelledby="frozen-documents">
+      {% if fiscal %}<section class="ui-panel" aria-labelledby="frozen-documents">
+        <h2 id="frozen-documents" class="ui-panel-heading">NF-e exatas · {{ frozen.documents|length }}</h2>
+        {% if fiscal_documents %}
+        <p class="px-4 pt-3 text-sm">Evento: ciência da operação. Ambiente: {{ frozen.payload.environment }}. Custo máximo: {{ frozen.payload.maximum_cost_microbrl }} microBRL.</p>
+        <ul class="grid gap-3 px-4 py-3">{% for document in fiscal_documents %}<li class="min-w-0 border-t border-ink-200 pt-3 first:border-t-0 first:pt-0" data-frozen-fiscal-document>
+          <p class="break-all font-semibold">{{ document.chave }}</p>
+          <p class="break-words text-sm">{{ document.issuer_name }} · {{ document.issuer|cnpj_mask }}</p>
+          <p class="text-sm">Valor: {{ document.value }} BRL · emissão: {{ document.date }}</p>
+          <p class="text-sm">Último dia para Ciência: {{ document.admission_deadline }}{% if document.deadline_basis == 'issue_date' %} · base conservadora: emissão, pois a autorização ainda não foi obtida{% else %} · base: autorização verificada{% endif %}.</p>
+          <p class="mt-1 text-sm" data-fiscal-call-state>{{ document.status }}</p>
+        </li>{% endfor %}</ul>
+        <p class="px-4 pb-3 text-sm">Após o registro de Ciência, o XML completo pode chegar pela sincronização. A manifestação conclusiva será tratada pela equipe fora do Axorim.</p>
+        <p class="px-4 pb-3 text-sm">Toda Ciência registrada exige uma manifestação conclusiva. A ausência de resposta por 90 dias tem os efeitos de confirmação da operação por silêncio.</p>
+        {% endif %}
+        {% if ciencia_followup %}{% include "integrations/_ciencia_followups.html" %}{% endif %}
+      </section>
+      {% elif frozen.documents %}<section class="ui-panel" aria-labelledby="frozen-documents">
         <h2 id="frozen-documents" class="ui-panel-heading">Documentos e revisão · {{ frozen.documents|length }}</h2>
         <ul class="grid gap-3 px-4 py-3">{% for document in frozen.documents %}<li class="min-w-0 border-t border-ink-200 pt-3 first:border-t-0 first:pt-0" data-frozen-document>
           {% if document.link_id %}<a class="ui-link break-all" href="{% url 'document-review' document.link_id %}">Conferir documento {{ document.document_id }}</a>{% endif %}
           <p class="mt-1 text-sm">Revisão: {{ document.review_state }} · vínculo {{ document.link_revision }} · {{ document.size }} bytes</p>
           <p class="text-sm">Verificação do arquivo: {{ document.intake_state }}</p>
         </li>{% endfor %}</ul>
-        {% if ciencia_followup %}{% include "integrations/_ciencia_followups.html" %}{% endif %}
       </section>{% endif %}
       {% if frozen.evidence %}<section class="ui-panel" aria-labelledby="frozen-evidence">
         <h2 id="frozen-evidence" class="ui-panel-heading">Evidências selecionadas</h2>
@@ -125,7 +140,7 @@ Empty collections share one compact line, and the technical identity of this ver
           <div class="min-w-0"><dt class="font-semibold">Política</dt><dd><code class="block break-all text-xs">{{ frozen.policy.hash }}</code></dd></div>
           <div class="min-w-0"><dt class="font-semibold">Conta de destino</dt><dd><code class="block break-all text-xs">{{ frozen.destination.account_id }}</code></dd></div>
           {% for recipient in recipients %}<div class="min-w-0"><dt class="break-all font-semibold">Contato · {{ recipient.name|default:recipient.address }}</dt><dd><code class="block break-all text-xs">{{ recipient.contact_id }}</code></dd></div>{% endfor %}
-          {% for document in frozen.documents %}<div class="min-w-0"><dt class="break-all font-semibold">Documento {{ document.document_id }}</dt><dd><span class="text-xs text-ink-600">SHA-256</span><code class="block break-all text-xs">{{ document.sha256 }}</code><span class="block break-all text-xs text-ink-600">Registro de verificação {{ document.scan_id }}</span></dd></div>{% endfor %}
+          {% if not fiscal or fiscal_documents %}{% for document in frozen.documents %}<div class="min-w-0">{% if fiscal %}<dt class="break-all font-semibold">NF-e {{ document.chave }}</dt><dd><span class="text-xs text-ink-600">Revisão fiscal {{ document.fiscal_revision_id }} · Resumo semântico</span><code class="block break-all text-xs">{{ document.semantic_digest }}</code></dd>{% else %}<dt class="break-all font-semibold">Documento {{ document.document_id }}</dt><dd><span class="text-xs text-ink-600">SHA-256</span><code class="block break-all text-xs">{{ document.sha256 }}</code><span class="block break-all text-xs text-ink-600">Registro de verificação {{ document.scan_id }}</span></dd>{% endif %}</div>{% endfor %}{% endif %}
           {% for source in observations %}<div class="min-w-0"><dt class="font-semibold">Observação · {{ source.source_label }}</dt><dd><code class="block break-all text-xs">{{ source.id }}</code></dd></div>{% endfor %}
         </dl>
       </details>
@@ -142,7 +157,7 @@ Empty collections share one compact line, and the technical identity of this ver
         <h2 id="approval-decision" class="ui-panel-heading">Decidir sobre estes efeitos</h2>
         <div class="grid gap-4 px-4 py-3">
         {% if effect_unavailable %}<p data-effect-unavailable>A ciência da operação ainda não pode ser decidida nem executada; este cartão é apenas histórico.</p>{% elif marker_conflict %}<p role="alert" data-marker-conflict>Há um registro de execução que não corresponde a esta proposta; nenhum controle está disponível.</p>{% elif marker_occupied %}<p data-marker-occupied>A chave desta ação já está ocupada; esta versão pode ser decidida, mas não pode ser executada.</p>{% endif %}
-        {% if execution %}<p>Efeito registrado em {{ execution.executed_at|data_hora }}.{% if proposal.action_kind == 'email_notice' %} O aviso foi colocado na fila; o resultado do servidor de e-mail está em Comunicação.{% endif %}</p>
+        {% if execution %}<p>{% if fiscal %}Lote colocado na fila em {{ execution.executed_at|data_hora }}. Confira o resultado de cada NF-e acima.{% else %}Efeito registrado em {{ execution.executed_at|data_hora }}.{% if proposal.action_kind == 'email_notice' %} O aviso foi colocado na fila; o resultado do servidor de e-mail está em Comunicação.{% endif %}{% endif %}</p>
         {% elif may_execute %}<form method="post">{% csrf_token %}
           <input type="hidden" name="expected_version" value="{{ proposal.version }}">
           <button class="ui-btn ui-btn-primary" name="action" value="execute" type="submit">Executar efeitos aprovados</button>

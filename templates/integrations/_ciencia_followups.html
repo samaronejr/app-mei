@@ -1,4 +1,4 @@
-<div class="border-t border-ink-200 px-4 py-3 text-sm" data-ciencia-followup>
+{% load ptbr %}<div class="border-t border-ink-200 px-4 py-3 text-sm" data-ciencia-followup>
   <p class="font-semibold">Acompanhamento: {{ ciencia_followup.exception.owner }}</p>
   <p>Prazo da pend&#234;ncia: {{ ciencia_followup.exception.due_on|date:"d/m/Y"|default:"Todas as entradas resolvidas" }} &#183; {{ ciencia_followup.exception.get_state_display }}.</p>
   <ul class="mt-3 grid gap-4">{% for row in ciencia_followup_rows %}
@@ -10,8 +10,8 @@
       <p>Prazo geral de 90 dias: {{ row.general_deadline }}. Sem evento conclusivo, a opera&#231;&#227;o passa a ter os efeitos de confirma&#231;&#227;o por sil&#234;ncio.</p>
       {% if row.resolution %}
         <p class="mt-2 font-semibold" data-conclusive-resolved>Resolu&#231;&#227;o registrada:
-          {% if row.resolution.outcome == 'silence' %}confirma&#231;&#227;o por sil&#234;ncio em {{ row.resolution.confirmed_on }}. Aus&#234;ncia de evento atestada por {{ row.resolution.attested_by }}, fonte {{ row.resolution.source }}, consultada em {{ row.resolution.checked_at }}.
-          {% else %}evento {{ row.resolution.event }} em {{ row.resolution.registered_on }} &#183; protocolo <span class="break-all">{{ row.resolution.protocol }}</span>.{% endif %}
+          {% if row.resolution.outcome == 'silence' %}confirma&#231;&#227;o por sil&#234;ncio em {{ row.resolution.confirmed_on }}. Identificador de quem atestou a ausência: <span class="break-all">{{ row.resolution.attested_by }}</span>. Fonte: {{ row.resolution.source }}, consultada em {{ row.checked_at|data_hora }}.
+          {% else %}Evento oficial: {{ row.event_label }} em {{ row.resolution.registered_on }} &#183; protocolo <span class="break-all">{{ row.resolution.protocol }}</span>.{% endif %}
         </p>
       {% else %}
         <p class="mt-2 font-semibold">Manifesta&#231;&#227;o conclusiva pendente.</p>

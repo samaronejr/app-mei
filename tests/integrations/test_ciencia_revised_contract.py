@@ -1372,7 +1372,10 @@ def test_the_card_offers_each_unresolved_key_its_own_evidence_forms(
     assert resolved.status_code == 302, resolved.status_code
     rows = _keys(world.card(proposal))
     assert "confirmação por silêncio em 2026-12-15." in rows.get(key(1), "")
-    assert "evento nao_realizada em 2026-09-20" in rows.get(key(2), "")
+    assert "Identificador de quem atestou a ausência:" in rows[key(1)]
+    assert "consultada em 16/12/2026 08:00" in rows[key(1)]
+    assert "Evento oficial: Operação não realizada em 2026-09-20" in rows[key(2)]
+    assert "evento nao_realizada" not in rows[key(2)]
     assert ["<form" in row for row in rows.values()] == [False, False, True]
     # Neither a support visit nor a superuser, who holds no controls, gets a form.
     host = f"{graph.tenant.slug}.localhost"

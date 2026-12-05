@@ -32,7 +32,7 @@ from apps.cycles.approval_forms import (
     observation_status_label,
 )
 from apps.cycles.display_reads import operation_label
-from apps.cycles.effects.build import BuildError, initiation_capability
+from apps.cycles.effects.build import FISCAL_EFFECTS, BuildError, initiation_capability
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.manifest import ActionKind, kind_unavailable
 from apps.cycles.effects.markers import MarkerState, marker_state
@@ -89,6 +89,9 @@ REASON_LABELS = {
     "observation_unavailable": "Uma observação selecionada não está mais disponível.",
     "observation_period_mismatch": "A observação não pertence à competência do ciclo.",
     "proposal_expired": "A validade desta proposta terminou.",
+    "ciencia_window_expired": (
+        "O prazo legal de dez dias para registrar Ciência terminou."
+    ),
     "body_text_changed": "O texto da mensagem mudou.",
     "manifest_identity_changed": "O contexto fixado da proposta mudou.",
     "payload_changed": "O efeito proposto mudou.",
@@ -186,8 +189,22 @@ def _decision(
 # make the card audit-complete; bodies, headers and addressees are the payload
 # a support visit must not carry away.
 REDACTED_PAYLOAD_FIELDS = frozenset(
-    {"subject", "body", "from", "headers", "recipients"}
+    {
+        "subject",
+        "body",
+        "from",
+        "headers",
+        "recipients",
+        "document_details",
+        "conclusive_manifestation_note",
+    }
 )
+
+FISCAL_EVENT_LABELS = {
+    "confirmacao": "Confirmação da operação",
+    "desconhecimento": "Desconhecimento da operação",
+    "nao_realizada": "Operação não realizada",
+}
 
 
 class BadgeState(StrEnum):
@@ -218,7 +235,9 @@ def _redact_frozen(frozen: dict[str, Any]) -> dict[str, Any]:
     redacted = dict(payload)
     for field in REDACTED_PAYLOAD_FIELDS:
         if field in redacted:
-            redacted[field] = "•••" if field != "recipients" else []
+            redacted[field] = (
+                [] if field in {"recipients", "document_details"} else "•••"
+            )
     notice = redacted.get("notice")
     if isinstance(notice, dict):
         redacted["notice"] = {
@@ -295,6 +314,13 @@ def _card(
     live = not (unavailable or conflict)
     action_label, _contradicts = operation_label(proposal)
     fiscal = proposal.action_kind == ActionKind.FISCAL_MANIFESTATION
+    effect = (
+        FISCAL_EFFECTS.get(ActionKind.FISCAL_MANIFESTATION)
+        if fiscal and not in_support_mode()
+        else None
+    )
+    fiscal_statuses = effect.statuses(proposal) if effect else {}
+    default_status = "Aguardando execução" if effect else "Execução indisponível"
     followup = (
         ExceptionInternal.objects.select_related("exception")
         .filter(
@@ -310,6 +336,14 @@ def _card(
         [
             {
                 **row,
+                "event_label": FISCAL_EVENT_LABELS.get(
+                    (row["resolution"] or {}).get("event"), "Evento não identificado"
+                ),
+                "checked_at": (
+                    datetime.fromisoformat(checked_at)
+                    if (checked_at := (row["resolution"] or {}).get("checked_at"))
+                    else None
+                ),
                 "silence_allowed": row["authorized_on"] is not None
                 and date.fromisoformat(row["general_deadline"])
                 < timezone.localdate(now),
@@ -331,6 +365,11 @@ def _card(
             # Ruling 1: another revision's marker holds this intent; the decisions stay
             # available, but this proposal is never executed.
             "marker_occupied": marker is MarkerState.OCCUPIED,
+            "fiscal": fiscal,
+            "fiscal_documents": [
+                {**row, "status": fiscal_statuses.get(row["chave"], default_status)}
+                for row in frozen["payload"].get("document_details", [])
+            ],
             "ciencia_followup": followup,
             "ciencia_followup_rows": followup_rows,
             "may_resolve_ciencia": (

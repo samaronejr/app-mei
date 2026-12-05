@@ -3,12 +3,14 @@
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import timedelta
-from typing import Literal, assert_never
+from pathlib import Path
+from typing import assert_never
 
 import pytest
 from django.template.loader import render_to_string
 from django.utils import timezone
 from playwright.sync_api import expect
+from pytest_django.fixtures import SettingsWrapper
 from pytest_django.live_server_helper import LiveServer
 
 from apps.accounts.models import User
@@ -31,30 +33,28 @@ from tests.cycles.approval_fixtures import approval_graph
 from tests.cycles.completion_fixtures import completion_setup
 from tests.cycles.cycle_fixtures import CycleSetup
 from tests.cycles.publication_fixtures import publication_graph
+from tests.integrations.ciencia_fixtures import ciencia_world, register_ciencia
 from tests.portal.request_fixtures import portal_setup
 from tests.support import enrol_totp
 from tests.ui.factories import Firm
 
 OpenPage = Callable[[LiveFirm, User | None], BrowserPage]
-# AXRM-022-SCAFFOLD: the fiscal kind has no proposable scenario until 22-14 registers
-# its effect and chooser; the reference file returns in 22-14.
-LegacyKind = Literal[
-    ActionKind.EMAIL_NOTICE,
-    ActionKind.CLIENT_PUBLICATION,
-    ActionKind.CYCLE_COMPLETION,
-    ActionKind.REQUEST_WAIVER,
-]
-LEGACY_KINDS: tuple[LegacyKind, ...] = (
-    ActionKind.EMAIL_NOTICE,
-    ActionKind.CLIENT_PUBLICATION,
-    ActionKind.CYCLE_COMPLETION,
-    ActionKind.REQUEST_WAIVER,
-)
 
 
-def _scenario(kind: LegacyKind) -> tuple[CycleSetup, ActionProposal]:
+@pytest.fixture(name="scenario", params=list(ActionKind))
+def _scenario(
+    request: pytest.FixtureRequest,
+    settings: SettingsWrapper,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[CycleSetup, ActionProposal]:
     """Build an awaiting proposal through the real service for each effect."""
+    kind = ActionKind(request.param)
     match kind:
+        case ActionKind.FISCAL_MANIFESTATION:
+            register_ciencia(monkeypatch)
+            world = ciencia_world(settings, tmp_path, monkeypatch, received=1)
+            return world.graph, world.proposal()
         case ActionKind.EMAIL_NOTICE:
             email = approval_graph("destination-email")
             enrol_totp(email.graph.actor)
@@ -115,20 +115,17 @@ def _scenario(kind: LegacyKind) -> tuple[CycleSetup, ActionProposal]:
             assert_never(kind)
 
 
-def test_fiscal_alone_has_no_proposable_scenario_yet() -> None:
-    # AXRM-022-SCAFFOLD: propose refuses the fiscal kind until 22-14 registers it.
-    assert set(ActionKind) - set(LEGACY_KINDS) == {ActionKind.FISCAL_MANIFESTATION}
-
-
-@pytest.mark.parametrize("kind", LEGACY_KINDS)
 def test_real_cards_show_destinations_without_changing_frozen_effects(
-    kind: LegacyKind,
+    scenario: tuple[CycleSetup, ActionProposal],
     browser_server: LiveServer,
     open_page: OpenPage,
 ) -> None:
     # Given a real awaiting proposal and an owner allowed to preview its approval.
-    graph, proposal = _scenario(kind)
-    graph.tenant.features = ["cycles_r1", "bulk_r1"]
+    graph, proposal = scenario
+    kind = ActionKind(proposal.action_kind)
+    graph.tenant.features = list(
+        dict.fromkeys([*graph.tenant.features, "cycles_r1", "bulk_r1"])
+    )
     graph.tenant.save(update_fields=["features"])
     live = LiveFirm(
         firm=Firm(
@@ -163,6 +160,12 @@ def test_real_cards_show_destinations_without_changing_frozen_effects(
     opened.goto(live.url(f"/ciclos/lotes/{preview.pk}/"))
     card = page.locator("[data-bulk-approval]")
     expect(card).to_be_visible()
+    expect(card.locator("h4 [data-bulk-action]")).to_have_count(1)
+    expect(card.locator("h4 [data-bulk-action]")).not_to_be_empty()
+    if kind == ActionKind.FISCAL_MANIFESTATION:
+        expect(card.locator('[data-bulk-action="fiscal_manifestation"]')).to_have_text(
+            ["Registrar ciencia (lote)", "Registrar ciencia (lote)"]
+        )
     expect(card).to_contain_text(label)
     expect(card).not_to_contain_text("axorim")
     expect(card).not_to_contain_text(kind.value)
