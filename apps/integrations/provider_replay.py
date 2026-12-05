@@ -28,7 +28,12 @@ from apps.integrations.call_models import (
     ProviderEffectBarrier,
 )
 from apps.integrations.call_observations import meter, observe
-from apps.integrations.call_state import current_epoch, lock_controls, uncertain
+from apps.integrations.call_state import (
+    current_epoch,
+    lock_controls,
+    resolve_uncertainty,
+    uncertain,
+)
 from apps.integrations.call_unopened import is_unopened, rewind_unopened
 from apps.integrations.firm_calls import finish_firm_attempt, observe_firm
 from apps.integrations.journal_schema import (
@@ -200,8 +205,15 @@ def _restore(records: list[JournalRecord]) -> int:
         ):
             raise JournalError
         settles.append(_restore_attempt(call, record))
-    count = sum(settle() for settle in settles)
     latest = attempts[-1]
+    resolving = (
+        call.state == CallState.UNCERTAIN
+        and call.fence == latest.fence
+        and call.attempts == latest.attempt_number
+        and call.lease_owner == call.x_request_tag == latest.attempt_id
+        and latest.result is not None
+    )
+    count = sum(settle() for settle in settles)
     # Human decisions, later DB attempts and finished outcomes outlive older receipts.
     if (
         call.attempts > latest.attempt_number
@@ -250,6 +262,8 @@ def _restore(records: list[JournalRecord]) -> int:
     call.save()
     if call.state == CallState.UNCERTAIN:
         uncertain(call)
+    elif resolving:
+        resolve_uncertainty(call)
     return count
 
 

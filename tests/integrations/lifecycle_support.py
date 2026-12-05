@@ -66,6 +66,12 @@ REWOUND: Final = {
     *("fence", "lease_owner", "lease_until", "x_request_tag", "next_attempt_at"),
     *("dispatch_started_at", "finalized_at", "reserved_microbrl"),
 }
+# Only these fields change when the live wire guard proves a rewind.
+LIVE_REWIND: Final = {
+    *("attempts", "state", "reserved_microbrl", "dispatch_started_at"),
+    *("lease_owner", "lease_until", "http_status", "provider_code"),
+    *("response_digest", "next_attempt_at", "version"),
+}
 VETOED: Final = ("attempt_number", "outcome", "http_status", "provider_code")
 # What `reserve` and `firm_reserve` compare to find one intent.
 INTENT: Final = (
@@ -322,13 +328,46 @@ def _i3(
         # Only a pass declared a resolver (D5's replay or reconciliation) resolves an
         # uncertain call, or takes a first 401 to a later attempt its journal holds.
         resolved = resolving and (old["state"] == CallState.UNCERTAIN or moved)
-        if changed and not (released or reopened or resolved or rewound):
-            faults.append(f"I3 {where}: finished call {pk} rewrote {sorted(changed)}")
         slots = [
             [s for s in snap.slots if s["call_id"] == pk] for snap in (before, after)
         ]
-        if not resolved and slots[0] != slots[1]:
+        live_rewind = old["state"] == CallState.UNCERTAIN and _live_rewind(
+            old, new, changed, after, slots
+        )
+        if changed and not (released or reopened or resolved or rewound or live_rewind):
+            faults.append(f"I3 {where}: finished call {pk} rewrote {sorted(changed)}")
+        if not (resolved or live_rewind) and slots[0] != slots[1]:
             faults.append(f"I3 {where}: finished call {pk} changed its slots")
+
+
+def _live_rewind(
+    old: Row,
+    new: Row,
+    changed: set[str],
+    after: Snapshot,
+    slots: list[list[Row]],
+) -> bool:
+    """U4: only the former owner's exact unopened receipt permits this rewind."""
+    attempt = old["attempts"]
+    pk = old["id"]
+    proof = after.observations.get((pk, old["lease_owner"], "result"), {})
+    return (
+        changed <= LIVE_REWIND
+        and new.get("attempts") == attempt - 1
+        and old["lease_owner"] is not None
+        and proof.get("fence") == old["fence"]
+        and tuple(proof.get(name) for name in VETOED)
+        == (attempt, UNOPENED_RESULT.state, None, UNOPENED_RESULT.provider_code)
+        and (
+            proof.get("billed"),
+            proof.get("settled_microbrl"),
+            proof.get("response_digest"),
+        )
+        == ("nao", 0, "")
+        and _rewound(after, pk, new)
+        and len(slots[0]) == len(slots[1]) + 1
+        and slots[1] == [s for s in slots[0] if s["attempt_number"] != attempt]
+    )
 
 
 def _i4(
@@ -378,6 +417,7 @@ def assert_call_invariants(  # noqa: PLR0913 - the trace, then one argument per 
     passes: Sequence[tuple[object, ...]],
     sends: int,
     owned: frozenset[str] = frozenset(),
+    owned_at: Mapping[int, frozenset[str]] | None = None,
     queued: Mapping[int, Sequence[Queued]] | None = None,
     resolvers: Collection[str] = (),
 ) -> None:
@@ -403,9 +443,12 @@ def assert_call_invariants(  # noqa: PLR0913 - the trace, then one argument per 
         if snap.kind in {"pass", "settle"}:
             number = sum(prior.kind == "pass" for prior in trace[:index])
             declared = (queued or {}).get(number, ()) if snap.kind == "pass" else ()
+            step_owned = (
+                (owned_at or {}).get(number, owned) if snap.kind == "pass" else owned
+            )
             faults += [
                 f"lifecycle {where}: {wrong}"
-                for wrong in _lifecycle(snap, bound, owned, declared)
+                for wrong in _lifecycle(snap, bound, step_owned, declared)
             ]
     if sent != list(range(1, sends + 1)):
         faults.append(f"I1: the target's sends by attempt {sent}, declared {sends}")

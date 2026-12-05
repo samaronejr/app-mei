@@ -40,6 +40,7 @@ from apps.integrations.call_state import (
     current_epoch,
     dispose,
     lock_controls,
+    resolve_uncertainty,
     uncertain,
 )
 from apps.integrations.call_unopened import (
@@ -313,7 +314,9 @@ def abort_unopened(dispatch: Dispatch) -> None:
         attempt.attempts = receipt.attempt_number
         attempt.fence = receipt.fence
         meter(attempt, ticket.owner, UNOPENED_RESULT, receipt.occurred_at)
-        rewind_unopened(call, receipt)
+        was_uncertain = call.state == CallState.UNCERTAIN
+        if rewind_unopened(call, receipt) and was_uncertain:
+            resolve_uncertainty(call)
 
 
 def _live_lease(ticket: Claim | FirmClaim) -> datetime | None:

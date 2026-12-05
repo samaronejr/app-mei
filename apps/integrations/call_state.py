@@ -1,7 +1,10 @@
 """Database-only admission locks and uncertainty work for provider calls."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from django.conf import settings
@@ -32,10 +35,14 @@ from apps.integrations.models import (
     ClientProviderLink,
     IntegrationIssue,
     IssueReason,
+    IssueState,
     ProviderConnection,
 )
 from apps.integrations.operator_alerts import serpro_held
 from apps.tenants.models import Tenant
+
+if TYPE_CHECKING:
+    from django.db.models import QuerySet
 
 
 class Disposition(StrEnum):
@@ -322,6 +329,43 @@ def uncertain(call: ProviderCall) -> None:
     _own_uncertainty(call)
 
 
+def _active_uncertainty(call: ProviderCall) -> QuerySet[IntegrationIssue]:
+    return IntegrationIssue.objects.select_for_update().filter(
+        client_id=call.client_id,
+        reason=IssueReason.CHAMADA_PROVEDOR_INCERTA,
+        service=call.operation,
+        state__in=ACTIVE_ISSUE_STATES,
+    )
+
+
+def resolve_uncertainty(call: ProviderCall) -> None:
+    """Close proven, bound work after settlement, retaining its evidence history."""
+    ref = str(call.pk)
+    issue = _active_uncertainty(call).filter(evidence_refs__contains=[ref]).first()
+    if issue is None:
+        return
+    refs = set(issue.evidence_refs) - {ref}
+    try:
+        ids = [UUID(other) for other in refs]
+    except ValueError:
+        return
+    resolved = ProviderCall.objects.filter(
+        pk__in=ids, client_id=call.client_id, operation=call.operation
+    ).exclude(state=CallState.UNCERTAIN)
+    if refs and resolved.count() != len(refs):
+        return
+    issue.state = IssueState.RESOLVIDA
+    issue.version += 1
+    issue.updated_at = timezone.now()
+    issue.save(update_fields=["state", "version", "updated_at"])
+    record_event(
+        action="integrations.issue_resolved",
+        tenant_id=call.tenant_id,
+        obj=ObjectRef("IntegrationIssue", str(issue.pk)),
+        metadata={"reason": issue.reason, "service": issue.service, "call_ref": ref},
+    )
+
+
 def _own_uncertainty(call: ProviderCall) -> None:
     """Converge on AXRM-008's one active issue per client, reason and operation.
 
@@ -329,12 +373,7 @@ def _own_uncertainty(call: ProviderCall) -> None:
     uncertain call stays discoverable in `evidence_refs`. Without any owner the call
     stays quarantined but no unowned issue is opened (AXRM-008's rule).
     """
-    active = IntegrationIssue.objects.select_for_update().filter(
-        client_id=call.client_id,
-        reason=IssueReason.CHAMADA_PROVEDOR_INCERTA,
-        service=call.operation,
-        state__in=ACTIVE_ISSUE_STATES,
-    )
+    active = _active_uncertainty(call)
     issue = active.first()
     if issue is None:
         owner = client_owner(call.client)
