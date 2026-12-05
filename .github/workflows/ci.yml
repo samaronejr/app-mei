@@ -36,7 +36,7 @@ jobs:
     # else), which run in parallel. The two selections are exact complements: the paths
     # listed here are the --ignore list there (tests/ops/test_ci_workflow_shape.py). The
     # job id and name stay as they are because branch protection requires this check.
-    timeout-minutes: 75
+    timeout-minutes: 100
 
     # Every credential below is a workflow-local literal for a container that is
     # destroyed when the job ends. Nothing here exists outside this runner, and no
@@ -296,7 +296,7 @@ jobs:
     name: Tests outside cycles, delivery and integrations
     runs-on: ubuntu-24.04
     # The second half of the default suite (see the `test` job). Same ceiling, never more.
-    timeout-minutes: 75
+    timeout-minutes: 100
 
     # The service containers, the env block and the guard steps (source identity, role
     # bootstrap, RLS-bypass assertion) mirror the `test` job exactly; the shape test

@@ -78,7 +78,6 @@ from apps.integrations.serpro.work import (
     own_firm_condition,
     own_firm_result,
 )
-from apps.obligations import federal
 from apps.obligations.models import FederalPayment, FiscalSituationReport
 from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
@@ -780,9 +779,8 @@ MODES: Final = {
 def test_a_refused_page_owns_its_work_before_the_budget(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Given a refused page's settlement: its receipt resolves the page's call (R4's
-    # named exception), and `_finish` releases the unused page and owns the absence,
-    # revoked since, on an open cycle (K10; :2974).
+    # Its receipt validates the page without waiting on a call under the query.
+    # `_finish` owns the revoked authority and releases the unused page (K10).
     _open_cycle(world.termo, world.termo.actor)
     query, settle = _unused_page(world)
     _revoke(world, monkeypatch)()
@@ -795,8 +793,6 @@ def test_a_refused_page_owns_its_work_before_the_budget(
         lambda: set(calls.filter(request_key=key).values_list("pk", flat=True)),
     )
     locks = LockRecorder()
-    resolve = locks.phased("_resolve_call", federal._resolve_call)
-    monkeypatch.setattr(federal, "_resolve_call", resolve)
     # When it runs, each transaction recorded.
     with locks.transactions() as found:
         recorder.run("settle", settle)
@@ -949,7 +945,6 @@ CONFORMING: Final[dict[str, list[Statement]]] = {
         REPORT,
         _lock(ProviderCall, "FOR UPDATE SKIP LOCKED"),
     ],
-    "a call row in _resolve_call": [REPORT, "_resolve_call", _lock(ProviderCall)],
     "an uncertainty issue after the budget": [
         ADVISORY,
         _lock(IntegrationIssue, "FOR UPDATE", "", IssueReason.CHAMADA_PROVEDOR_INCERTA),
@@ -982,6 +977,10 @@ REJECTED: Final[
     "a blocking call row after the report": (
         r4,
         [_lock(FiscalSituationReport), _lock(ProviderCall)],
+    ),
+    "the former federal exception cannot wait": (
+        r4,
+        [REPORT, "_resolve_call", _lock(ProviderCall)],
     ),
     "a work row after the budget": (r5, [ADVISORY, _lock(ServiceCycle)]),
     "keep after another client lock": (

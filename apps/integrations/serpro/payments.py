@@ -82,13 +82,16 @@ from apps.integrations.budget_settlement import release
 from apps.integrations.call_contracts import (
     CLAIM_SITE,
     DISPATCH_SITE,
+    PRE_DISPATCH_LIMIT,
     RESERVE_SITE,
     AdmissionDeniedError,
     CallRequest,
+    StaleClaimError,
     VersionMovedError,
 )
 from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
 from apps.integrations.call_protocol import claim, perform, reserve
+from apps.integrations.call_state import Disposition, dispose
 from apps.integrations.models import (
     AuthorityService,
     ClientProviderLink,
@@ -154,6 +157,7 @@ if TYPE_CHECKING:
     from django.db.models import QuerySet
 
     from apps.clients.models import ClientCompany
+    from apps.integrations.call_contracts import CallResult
     from apps.integrations.transport_types import Environment, JSONValue
     from apps.obligations.federal import PaymentRecord
 
@@ -587,8 +591,27 @@ def _own(query: PaymentQuery, index: int, runner: UUID) -> bool:
         )
 
 
-def _stored(query_id: UUID) -> PaymentQuery:
-    return PaymentQuery.objects.select_related("client").get(pk=query_id)
+def _yield_query(query_id: UUID) -> PaymentQuery:
+    """Leave an active owner alone; retry release of a terminal query's unused slots."""
+    query = PaymentQuery.objects.select_related("client").get(pk=query_id)
+    if query.state not in ACTIVE_QUERY_STATES:
+        _release_unused(query)
+    return query
+
+
+def _locked_page_call(
+    query: PaymentQuery, index: int
+) -> tuple[ProviderCall | None, bool]:
+    """Read locked page evidence under the query without waiting (R4).
+
+    An identity probe distinguishes BUSY from absence. Its row values never
+    drive a decision; only the row actually locked by this transaction does.
+    """
+    rows = ProviderCall.objects.filter(
+        client_id=query.client_id, request_key=_page_key(query, index)
+    )
+    call = rows.select_for_update(no_key=True, skip_locked=True).first()
+    return call, call is None and rows.exists()
 
 
 def _receipt(
@@ -611,6 +634,8 @@ SITE_STAGES: Final = {
 }
 # The states a refused admission leaves recorded on its call (`record_refusal`).
 RECORDED_REFUSALS: Final = (CallState.AUTHORITY, CallState.PAUSED, CallState.QUOTA)
+UNRESOLVED: Final = (CallState.QUEUED, CallState.WAITING, CallState.UNCERTAIN)
+LIVE_PAGE: Final = (CallState.CLAIMED, CallState.STARTED)
 
 
 def _committed_own(error: AdmissionDeniedError) -> bool:
@@ -650,16 +675,19 @@ def _refused(
     with _as_runner(query.tenant_id, runner):
         settling = _settling(query.pk, index, runner)
         if settling is None:
-            return _stored(query.pk)
+            return _yield_query(query.pk)
         query = settling
-        if not _committed_own(error):
+        if _committed_own(error):
+            _, busy = _locked_page_call(query, index)
+            ended = query if busy else None
+        else:
             # No refusal of its own is on the page's call. One another delivery
             # saved there since is the recorded fact: it settles whole, by its own
             # cause, digest and call, never grafted onto this veto (AXRM-045).
             _unless_kept(query, index)
             ended = _saved_ending(query, index)
-            if ended is not None:
-                return ended
+        if ended is not None:
+            return ended
         query.refused_stage = stage
         query.refused_retry = error.retry
         ref = str(error.call_id) if error.call_id is not None else ""
@@ -744,6 +772,40 @@ def firm_owned(code: str) -> bool:
     )
 
 
+def _own_wire_uncertainty(call: ProviderCall, result: CallResult | None) -> bool:
+    """Recognize only this delivery's finalized ambiguous wire result.
+
+    A stale finalize or a later inspection of an UNCERTAIN row proves no
+    such wire ending; both must leave the consultation open.
+    """
+    return (
+        result is not None
+        and result.state == CallState.UNCERTAIN
+        and result.provider_code != "stale_finalize"
+        and call.finalized_at is not None
+        and (call.state, call.provider_code, call.http_status, call.response_digest)
+        == (
+            result.state,
+            result.provider_code,
+            result.http_status,
+            result.response_digest,
+        )
+    )
+
+
+def _end_without_page(
+    query: PaymentQuery, index: int, call: ProviderCall, receipt: ConsultationCall
+) -> PaymentQuery:
+    if call.state == CallState.SUCCESS:
+        # A billed success without retained bytes is never fetched a second time.
+        return _finish(query, PaymentQueryState.INCERTO, "pagina_nao_registrada")
+    if call.state == CallState.DENIED:
+        return _refused_call(query, call, receipt)
+    if call.state in RECORDED_REFUSALS:
+        return _settle_saved(query, index, call, receipt)
+    return _finish(query, PaymentQueryState.FALHA, call.provider_code, receipt=receipt)
+
+
 def _settle_page(  # noqa: PLR0911, PLR0913 - one outcome per finalized call state
     query: PaymentQuery,
     index: int,
@@ -752,15 +814,24 @@ def _settle_page(  # noqa: PLR0911, PLR0913 - one outcome per finalized call sta
     adapter: PageAdapter | None,
     *,
     runner: UUID,
+    result: CallResult | None = None,
 ) -> PaymentQuery | None:
     """Turn one finalized page call into receipts and payments; None = next page."""
     with _as_runner(query.tenant_id, runner):
         settling = _settling(query.pk, index, runner)
         if settling is None:
-            return _stored(query.pk)
+            return _yield_query(query.pk)
         query = settling
-        call = ProviderCall.objects.get(pk=call_id, client_id=query.client_id)
+        call, _ = _locked_page_call(query, index)
+        if call is None or call.pk != call_id:
+            return query
         receipt = _receipt(query, digest, str(call.pk))
+        if _own_wire_uncertainty(call, result):
+            return _finish(
+                query, PaymentQueryState.INCERTO, call.provider_code, receipt=receipt
+            )
+        if call.state in (*UNRESOLVED, *LIVE_PAGE, CallState.RESERVED, CallState.RETRY):
+            return query
         page = _paid_page(query, index, call, adapter)
         if call.state == CallState.SUCCESS and page is not None:
             try:
@@ -790,22 +861,7 @@ def _settle_page(  # noqa: PLR0911, PLR0913 - one outcome per finalized call sta
             query.version += 1
             query.save()
             return None
-        if call.state == CallState.SUCCESS:
-            # Billed and finalized without a kept page (only a journal replay
-            # finalizes a call without its runner's page). It is never fetched
-            # again automatically: repeating it is a staff decision.
-            return _finish(query, PaymentQueryState.INCERTO, "pagina_nao_registrada")
-        if call.state == CallState.DENIED:
-            return _refused_call(query, call, receipt)
-        if call.state in RECORDED_REFUSALS:
-            return _settle_saved(query, index, call, receipt)
-        if call.state == CallState.UNCERTAIN:
-            return _finish(
-                query, PaymentQueryState.INCERTO, call.provider_code, receipt=receipt
-            )
-        return _finish(
-            query, PaymentQueryState.FALHA, call.provider_code, receipt=receipt
-        )
+        return _end_without_page(query, index, call, receipt)
 
 
 SAVED_AT_CLAIM: Final = (CallState.QUOTA, CallState.AUTHORITY)
@@ -954,6 +1010,21 @@ def _refused_quota(
     return _finish(query, PaymentQueryState.FALHA, reason)
 
 
+def _defer_unfinished_page(
+    query: PaymentQuery, call_id: UUID, result: CallResult | None
+) -> PaymentQuery | None:
+    if result is not None:
+        return None
+    # Expiry may settle a slot under the budget lock. Finish that transaction
+    # before taking the query's settlement lock.
+    with tenant_context(query.tenant_id):
+        decision = dispose(query.tenant_id, call_id)
+    if decision.kind != Disposition.SETTLED:
+        with tenant_context(query.tenant_id):
+            return _yield_query(query.pk)
+    return None
+
+
 def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
     query: PaymentQuery, parties: Parties, index: int, runner: UUID
 ) -> PaymentQuery | None:
@@ -967,7 +1038,7 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
     with _as_runner(query.tenant_id, runner):
         current = _settling(query.pk, index, runner)
         if current is None:
-            return _stored(query.pk)
+            return _yield_query(query.pk)
         ended = _saved_ending(current, index)
         if ended is not None:
             return ended
@@ -982,36 +1053,26 @@ def _page(  # noqa: PLR0911 - each step may end the consultation or yield it
         # A live runner owns this consultation's settlement; it is left alone. If
         # it was finished meanwhile, this page is never sent: release it now.
         with tenant_context(query.tenant_id):
-            stored = _stored(query.pk)
-            if stored.state not in ACTIVE_QUERY_STATES:
-                _release_unused(stored)
-            return stored
+            return _yield_query(query.pk)
+    adapter = result = None
     try:
         # Admission is checked again at claim and at dispatch: a firm issue opened
         # after the reservation refuses here, settled with the cause it names.
         ticket = claim(query.tenant_id, row.pk)
-        if ticket is None:
-            with tenant_context(query.tenant_id):
-                state = ProviderCall.objects.values_list("state", flat=True).get(
-                    pk=row.pk
-                )
-            if state in {CallState.CLAIMED, CallState.STARTED}:
-                return query  # Another worker holds this page's live lease.
+        if ticket is not None:
             adapter = PageAdapter(
                 SerproAdapter(
                     _transport(cast("Environment", query.environment)), parties, data
                 )
             )
-            return _settle_page(query, index, digest, row.pk, adapter, runner=runner)
-        adapter = PageAdapter(
-            SerproAdapter(
-                _transport(cast("Environment", query.environment)), parties, data
-            )
-        )
-        perform(ticket, adapter, keep=_keeper(query, index, adapter))
+            result = perform(ticket, adapter, keep=_keeper(query, index, adapter))
     except AdmissionDeniedError as refusal:
         return _refused(query, index, digest, refusal, runner=runner)
-    return _settle_page(query, index, digest, row.pk, adapter, runner=runner)
+    except StaleClaimError:
+        pass  # The shared dispatch decision may have recovered or ended this grant.
+    return _defer_unfinished_page(query, row.pk, result) or _settle_page(
+        query, index, digest, row.pk, adapter, runner=runner, result=result
+    )
 
 
 def _paid_page(
@@ -1062,12 +1123,16 @@ def _adopt(tenant_id: UUID, query_id: UUID, runner: UUID) -> PaymentQuery | None
     """Settle a page another runner paid for and kept; None means carry on.
 
     Nothing is sent, so neither the initiator's access nor the termo is asked
-    again: the page was paid for while both held. The lease is taken first, so
-    the runner that paid yields to this one if it ever comes back.
+    again: the page was paid for while both held. A live successor's lease
+    makes the former owner yield even before the successor settles the page.
     """
     with _as_runner(tenant_id, runner):
         query = _unowned(query_id, runner)
         kept = None if query is None else _kept_page(query, query.pages_fetched)
+        if query is not None and kept is not None:
+            _, busy = _locked_page_call(query, kept.index)
+            if busy:
+                return query
     if query is None or kept is None or not _own(query, kept.index, runner):
         return None
     return _settle_page(
@@ -1107,22 +1172,31 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
 
 
 def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
-    """End by a refusal already saved on page `index`'s call, else None.
+    """Defer a held page or end by a locked recorded refusal, else continue.
 
     Read before every fresh permission or termo check, at both preflights, and
     again as the last read when such a check denies (`_denied_ending`): a refusal
     the protocol recorded for the open page is the one it settles with. One
     committed after the last read never amends the ending (AXRM-045).
     """
-    saved = ProviderCall.objects.filter(
-        client_id=query.client_id,
-        request_key=_page_key(query, index),
-        state__in=RECORDED_REFUSALS,
-    ).first()
+    saved, busy = _locked_page_call(query, index)
+    if busy:
+        return query
     if saved is None:
         return None
-    receipt = _receipt(query, saved.request_digest, str(saved.pk))
-    return _settle_saved(query, index, saved, receipt)
+    if saved.state in UNRESOLVED:
+        return query
+    if saved.state in RECORDED_REFUSALS:
+        receipt = _receipt(query, saved.request_digest, str(saved.pk))
+        return _settle_saved(query, index, saved, receipt)
+    if saved.state == CallState.FAILED and saved.provider_code == PRE_DISPATCH_LIMIT:
+        return _finish(
+            query,
+            PaymentQueryState.FALHA,
+            saved.provider_code,
+            receipt=_receipt(query, saved.request_digest, str(saved.pk)),
+        )
+    return None
 
 
 class _AdoptKeptPage(Exception):  # noqa: N818 - a restart signal, not an error
@@ -1173,7 +1247,7 @@ def _run(tenant_id: UUID, query_id: UUID, runner: UUID) -> PaymentQuery:
     with _as_runner(tenant_id, runner):
         query = _unowned(query_id, runner)
         if query is None:
-            return _stored(query_id)
+            return _yield_query(query_id)
         ended = _ends_before_pages(query)
         if ended is not None:
             return ended
