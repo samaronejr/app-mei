@@ -242,7 +242,7 @@ def test_dispatch_caps_each_tenants_snapshot_in_creation_and_key_order(
     }
 
 
-def test_fresh_packet_ignores_other_states_and_the_separate_read_operation(
+def test_sweep_visits_eligible_write_states_but_not_reads_or_other_states(
     world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = dispatcher()
@@ -261,8 +261,15 @@ def test_fresh_packet_ignores_other_states_and_the_separate_read_operation(
         ProviderCall.objects.bulk_create(other_states)
     visited: list[UUID] = []
     monkeypatch.setattr(tasks, "process_registration", lambda _, pk: visited.append(pk))
-    assert run() == 1
-    assert visited == [queued.pk]
+    eligible = {
+        queued.pk,
+        *(
+            row.pk
+            for row in other_states
+            if row.state in {CallState.CLAIMED, CallState.STARTED, CallState.SUCCESS}
+        ),
+    }
+    assert (run(), set(visited)) == (len(eligible), eligible)
 
 
 @pytest.mark.parametrize("missing", ["proposal", "revision"])

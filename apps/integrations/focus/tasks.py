@@ -2,12 +2,14 @@
 
 from celery import Task, shared_task
 from django.conf import settings
+from django.db.models import Exists, OuterRef, Q
 
 from apps.core.flags import tenant_has
 from apps.core.tasks import PlatformTask, assert_no_transaction
 from apps.core.tenancy import tenant_context
 from apps.delivery.models import AutomationPause
 from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.capture import sweep
 from apps.integrations.focus.ciencia import process_registration
 
@@ -32,13 +34,30 @@ def dispatch_ciencia() -> int:
                 continue
             if AutomationPause.objects.filter(paused=True).exists():
                 continue
+            records = CienciaRecord.objects.filter(call_id=OuterRef("pk"))
+            confirmed = records.filter(
+                Q(verified_at__isnull=False) | Q(resolution__isnull=False)
+            )
             pending = list(
                 ProviderCall.objects.filter(
                     operation="FC-CIE",
-                    state__in=(CallState.QUEUED, CallState.RESERVED),
-                    proposal__isnull=False,
-                    fiscal_revision__isnull=False,
+                    state__in=(
+                        CallState.QUEUED,
+                        CallState.RESERVED,
+                        CallState.CLAIMED,
+                        CallState.STARTED,
+                        CallState.SUCCESS,
+                    ),
                 )
+                .annotate(
+                    has_recovery=Exists(records),
+                    read_verified=Exists(confirmed),
+                )
+                .filter(
+                    Q(proposal__isnull=False, fiscal_revision__isnull=False)
+                    | Q(has_recovery=True)
+                )
+                .filter(read_verified=False)
                 .order_by("created_at", "pk")
                 .values_list("pk", flat=True)[:DISPATCH_LIMIT]
             )
