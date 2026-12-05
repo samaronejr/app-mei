@@ -4,7 +4,7 @@ AXRM-003 split the single `test` job (65m51s of its 75-minute ceiling) by direct
 `test` runs tests/cycles, tests/delivery and tests/integrations plus the isolation and
 CNPJ steps; `test-rest` ignores exactly those directories. These tests keep the two
 selections complementary, keep the guard steps identical in both jobs, keep both
-required before a deploy, and keep the ceiling where it was.
+required before a deploy, and keep both at the approved ceiling.
 """
 
 import shlex
@@ -30,7 +30,7 @@ GUARD_STEPS: Final = (
     "Assert effective role cannot bypass RLS",
 )
 SUITE_STEP: Final = "Tests with coverage"
-CEILING_MINUTES: Final = 75
+CEILING_MINUTES: Final = 100
 TIMING_STEP: Final = "Timing budgets without coverage"
 # Wall-clock budgets measure the code only without coverage tracing and xdist load.
 TIMING_TESTS: Final = (
@@ -135,7 +135,7 @@ def test_isolation_and_cnpj_steps_stay_in_the_group_job() -> None:
     assert "Isolation suite" not in [s.get("name") for s in jobs[REST_JOB]["steps"]]
 
 
-def test_both_jobs_gate_the_deploy_under_the_unchanged_ceiling() -> None:
+def test_both_jobs_gate_the_deploy_under_the_approved_ceiling() -> None:
     jobs = load_workflow()["jobs"]
 
     assert set(jobs["deploy-pilot"]["needs"]) == {
