@@ -39,13 +39,14 @@ from apps.cycles.tasks import open_exceptions_for_tenant
 from apps.integrations import call_dispatch, call_protocol, firm_calls, provider_replay
 from apps.integrations.authority import head_record, revoke_authority
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
-from apps.integrations.call_contracts import StaleClaimError
+from apps.integrations.call_contracts import CallRequest, StaleClaimError
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
 from apps.integrations.models import (
     AuthorityRecord,
     AuthorityStatus,
     FirmAuthorization,
     FirmAuthorizationStatus,
+    IntegrationIssue,
     ProviderConnection,
 )
 from apps.integrations.operator_alerts import (
@@ -79,8 +80,10 @@ from tests.integrations.abandoned_lease_worker import (
     crash_worker,
 )
 from tests.integrations.lifecycle_support import (
+    LIVE_REWIND,
     Recorder,
     Snapshot,
+    _i3,
     assert_call_invariants,
 )
 from tests.integrations.lock_order_support import (
@@ -121,6 +124,8 @@ OBSERVED: Final = ("attempt_number", "observation", "outcome", "http_status")
 QUOTA_ISSUE: Final = "issue:cota_provedor_esgotada:aberta"
 NOT_OBTAINED: Final = "exception:guia_das_nao_obtida:aberta"
 AUTH_FAILED: Final = "exception:autenticacao_serpro_recusada:aberta"
+CLIENT_UNCERTAIN: Final = "issue:chamada_provedor_incerta:aberta"
+CLIENT_RESOLVED: Final = "issue:chamada_provedor_incerta:resolvida"
 DENIED: Final = pagtoweb_support.denied(code="AcessoNegado-ICGERENCIADOR-033")
 FIRM_ISSUE: Final = "firm-issue:autorizacao_procurador_ausente:aberta"
 FIRM_AUTH_FAILED: Final = "autenticacao_serpro_recusada"
@@ -789,9 +794,60 @@ def _lapse(real: Callable[..., None]) -> Callable[..., None]:
 LACKED: Final = {
     # cut: (the emit's own end, as raised or as the call's state; the owned work)
     "died-before-finalizing": ("SystemExit", ""),
-    "lease-lapsed": (CallState.UNCERTAIN, "issue:chamada_provedor_incerta:aberta"),
+    "lease-lapsed": (CallState.UNCERTAIN, CLIENT_RESOLVED),
+    "sibling-uncertain": (CallState.UNCERTAIN, CLIENT_UNCERTAIN),
+    "unbound-issue": (CallState.UNCERTAIN, ""),
+    "other-owner": (CallState.UNCERTAIN, CLIENT_UNCERTAIN),
     "backup": (CallState.FAILED, "issue:autenticacao_serpro_recusada:aberta"),
 }
+
+
+def _q_guard(world: World, cut: str, target: UUID) -> UUID | None:
+    tenant = world.termo.tenant.pk
+    if cut == "unbound-issue":
+        with tenant_context(tenant):
+            assert (
+                IntegrationIssue.objects.filter(reason=UNCERTAIN).update(
+                    evidence_refs=[]
+                )
+                == 1
+            )
+    if cut == "other-owner":
+        with tenant_context(tenant):
+            assert (
+                ProviderCall.objects.filter(pk=target).update(lease_owner=uuid4()) == 1
+            )
+    if cut != "sibling-uncertain":
+        return None
+    key = _sha("sibling receipt")
+    sibling = call_protocol.reserve(
+        tenant, world.link.pk, CallRequest("SP-COMP", key, key, key)
+    )
+    ticket = call_protocol.claim(tenant, sibling.pk)
+    assert ticket is not None
+    call_protocol.begin_io(ticket)
+    _expire_grant(ticket)
+    assert call_protocol.claim(tenant, sibling.pk) is None
+    return sibling.pk
+
+
+def _assert_replay_issue(
+    world: World, cut: str, target: UUID, sibling: UUID | None
+) -> None:
+    with tenant_context(world.termo.tenant.pk):
+        issues = IntegrationIssue.objects.filter(reason=UNCERTAIN)
+        closes = cut == "lease-lapsed"
+        expected = "resolvida" if closes else "aberta"
+        assert list(issues.values_list("state", flat=True)) == [expected]
+        issue = issues.get()
+        refs = set() if cut == "unbound-issue" else {str(target)}
+        if sibling is not None:
+            refs.add(str(sibling))
+        assert set(issue.evidence_refs) == refs
+        events = Event.objects.filter(
+            action="integrations.issue_resolved", object_id=str(issue.pk)
+        )
+        assert events.count() == int(closes)
 
 
 @pytest.mark.parametrize("cut", sorted(LACKED))
@@ -806,10 +862,15 @@ def test_replay_still_applies_what_the_database_lacks(
     world.script(*[Reply(status=401)] * (sends - 1))
     if cut == "died-before-finalizing":
         monkeypatch.setattr(call_protocol, "finalize", _die)
-    if cut == "lease-lapsed":
+    if ending == CallState.UNCERTAIN:
         record = _lapse(call_protocol.record_result)
         monkeypatch.setattr(call_protocol, "record_result", record)
     recorder.run("emit", emit)
+    sibling = None
+    if ending == CallState.UNCERTAIN:
+        target = recorder.trace[-1].target
+        assert target is not None
+        sibling = _q_guard(world, cut, target)
     if cut == "backup":
         retry = next(s for s in recorder.trace if s.label == "call_protocol.claim")
         assert retry.target is not None
@@ -819,6 +880,8 @@ def test_replay_still_applies_what_the_database_lacks(
         )
     # When the journal is replayed after a restore.
     recorder.run("replay", _replay)
+    if cut == "lease-lapsed":
+        recorder.run("replay", _replay)
     recorder.settle()
     # Then replay applies the journaled 401 the database lacked.
     final = recorder.trace[-1]
@@ -826,14 +889,23 @@ def test_replay_still_applies_what_the_database_lacks(
     row = final.calls[final.target]
     assert (row["state"], row["attempts"]) == (CallState.FAILED, sends)
     assert FIRST_401 in _observed(final)
+    if ending == CallState.UNCERTAIN:
+        _assert_replay_issue(world, cut, final.target, sibling)
     first: tuple[object, ...] = ("raised", ending, "")
     if ending != "SystemExit":
         first = ("returned", final.target, ending)
     assert_call_invariants(
         recorder.trace,
-        passes=[first, ("returned", 2 - sends)],
+        passes=[
+            first,
+            ("returned", 2 - sends + int(sibling is not None)),
+            *([("returned", 0)] if cut == "lease-lapsed" else []),
+        ],
         sends=sends,
         owned=frozenset({work} - {""}),
+        owned_at={0: frozenset({CLIENT_UNCERTAIN})}
+        if ending == CallState.UNCERTAIN
+        else None,
         resolvers={"replay"},
     )
 
@@ -1184,6 +1256,108 @@ def test_a_vetoed_retry_after_its_401_survives_the_replay(
         sends=2,
         queued={0: queued},
     )
+
+
+def _reject_veto_counterfactuals(
+    before: Snapshot, after: Snapshot, target: UUID, owner: UUID
+) -> None:
+    key = (target, owner, "result")
+    new = after.calls[target]
+    negative = {
+        "wrong fence": replace(
+            after,
+            observations={
+                **after.observations,
+                key: {**after.observations[key], "fence": -1},
+            },
+        ),
+        "missing former owner's proof": replace(
+            after,
+            observations={k: v for k, v in after.observations.items() if k != key},
+        ),
+        "an unchanged slot rewritten": replace(
+            after,
+            slots=[
+                {**s, "version": s["version"] + 1} if s["call_id"] == target else s
+                for s in after.slots
+            ],
+        ),
+        "unauthorized field": replace(
+            after, calls={**after.calls, target: {**new, "fence": new["fence"] + 1}}
+        ),
+    }
+    for name, snapshot in negative.items():
+        faults: list[str] = []
+        _i3(before, snapshot, name, faults, resolving=False)
+        assert any(fault.startswith("I3") for fault in faults), name
+
+
+def test_a_live_uncertain_wire_veto_rewinds_and_closes_only_its_work(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = report_world
+    recorder, emit = _report(world, monkeypatch, Reply(status=401))
+    mod = sitfis_support.sitfis()
+    wire, claim = mod._wire_report_id, call_protocol.claim
+    vetoed: list[tuple[UUID, UUID, UUID]] = []
+
+    def retry_at_next_instant(tenant: UUID, call: UUID) -> Claim | None:
+        world.clock.advance(seconds=1)
+        return claim(tenant, call)
+
+    def wire_report(dispatch: Dispatch) -> UUID | None:
+        report: object = wire(dispatch)
+        assert report is None or isinstance(report, UUID)
+        if dispatch.receipt.attempt_number == 2 and not vetoed:
+            ticket = dispatch.claim
+            assert report is not None
+            _expire_grant(ticket)
+            assert call_protocol.claim(ticket.tenant_id, ticket.call_id) is None
+            mod._receive(
+                world.tenant_id,
+                report,
+                ticket.call_id,
+                mod.SitfisReply(
+                    received_at=world.clock.now(), wait=timedelta(minutes=5)
+                ),
+            )
+            vetoed.append((ticket.call_id, ticket.owner, report))
+            recorder.capture("veto", "before rewind")
+        return report
+
+    monkeypatch.setattr(call_protocol, "claim", retry_at_next_instant)
+    monkeypatch.setattr(mod, "_wire_report_id", wire_report)
+    locks = LockRecorder()
+    locks.watch(monkeypatch, mod, "abort_unopened")
+    assert recorder.run("emit", emit) == "aguardando"
+    [(target, owner, report)] = vetoed
+    before = next(s for s in recorder.trace if s.kind == "veto")
+    after = recorder.trace[-1]
+    old, new = before.calls[target], after.calls[target]
+    assert (old["state"], new["state"]) == (CallState.UNCERTAIN, CallState.RETRY)
+    assert (old["attempts"], new["attempts"]) == (2, 1)
+    assert old["lease_owner"] == owner
+    assert (new["lease_owner"], new["lease_until"]) == (None, None)
+    assert before.owned == {CLIENT_UNCERTAIN}
+    assert after.owned == {CLIENT_RESOLVED}
+    [aborted] = locks.calls["abort_unopened"]
+    assert conform(aborted) == []
+    assert {k for k in old if old[k] != new[k]} == LIVE_REWIND
+    [(task, args, kwargs, eta, countdown)] = after.queued
+    assert task == sitfis_tasks.advance_situation_report_task.name
+    assert args == (str(world.tenant_id), str(report))
+    assert (kwargs, eta, countdown) == (
+        {},
+        world.clock.now() + timedelta(minutes=5),
+        None,
+    )
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", "aguardando")],
+        sends=1,
+        queued={0: after.queued},
+    )
+    _reject_veto_counterfactuals(before, after, target, owner)
 
 
 def _die_finalizing(
@@ -1992,7 +2166,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-1c", "E-2a", "E-2b", "E-3", "F", "G"})
+LATER: Final = frozenset({"E-2a", "E-2b", "E-3", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -2013,6 +2187,10 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("lease-expiry", "termo"): test_an_unopened_termo_lease_cannot_own_uncertainty,
     # The core bounds SITFIS and the receipt; E-3 still owns the receipt's work.
     ("lease-expiry", "receipt"): "E-3",
+    (
+        "lease-expiry",
+        "sitfis",
+    ): test_a_live_uncertain_wire_veto_rewinds_and_closes_only_its_work,
     **{
         (cut, "page"): "E-2a"
         for cut in ("lease-expiry", "busy", "link-lost", "termo-lost", "actor-lost")
