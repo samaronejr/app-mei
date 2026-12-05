@@ -1,5 +1,7 @@
 """Database-only admission locks and uncertainty work for provider calls."""
 
+from dataclasses import dataclass
+from enum import StrEnum
 from uuid import UUID
 
 from django.conf import settings
@@ -13,10 +15,14 @@ from apps.integrations.budget_alerts import refused
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.budget_settlement import quarantine, release
 from apps.integrations.call_contracts import (
+    CLAIM_SITE,
+    MAX_ATTEMPTS,
     AdmissionDeniedError,
     AdmissionPolicy,
+    Claim,
     Operation,
     VersionMovedError,
+    operation_for,
 )
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.models import (
@@ -28,6 +34,29 @@ from apps.integrations.models import (
 )
 from apps.integrations.operator_alerts import serpro_held
 from apps.tenants.models import Tenant
+
+
+class Disposition(StrEnum):
+    """What the locked call permits, independent of its consumer."""
+
+    ABSENT = "absent"
+    BUSY = "busy"
+    LIVE = "live"
+    SETTLED = "settled"
+    AMBIGUOUS_SENT = "ambiguous_sent"
+    HELD = "held"
+    READY = "ready"
+    STALE = "stale"
+    DEFERRED = "deferred"
+
+
+@dataclass(frozen=True)
+class Disposed:
+    """The decision, locked row if found, and any recorded refusal."""
+
+    kind: Disposition
+    call: ProviderCall | None = None
+    refusal: AdmissionDeniedError | None = None
 
 
 def current_epoch() -> int:
@@ -81,6 +110,86 @@ def share_controls(tenant_id: UUID, connection_id: UUID, link_id: UUID | None) -
                 "SELECT 1 FROM integrations_clientproviderlink WHERE id = %s FOR SHARE",
                 [link_id],
             )
+
+
+def dispose(
+    tenant_id: UUID, call_id: UUID, *, site: str = "", ticket: Claim | None = None
+) -> Disposed:
+    """Take controls, then classify the locked call; admit only at a writer.
+
+    SETTLED also covers non-final ``aguardando_resultado`` and ``na_fila``
+    until E-3 types them. Consumers must read the stored state, not SETTLED alone.
+    """
+    rows = ProviderCall.objects.filter(tenant_id=tenant_id, pk=call_id)
+    if ticket is not None:
+        rows = rows.filter(client_id=ticket.client_id)
+    link_id = rows.values_list("link_id", flat=True).first()
+    if link_id is None:
+        return Disposed(Disposition.ABSENT)
+    tenant, link = lock_controls(tenant_id, link_id)
+    call = rows.select_for_update(skip_locked=True).first()
+    if call is None:
+        return Disposed(Disposition.BUSY)
+    call.link = link
+    kind = _lease_disposition(call, ticket)
+    if kind != Disposition.READY or not site:
+        return Disposed(kind, call)
+    if site == CLAIM_SITE and (
+        call.next_attempt_at > timezone.now() or call.attempts >= MAX_ATTEMPTS
+    ):
+        return Disposed(Disposition.DEFERRED, call)
+    return _admit_disposition(call, tenant, site)
+
+
+def _lease_disposition(call: ProviderCall, ticket: Claim | None) -> Disposition:
+    if ticket is not None and (
+        (call.fence, call.lease_owner, call.execution_epoch)
+        != (ticket.fence, ticket.owner, ticket.execution_epoch)
+        or current_epoch() != ticket.execution_epoch
+        or call.state != CallState.CLAIMED
+        or call.dispatch_started_at is not None
+    ):
+        return Disposition.STALE
+    if call.state in {CallState.CLAIMED, CallState.STARTED}:
+        lease = call.lease_until
+        if (lease is None and ticket is not None) or (
+            lease is not None and lease <= timezone.now()
+        ):
+            # Keep C-2's bounded quarantine until recovery lands with its bound.
+            uncertain(call)
+            return Disposition.AMBIGUOUS_SENT
+        return Disposition.READY if ticket is not None else Disposition.LIVE
+    if call.state in {CallState.RESERVED, CallState.RETRY}:
+        return Disposition.READY
+    if call.state == CallState.UNCERTAIN:
+        return Disposition.AMBIGUOUS_SENT
+    return Disposition.SETTLED
+
+
+def _admit_disposition(call: ProviderCall, tenant: Tenant, site: str) -> Disposed:
+    operation = operation_for(call.operation)
+    claim = site == CLAIM_SITE
+    try:
+        admit(call, tenant, operation)
+        if claim and call.state == CallState.RETRY and operation.journaled:
+            reservation = operation.policy.reserve(call)
+            call.reserved_microbrl = reservation.microbrl
+            call.tariff_revision = reservation.tariff_revision
+    except AdmissionDeniedError as error:
+        retry = call.state == CallState.RETRY if claim else call.attempts > 0
+        error.at(site, retry=retry, call_id=call.pk)
+        permanent = isinstance(error, VersionMovedError)
+        if claim and not permanent and not isinstance(error, BudgetDeniedError):
+            raise  # A reversible claim veto still rolls back.
+        record_refusal(call, error)
+        return Disposed(
+            Disposition.HELD if permanent else Disposition.DEFERRED, call, error
+        )
+    # Policy/authority locks may have blocked past the dispatch lease deadline.
+    if not claim and (call.lease_until is None or call.lease_until <= timezone.now()):
+        uncertain(call)
+        return Disposed(Disposition.AMBIGUOUS_SENT, call)
+    return Disposed(Disposition.READY, call)
 
 
 def admit(call: ProviderCall, tenant: Tenant, operation: Operation) -> None:

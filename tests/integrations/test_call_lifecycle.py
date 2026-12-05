@@ -1633,7 +1633,7 @@ CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
 # owner's order A, D-i-1a, D-i-1b, D-i-2, D-ii-1, D-ii-2, B-1, B-2, C-1, C-2,
-# E, F, G (plan :1341; review :1988, :2145, :2306, :2535, :2974, :3506, :3801).
+# E-1a through E-3, F, G (plan :1341; review :1988, :2145, :4431).
 CUTS: Final = {
     "restore": "B-1",  # the page and SITFIS restore controls (scope section 4)
     "second-401-death": "B-2",  # C3
@@ -1645,18 +1645,18 @@ CUTS: Final = {
     "termo-uncertain-item": "C-2",  # C6
     "claim-contention": "D-ii-1",  # every caller's cell below (K1, K6, K7)
     "settlement-contention": "D-ii-2",  # consumer settlement (K5, K8-K10)
-    "lease-expiry": "E",  # C8, with every cut down to scanner-off
-    "busy": "E",
-    "link-lost": "E",
-    "termo-lost": "E",
-    "actor-lost": "E",
-    "scanner-off": "E",
+    "lease-expiry": "E-3",  # core A and the bound: E-1b; consumer cuts below
+    "busy": "E-3",
+    "link-lost": "E-3",
+    "termo-lost": "E-3",
+    "actor-lost": "E-3",
+    "scanner-off": "E-3",
     "pause-at-first-claim": "F",  # C9 and D2, a pause or a hold
     "pause-at-first-dispatch": "F",
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E", "F", "G"})
+LATER: Final = frozenset({"E-1b", "E-1c", "E-2a", "E-2b", "E-3", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -1675,6 +1675,12 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
     ("lease-expiry", "termo"): test_an_unopened_termo_lease_cannot_own_uncertainty,
+    ("lease-expiry", "receipt"): "E-1b",
+    ("lease-expiry", "sitfis"): "E-1b",
+    **{
+        (cut, "page"): "E-2a"
+        for cut in ("lease-expiry", "busy", "link-lost", "termo-lost", "actor-lost")
+    },
     (
         "termo-uncertain-item",
         "termo",

@@ -51,9 +51,13 @@ from apps.cycles.services.federal_review import (
 )
 from apps.cycles.tasks import open_exceptions_for_tenant
 from apps.delivery.notice_authority import NoticeOrigin, lock_notice_scope
-from apps.integrations import call_finalization, call_protocol, call_reservation
+from apps.integrations import call_finalization, call_protocol
 from apps.integrations.budget_pricing import BudgetDeniedError
-from apps.integrations.call_contracts import AdmissionDeniedError, CallRequest
+from apps.integrations.call_contracts import (
+    AdmissionDeniedError,
+    CallRequest,
+    StaleClaimError,
+)
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.models import ClientProviderLink, IntegrationIssue, IssueReason
 from apps.integrations.serpro import pgmei, sitfis_tasks, work
@@ -380,6 +384,57 @@ def test_a_lapsed_claim_takes_the_client_before_its_quarantine(
     )
 
 
+@pytest.mark.parametrize("site", ["claim", "dispatch"])
+def test_a_held_call_yields_without_writing(
+    world: World, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    _, step, recorder = _protocol(world, monkeypatch)
+    tenant = world.tenant_id
+    row = call_protocol.reserve(tenant, step.link_id, _request(step))
+    ticket = call_protocol.claim(tenant, row.pk)
+    assert ticket is not None
+    held = Gate("holder", pause=True)
+    ready = Gate("MainThread", {"call": ("before", lock_on(ProviderCall))})
+    modes: list[str] = []
+    recorder.capture("before", "holder")
+
+    def hold() -> None:
+        with tenant_context(tenant):
+            ProviderCall.objects.select_for_update().get(pk=row.pk)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT l.mode FROM pg_locks l "
+                    "JOIN pg_stat_activity a ON a.pid=l.pid "
+                    "WHERE a.pid=pg_backend_pid() AND l.granted "
+                    "AND l.relation=%s::regclass",
+                    [ProviderCall._meta.db_table],
+                )
+                modes.extend(mode for (mode,) in cursor.fetchall())
+            held.hit("call")
+
+    def attempt() -> None:
+        if site == "dispatch":
+            with pytest.raises(StaleClaimError):
+                call_protocol.begin_io(ticket)
+        else:
+            assert call_protocol.claim(tenant, row.pk) is None
+        recorder.capture("after", "holder")
+
+    outcome = recorder.run(
+        "busy", lambda: edge((Session("holder", hold), held), attempt, ready)
+    )
+    assert (held.fired, ready.fired, modes) == ("call", "call", ["RowShareLock"])
+    assert outcome == {"actor": RETURNED, "holder": RETURNED}
+    before, after = [s for s in recorder.trace if s.label == "holder"]
+    assert (before.calls, before.slots, before.budgets) == (
+        after.calls,
+        after.slots,
+        after.budgets,
+    )
+    recorder.settle()
+    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
+
+
 def test_notice_a_second_401_owner_waits_at_the_tenant_a_notice_holds(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -566,8 +621,7 @@ def test_f_a_staff_payments_request_and_a_guide_claim_meet_at_the_link(
     held = SimpleNamespace(delay=lambda *args: runs.append(args))
     monkeypatch.setattr(serpro_tasks, "run_payment_query_task", held)
     staff = Gate("payments", {"client": ("after", lock_on(ClientCompany))}, pause=True)
-    ready = Gate("claim")
-    ready.at(monkeypatch, call_reservation, "lock_controls", "controls", after=True)
+    ready = Gate("claim", {"controls": ("after", lock_on(ClientProviderLink))})
     window = PaymentRange(date(2026, 9, 1), date(2026, 10, 27))
 
     def request() -> object:
@@ -587,7 +641,9 @@ def test_f_a_staff_payments_request_and_a_guide_claim_meet_at_the_link(
             (Session("payments", request, staff), staff),
             (
                 Session(
-                    "claim", lambda: call_protocol.claim(world.tenant_id, guide.pk)
+                    "claim",
+                    lambda: call_protocol.claim(world.tenant_id, guide.pk),
+                    ready,
                 ),
                 ready,
             ),
