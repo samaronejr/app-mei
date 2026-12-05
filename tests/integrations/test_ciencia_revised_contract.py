@@ -1927,6 +1927,7 @@ def test_workspace_discovers_restored_duties_within_the_read_budget(
         world.resolve_record(resolved, OFFICIAL, version=resolved.version),
         CienciaRecord,
     )
+    assert first.issue_id is not None
     with tenant_context(world.tenant_id):
         issue = IntegrationIssue.objects.get(pk=first.issue_id)
         assert (issue.service, issue.owner_id, issue.state) == (

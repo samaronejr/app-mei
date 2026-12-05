@@ -107,6 +107,9 @@ def test_workspace_opens_the_exact_recovered_key(  # noqa: PLR0913, PLR0917 - fi
             "reconcile_provider_operations", restore_ref=str(uuid4()), stdout=StringIO()
         )
     graph = world.graph
+    # Existing recovered work remains visible after new capture is switched off.
+    graph.tenant.features.remove("document_capture")
+    graph.tenant.save(update_fields=["features"])
     with tenant_context(world.tenant_id):
         records = list(
             CienciaRecord.objects.filter(recovered=True).order_by("document_key")
