@@ -136,13 +136,14 @@ def test_same_key_with_different_digest_conflicts(
         reserve(provider_link.tenant_id, provider_link.pk, request(body="different"))
 
 
-def test_expired_claim_becomes_uncertain_and_is_not_reclaimed(
+def test_expired_start_becomes_uncertain_and_is_not_reclaimed(
     provider_link: ClientProviderLink,
 ) -> None:
-    # Given a claimed call whose worker stopped.
+    # Given a started call whose worker stopped.
     call = reserve(provider_link.tenant_id, provider_link.pk, request())
     ticket = claim(provider_link.tenant_id, call.pk)
     assert ticket is not None
+    begin_io(ticket)
     with tenant_context(provider_link.tenant_id):
         ProviderCall.objects.filter(pk=call.pk).update(
             lease_until=timezone.now() - timedelta(seconds=1)

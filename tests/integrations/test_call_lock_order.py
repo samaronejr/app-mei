@@ -56,6 +56,7 @@ from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.call_contracts import (
     AdmissionDeniedError,
     CallRequest,
+    Claim,
     StaleClaimError,
 )
 from apps.integrations.call_models import CallState, ProviderCall
@@ -356,7 +357,7 @@ def test_each_protocol_transaction_keeps_the_order(
 def test_a_lapsed_claim_takes_the_client_before_its_quarantine(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Given a protocol call claimed, its lease lapsed before it was sent (:2306).
+    # Given a real dispatch receipt and no recorded reply, past its lease (:2306).
     _, step, recorder = _protocol(world, monkeypatch)
     locks = LockRecorder()
     locks.watch(monkeypatch, call_protocol, "claim")
@@ -367,6 +368,8 @@ def test_a_lapsed_claim_takes_the_client_before_its_quarantine(
         return call_protocol.claim(tenant, row.pk)
 
     ticket = recorder.run("claim", claimed)
+    assert isinstance(ticket, Claim)
+    call_protocol.begin_io(ticket)
     [call] = world.calls(step.operation)
     world.clock.advance(seconds=121)
     # When another claim finds the lease lapsed.
@@ -431,8 +434,28 @@ def test_a_held_call_yields_without_writing(
         after.slots,
         after.budgets,
     )
+    passes: list[tuple[object, ...]] = [("returned", outcome)]
+    if site == "dispatch":
+        # The skipped dispatch left the grant intact. After the holder has
+        # left, the same now-expired grant is recovered, not made uncertain.
+        world.clock.advance(seconds=121)
+        assert call_protocol.claim(tenant, row.pk) is None
+        [recovered] = world.calls(step.operation)
+        assert (recovered.pk, recovered.state, recovered.attempts) == (
+            row.pk,
+            CallState.RESERVED,
+            0,
+        )
+        assert recovered.abandoned_leases == 1
+        assert all(UNCERTAIN not in snap.owned for snap in recorder.trace)
+        reclaimed = recorder.run(
+            "new grant", lambda: call_protocol.claim(tenant, row.pk)
+        )
+        assert isinstance(reclaimed, Claim)
+        assert (reclaimed.call_id, reclaimed.fence) == (row.pk, ticket.fence + 2)
+        passes.append(("returned", reclaimed))
     recorder.settle()
-    assert_call_invariants(recorder.trace, passes=[("returned", outcome)], sends=0)
+    assert_call_invariants(recorder.trace, passes=passes, sends=0)
 
 
 def test_notice_a_second_401_owner_waits_at_the_tenant_a_notice_holds(

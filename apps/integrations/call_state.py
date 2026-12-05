@@ -12,11 +12,13 @@ from apps.audit.services import ObjectRef, record_event
 from apps.core.flags import tenant_row_has
 from apps.integrations.authority import client_owner, lock_client
 from apps.integrations.budget_alerts import refused
+from apps.integrations.budget_models import ProviderReservation
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.budget_settlement import quarantine, release
 from apps.integrations.call_contracts import (
     CLAIM_SITE,
     MAX_ATTEMPTS,
+    PRE_DISPATCH_LIMIT,
     AdmissionDeniedError,
     AdmissionPolicy,
     Claim,
@@ -43,6 +45,7 @@ class Disposition(StrEnum):
     BUSY = "busy"
     LIVE = "live"
     SETTLED = "settled"
+    ABANDONED_UNSENT = "abandoned_unsent"
     AMBIGUOUS_SENT = "ambiguous_sent"
     HELD = "held"
     READY = "ready"
@@ -155,15 +158,38 @@ def _lease_disposition(call: ProviderCall, ticket: Claim | None) -> Disposition:
         if (lease is None and ticket is not None) or (
             lease is not None and lease <= timezone.now()
         ):
-            # Keep C-2's bounded quarantine until recovery lands with its bound.
+            if call.state == CallState.CLAIMED and call.dispatch_started_at is None:
+                return _recover_unsent(call)
             uncertain(call)
             return Disposition.AMBIGUOUS_SENT
         return Disposition.READY if ticket is not None else Disposition.LIVE
     if call.state in {CallState.RESERVED, CallState.RETRY}:
         return Disposition.READY
-    if call.state == CallState.UNCERTAIN:
-        return Disposition.AMBIGUOUS_SENT
-    return Disposition.SETTLED
+    return (
+        Disposition.AMBIGUOUS_SENT
+        if call.state == CallState.UNCERTAIN
+        else Disposition.SETTLED
+    )
+
+
+def _recover_unsent(call: ProviderCall) -> Disposition:
+    """Count and revoke the locked grant without consuming a transmission."""
+    call.abandoned_leases += 1
+    release(call)
+    settled = call.abandoned_leases >= MAX_ATTEMPTS
+    now = timezone.now()
+    if settled:
+        call.state = CallState.FAILED
+        call.provider_code = PRE_DISPATCH_LIMIT
+        call.finalized_at = now
+    else:
+        call.state = CallState.RETRY if call.attempts else CallState.RESERVED
+    call.fence += 1
+    call.lease_owner = call.lease_until = None
+    call.version += 1
+    call.updated_at = now
+    call.save()
+    return Disposition.SETTLED if settled else Disposition.ABANDONED_UNSENT
 
 
 def _admit_disposition(call: ProviderCall, tenant: Tenant, site: str) -> Disposed:
@@ -171,7 +197,19 @@ def _admit_disposition(call: ProviderCall, tenant: Tenant, site: str) -> Dispose
     claim = site == CLAIM_SITE
     try:
         admit(call, tenant, operation)
-        if claim and call.state == CallState.RETRY and operation.journaled:
+        if (
+            claim
+            and operation.journaled
+            and (
+                call.state == CallState.RETRY
+                or (
+                    call.abandoned_leases
+                    and ProviderReservation.objects.filter(
+                        call=call, attempt_number=call.attempts + 1, state="released"
+                    ).exists()
+                )
+            )
+        ):
             reservation = operation.policy.reserve(call)
             call.reserved_microbrl = reservation.microbrl
             call.tariff_revision = reservation.tariff_revision
@@ -187,8 +225,7 @@ def _admit_disposition(call: ProviderCall, tenant: Tenant, site: str) -> Dispose
         )
     # Policy/authority locks may have blocked past the dispatch lease deadline.
     if not claim and (call.lease_until is None or call.lease_until <= timezone.now()):
-        uncertain(call)
-        return Disposed(Disposition.AMBIGUOUS_SENT, call)
+        return Disposed(_recover_unsent(call), call)
     return Disposed(Disposition.READY, call)
 
 

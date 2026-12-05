@@ -7,7 +7,7 @@ from typing import Final
 
 from django.conf import settings
 from django.db import connection
-from django.db.models import Sum
+from django.db.models import F, Sum
 from django.utils import timezone
 
 from apps.core.tasks import PlatformTask
@@ -91,6 +91,14 @@ class BudgetPolicy:
                 call=call, attempt_number=call.attempts + 1, state="reserved"
             ).first()
             if held is None:
+                if (
+                    call.state == CallState.RESERVED
+                    and call.abandoned_leases
+                    and ProviderReservation.objects.filter(
+                        call=call, attempt_number=call.attempts + 1, state="released"
+                    ).exists()
+                ):
+                    return True  # The claim rebooks this slot at today's cap.
                 reason = "reserva_ausente"
                 raise BudgetDeniedError(reason)
             budget = ProviderBudget.objects.select_for_update().get(pk=held.budget_id)
@@ -124,15 +132,29 @@ class BudgetPolicy:
             quoted.microbrl,
             focus_configuration=call.operation_class == "configuration",
         )
-        ProviderReservation.objects.create(
-            tenant_id=call.tenant_id,
-            client_id=call.client_id,
+        slot = ProviderReservation.objects.filter(
             call=call,
-            budget=budget,
             attempt_number=call.attempts + 1,
-            microbrl=quoted.microbrl,
-            tariff_revision=quoted.tariff_revision,
         )
+        if not (
+            call.abandoned_leases
+            and slot.filter(state="released").update(
+                budget=budget,
+                microbrl=quoted.microbrl,
+                tariff_revision=quoted.tariff_revision,
+                state="reserved",
+                version=F("version") + 1,
+            )
+        ):
+            slot.create(
+                tenant_id=call.tenant_id,
+                client_id=call.client_id,
+                call=call,
+                attempt_number=call.attempts + 1,
+                budget=budget,
+                microbrl=quoted.microbrl,
+                tariff_revision=quoted.tariff_revision,
+            )
         budget.reserved += quoted.microbrl
         budget.version += 1
         budget.save()

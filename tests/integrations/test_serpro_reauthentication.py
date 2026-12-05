@@ -200,7 +200,9 @@ def test_expired_retry_lease_refuses_before_its_first_byte(
             perform(ticket, adapter)
         # Then the first 401 stays recorded and no second send left the process.
         assert len(peer.requests) == 1
-    assert reload_call(spend_link, row.pk).state == "incerta"
+    stored = reload_call(spend_link, row.pk)
+    assert (stored.state, stored.attempts) == ("aguardar_nova_tentativa", 1)
+    assert stored.lease_owner is None
 
 
 def test_timeout_after_401_headers_never_authorizes_reauthentication(

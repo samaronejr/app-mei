@@ -9,7 +9,7 @@ from django.utils import timezone
 from apps.core.tenancy import tenant_context
 from apps.integrations.call_contracts import CallRequest, Operation, register_operation
 from apps.integrations.call_models import CallState, ProviderCall
-from apps.integrations.call_protocol import claim, reserve
+from apps.integrations.call_protocol import begin_io, claim, reserve
 from apps.integrations.models import (
     ClientProviderLink,
     IntegrationIssue,
@@ -30,7 +30,9 @@ __all__ = ["provider_link"]
 
 def quarantine(link: ClientProviderLink, call_request: CallRequest) -> ProviderCall:
     row = reserve(link.tenant_id, link.pk, call_request)
-    assert claim(link.tenant_id, row.pk) is not None
+    ticket = claim(link.tenant_id, row.pk)
+    assert ticket is not None
+    begin_io(ticket)
     with tenant_context(link.tenant_id):
         ProviderCall.objects.filter(pk=row.pk).update(
             lease_until=timezone.now() - timedelta(seconds=1)
@@ -143,9 +145,11 @@ def test_uncertain_call_without_any_owner_stays_quarantined_without_an_issue(
 def test_claim_alone_quarantines_an_expired_lease_with_owned_work(
     provider_link: ClientProviderLink,
 ) -> None:
-    # Given a claimed call whose worker died before ever reaching dispatch.
+    # Given a call whose worker died after committing dispatch start.
     row = reserve(provider_link.tenant_id, provider_link.pk, request("crashed"))
-    assert claim(provider_link.tenant_id, row.pk) is not None
+    ticket = claim(provider_link.tenant_id, row.pk)
+    assert ticket is not None
+    begin_io(ticket)
     with tenant_context(provider_link.tenant_id):
         ProviderCall.objects.filter(pk=row.pk).update(
             lease_until=timezone.now() - timedelta(seconds=1)

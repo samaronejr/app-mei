@@ -19,14 +19,18 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final
+from multiprocessing import get_context
+from typing import TYPE_CHECKING, Any, Final, Never
 from uuid import UUID, uuid4
 
 import pytest
+from django.db import connection
 from django.db.models import F
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from apps.audit.models import Event
@@ -34,7 +38,8 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.tasks import open_exceptions_for_tenant
 from apps.integrations import call_dispatch, call_protocol, firm_calls, provider_replay
 from apps.integrations.authority import head_record, revoke_authority
-from apps.integrations.budget_models import ProviderBudget
+from apps.integrations.budget_models import ProviderBudget, ProviderReservation
+from apps.integrations.call_contracts import StaleClaimError
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
 from apps.integrations.models import (
     AuthorityRecord,
@@ -62,17 +67,31 @@ from apps.integrations.serpro.models import (
 from apps.integrations.serpro.termo_state import termo_head, termo_in_force
 from apps.integrations.serpro.work import PROC_MISSING, UNCERTAIN, firm_block
 from apps.obligations.models import FederalPayment, FiscalSituationReport
+from apps.tenants.models import Tenant
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
 from tests.integrations import pagtoweb_support, pgmei_support, sitfis_support
 from tests.integrations import test_call_lock_modes as modes
 from tests.integrations import test_call_lock_order as order
+from tests.integrations.abandoned_lease_worker import (
+    CRASH_AFTER_WRITE,
+    after_recovery_write,
+    crash_worker,
+)
 from tests.integrations.lifecycle_support import (
     Recorder,
     Snapshot,
     assert_call_invariants,
 )
-from tests.integrations.lock_order_support import LockRecorder, conform
+from tests.integrations.lock_order_support import (
+    RETURNED,
+    Gate,
+    LockRecorder,
+    Session,
+    conform,
+    lock_on,
+    race,
+)
 from tests.integrations.pagtoweb_support import World, world
 from tests.integrations.pgmei_support import GuideWorld, guide_world
 from tests.integrations.sitfis_support import World as ReportWorld
@@ -437,6 +456,323 @@ def test_a_termo_refused_after_its_401_survives_the_replay(
 
 def _die(*_args: object) -> bool:
     raise SystemExit
+
+
+def _receipt_grant(
+    recorder: Recorder,
+    emit: Callable[[], object],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    send_first: bool = False,
+) -> Claim:
+    """Let the real receipt claim a grant, then die before its dispatch start."""
+    seen: list[Claim] = []
+    begin = call_protocol.begin_io
+
+    def stop(ticket: Claim) -> Dispatch:
+        seen.append(ticket)
+        if send_first and len(seen) == 1:
+            return begin(ticket)
+        raise SystemExit
+
+    with monkeypatch.context() as cut:
+        cut.setattr(call_protocol, "begin_io", stop)
+        assert isinstance(recorder.run("receipt worker died", emit), SystemExit)
+    return seen[-1]
+
+
+def _expire_grant(ticket: Claim) -> None:
+    with tenant_context(ticket.tenant_id):
+        assert (
+            ProviderCall.objects.filter(pk=ticket.call_id).update(
+                lease_until=timezone.now() - timedelta(seconds=1)
+            )
+            == 1
+        )
+
+
+def _receipt_call(ticket: Claim) -> ProviderCall:
+    with tenant_context(ticket.tenant_id):
+        return ProviderCall.objects.get(pk=ticket.call_id)
+
+
+def _slot(ticket: Claim, attempt: int = 1) -> ProviderReservation:
+    with tenant_context(ticket.tenant_id):
+        return ProviderReservation.objects.get(
+            call_id=ticket.call_id, attempt_number=attempt
+        )
+
+
+def _present_lapse(ticket: Claim, site: str) -> None:
+    if site == "claim":
+        assert call_protocol.claim(ticket.tenant_id, ticket.call_id) is None
+    else:
+        with suppress(StaleClaimError):
+            call_protocol.begin_io(ticket)
+
+
+def _assert_receipt_recovery(
+    recorder: Recorder, *, passes: list[tuple[object, ...]], sends: int
+) -> None:
+    recorder.settle()
+    # A must not invent uncertainty. The receipt's assigned work is E-3's,
+    # so don't specify the absence of other work as a desired outcome here.
+    assert all(
+        not reason.startswith(f"issue:{UNCERTAIN}:")
+        for snap in recorder.trace
+        for reason in snap.owned
+    )
+    assert_call_invariants(
+        recorder.trace, passes=passes, sends=sends, owned=recorder.trace[-1].owned
+    )
+
+
+@pytest.mark.parametrize("site", ["claim", "dispatch"])
+def test_three_unsent_receipt_leases_end_the_same_call(
+    world: World, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    recorder, emit = _receipt(world, monkeypatch)
+    tickets: list[Claim] = []
+    slot_id: UUID | None = None
+    for lapse, expected in enumerate(
+        (CallState.RESERVED, CallState.RESERVED, CallState.FAILED), start=1
+    ):
+        ticket = _receipt_grant(recorder, emit, monkeypatch)
+        assert not tickets or ticket.call_id == tickets[0].call_id
+        assert not tickets or ticket.fence > tickets[-1].fence
+        tickets.append(ticket)
+        held = _slot(ticket)
+        assert slot_id is None or held.pk == slot_id
+        slot_id = held.pk
+        assert held.state == "reserved"
+        assert call_protocol.claim(ticket.tenant_id, ticket.call_id) is None
+        assert _slot(ticket).version == held.version
+        _expire_grant(ticket)
+        with CaptureQueriesContext(connection) as queries:
+            _present_lapse(ticket, site)
+        call = _receipt_call(ticket)
+        assert (call.state, call.attempts) == (expected, 0)
+        assert call.abandoned_leases == lapse
+        [update] = [
+            query["sql"]
+            for query in queries
+            if query["sql"].startswith('UPDATE "integrations_providercall" SET ')
+        ]
+        assert '"abandoned_leases" =' in update
+        assert (call.lease_owner, call.lease_until, call.dispatch_started_at) == (
+            None,
+            None,
+            None,
+        )
+        released = _slot(ticket)
+        assert (released.pk, released.microbrl, released.state) == (
+            held.pk,
+            held.microbrl,
+            "released",
+        )
+        assert world.budget().reserved == 0
+        with pytest.raises(StaleClaimError):
+            call_protocol.begin_io(ticket)
+    assert len({ticket.owner for ticket in tickets}) == 3
+    assert call.provider_code == "limite_pre_despacho"
+    assert call.finalized_at is not None
+    already_ended = recorder.run("redelivered receipt", emit)
+    assert isinstance(already_ended, ProviderCall)
+    assert (already_ended.pk, already_ended.state, already_ended.version) == (
+        call.pk,
+        CallState.FAILED,
+        call.version,
+    )
+    _assert_receipt_recovery(
+        recorder,
+        passes=[
+            *[("raised", "SystemExit", "")] * 3,
+            ("returned", call.pk, CallState.FAILED),
+        ],
+        sends=0,
+    )
+    assert _observed(recorder.trace[-1]) == []
+
+
+def test_a_first_401_does_not_reset_the_receipts_abandonment_bound(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder, emit = _receipt(world, monkeypatch)
+    first = _receipt_grant(recorder, emit, monkeypatch)
+    _expire_grant(first)
+    _present_lapse(first, "claim")
+    assert _receipt_call(first).state == CallState.RESERVED
+    retry = _receipt_grant(recorder, emit, monkeypatch, send_first=True)
+    assert retry.call_id == first.call_id
+    paid_history = _slot(retry)
+    before = _receipt_call(retry)
+    assert before.abandoned_leases == 1
+    assert _observed(recorder.trace[-1]) == [FIRST_401]
+    _expire_grant(retry)
+    _present_lapse(retry, "dispatch")
+    assert _receipt_call(retry).state == CallState.RETRY
+    last = _receipt_grant(recorder, emit, monkeypatch)
+    assert last.call_id == first.call_id
+    assert last.fence > retry.fence
+    held = _slot(last, 2)
+    _expire_grant(last)
+    _present_lapse(last, "claim")
+    ended = _receipt_call(last)
+    assert (ended.state, ended.attempts) == (CallState.FAILED, 1)
+    assert (ended.abandoned_leases, ended.provider_code) == (3, "limite_pre_despacho")
+    assert (ended.billed, ended.settled_microbrl, ended.http_status) == (
+        before.billed,
+        before.settled_microbrl,
+        before.http_status,
+    )
+    assert _slot(last).version == paid_history.version
+    assert (_slot(last, 2).pk, _slot(last, 2).state) == (held.pk, "released")
+    _assert_receipt_recovery(
+        recorder, passes=[("raised", "SystemExit", "")] * 3, sends=1
+    )
+    assert _observed(recorder.trace[-1]) == [FIRST_401]
+
+
+def _third_receipt_grant(
+    world: World, monkeypatch: pytest.MonkeyPatch, *, expire: bool = True
+) -> tuple[Recorder, Claim]:
+    recorder, emit = _receipt(world, monkeypatch)
+    for _ in range(2):
+        ticket = _receipt_grant(recorder, emit, monkeypatch)
+        _expire_grant(ticket)
+        _present_lapse(ticket, "claim")
+        assert _receipt_call(ticket).state == CallState.RESERVED
+    third = _receipt_grant(recorder, emit, monkeypatch)
+    if expire:
+        _expire_grant(third)
+    return recorder, third
+
+
+def test_a_real_start_on_the_third_grant_remains_ambiguous(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder, ticket = _third_receipt_grant(world, monkeypatch, expire=False)
+    quoted = _slot(ticket)
+    call_protocol.begin_io(ticket)
+    _expire_grant(ticket)
+    _present_lapse(ticket, "claim")
+    call = _receipt_call(ticket)
+    assert (call.state, call.attempts, call.abandoned_leases) == (
+        CallState.UNCERTAIN,
+        1,
+        2,
+    )
+    assert (_slot(ticket).state, world.budget().uncertain_exposure) == (
+        "uncertain",
+        quoted.microbrl,
+    )
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("raised", "SystemExit", "")] * 3,
+        sends=0,
+        owned=frozenset({f"issue:{UNCERTAIN}:aberta"}),
+    )
+
+
+def test_two_disposers_can_only_count_one_expired_grant(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder, ticket = _third_receipt_grant(world, monkeypatch)
+    held = _slot(ticket)
+    before = _receipt_call(ticket)
+    write = Gate(
+        "dispatch",
+        {"write": ("after", r'^UPDATE "integrations_providercall" ')},
+        pause=True,
+    )
+    ready = Gate("claim", {"controls": ("before", lock_on(Tenant))})
+    ends = race(
+        (Session("dispatch", lambda: _present_lapse(ticket, "dispatch"), write), write),
+        (Session("claim", lambda: _present_lapse(ticket, "claim"), ready), ready),
+    )
+    assert (write.fired, ready.fired) == ("write", "controls")
+    assert ends == {"dispatch": RETURNED, "claim": RETURNED}
+    ended = _receipt_call(ticket)
+    assert (ended.state, ended.abandoned_leases, ended.version, ended.fence) == (
+        CallState.FAILED,
+        3,
+        before.version + 1,
+        before.fence + 1,
+    )
+    released = _slot(ticket)
+    assert (released.pk, released.state, released.version) == (
+        held.pk,
+        "released",
+        held.version + 1,
+    )
+    _assert_receipt_recovery(
+        recorder, passes=[("raised", "SystemExit", "")] * 3, sends=0
+    )
+
+
+class _RollbackError(RuntimeError):
+    pass
+
+
+def _rollback() -> Never:
+    raise _RollbackError
+
+
+@pytest.mark.parametrize("stop", ["rollback", "abrupt-worker-exit"])
+def test_an_uncommitted_third_lapse_can_be_delivered_again(
+    world: World, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    recorder, ticket = _third_receipt_grant(world, monkeypatch)
+    before, held, budget = _receipt_call(ticket), _slot(ticket), world.budget()
+    if stop == "rollback":
+        with pytest.raises(_RollbackError), after_recovery_write(_rollback):
+            _present_lapse(ticket, "claim")
+    else:
+        child = get_context("spawn").Process(
+            target=crash_worker,
+            args=(connection.settings_dict["NAME"], ticket.tenant_id, ticket.call_id),
+        )
+        child.start()
+        child.join(30)
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        assert child.exitcode == CRASH_AFTER_WRITE
+        child.close()
+    observed, still_held = _receipt_call(ticket), _slot(ticket)
+    assert (
+        observed.state,
+        observed.fence,
+        observed.lease_owner,
+        observed.abandoned_leases,
+    ) == (
+        CallState.CLAIMED,
+        before.fence,
+        ticket.owner,
+        2,
+    )
+    assert (still_held.state, still_held.version, world.budget().reserved) == (
+        "reserved",
+        held.version,
+        budget.reserved,
+    )
+    _present_lapse(ticket, "claim")
+    ended, released = _receipt_call(ticket), _slot(ticket)
+    assert (ended.state, ended.abandoned_leases, released.state) == (
+        CallState.FAILED,
+        3,
+        "released",
+    )
+    assert released.version == held.version + 1
+    _present_lapse(ticket, "claim")
+    assert (_receipt_call(ticket).version, _slot(ticket).version) == (
+        ended.version,
+        released.version,
+    )
+    _assert_receipt_recovery(
+        recorder, passes=[("raised", "SystemExit", "")] * 3, sends=0
+    )
 
 
 def _lapse(real: Callable[..., None]) -> Callable[..., None]:
@@ -1656,7 +1992,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-1b", "E-1c", "E-2a", "E-2b", "E-3", "F", "G"})
+LATER: Final = frozenset({"E-1c", "E-2a", "E-2b", "E-3", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -1675,8 +2011,8 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
     ("lease-expiry", "termo"): test_an_unopened_termo_lease_cannot_own_uncertainty,
-    ("lease-expiry", "receipt"): "E-1b",
-    ("lease-expiry", "sitfis"): "E-1b",
+    # The core bounds SITFIS and the receipt; E-3 still owns the receipt's work.
+    ("lease-expiry", "receipt"): "E-3",
     **{
         (cut, "page"): "E-2a"
         for cut in ("lease-expiry", "busy", "link-lost", "termo-lost", "actor-lost")

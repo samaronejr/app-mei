@@ -52,6 +52,7 @@ class ProviderCall(ClientRecord):
     lease_until = models.DateTimeField(null=True)
     execution_epoch = models.PositiveBigIntegerField(default=1)
     attempts = models.PositiveIntegerField(default=0)
+    abandoned_leases = models.PositiveIntegerField(default=0)
     retry_of = models.ForeignKey(
         "self", on_delete=models.PROTECT, null=True, related_name="+"
     )

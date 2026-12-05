@@ -434,7 +434,7 @@ def test_r9_unsent_then_204_keeps_the_etag_wait(
     world.script(processing_204(180_000))
     world.advance(report)
     s = snap(world, report, "r9-after-unsent-then-204")
-    assert s["emission_attempts"] == 2
+    assert s["emission_attempts"] == 1
     assert s["wait_until_minus_now_s"] == 180.0
     assert s["emitir_requests"] == 1
     assert s["known_liability"] == 0

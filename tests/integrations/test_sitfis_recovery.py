@@ -20,7 +20,9 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.models import ServiceCycle
 from apps.cycles.scanning import EICAR, FakeScanner
+from apps.integrations.call_contracts import Claim
 from apps.integrations.call_models import ProviderCall
+from apps.integrations.call_protocol import begin_io
 from apps.obligations.models import Document, FiscalSituationReport
 from tests.fakes.provider import Reply
 from tests.integrations.sitfis_support import (
@@ -102,13 +104,19 @@ def _capture(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[dict[str, Any]]
 
 
 def _die_after_claim(
-    monkeypatch: pytest.MonkeyPatch, world: World, report: FiscalSituationReport
+    monkeypatch: pytest.MonkeyPatch,
+    world: World,
+    report: FiscalSituationReport,
+    *,
+    started: bool = False,
 ) -> None:
-    """Review 1's P1a death: the claim committed, the dispatch start never did."""
+    """Die with a committed lease, optionally after the real dispatch start."""
     mod = sitfis()
     real = mod.perform
 
-    def die(*args: object, **kwargs: object) -> object:
+    def die(ticket: Claim, *_args: object, **_kwargs: object) -> object:
+        if started:
+            begin_io(ticket)
         message = "simulated worker death after the claim commit"
         raise SystemExit(message)
 
@@ -121,7 +129,7 @@ def _die_after_claim(
 # --- B1 RV1-UNSENT-EMISSION-LIVELOCK -----------------------------------------------
 
 
-def test_p1a_an_unsent_emission_is_counted_and_the_next_attempt_is_sent(
+def test_p1a_an_expired_unsent_emission_reuses_its_attempt(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Given a claimed emission whose runner died before the dispatch start.
@@ -130,8 +138,7 @@ def test_p1a_an_unsent_emission_is_counted_and_the_next_attempt_is_sent(
     _die_after_claim(monkeypatch, world, report)
     world.clock.advance(seconds=121)
     world.script(report_reply())
-    # When deliveries keep arriving, then the report never loops: the unsent
-    # identity is counted and the next one is sent at once (nothing was paid).
+    # Redelivery uses the same emission identity; no first attempt was sent.
     seen = []
     for _ in range(12):
         current = world.advance(report)
@@ -139,8 +146,8 @@ def test_p1a_an_unsent_emission_is_counted_and_the_next_attempt_is_sent(
         if current.state in FINAL:
             break
         world.clock.advance(seconds=61)
-    assert seen[-1] == ("emitido", 2)
-    assert [c[:2] for c in _calls(world)] == [("incerta", 0), ("sucesso", 1)]
+    assert seen[-1] == ("emitido", 1)
+    assert [c[:2] for c in _calls(world)] == [("sucesso", 1)]
     assert len(world.sent("/Emitir")) == 1
     assert _problems(world) == []
 
@@ -205,21 +212,47 @@ def test_p1c_the_task_body_stops_rescheduling_once_the_report_is_final(
 def test_three_unsent_emissions_reach_the_limit_with_owned_work(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Every emission identity counts toward the cap, sent or not: three claims
-    # that never reached the wire end the report owned, never in an endless wait.
+    # R2: three abandoned grants exhaust the same identity, not the emission cap.
     report = _protocol(world)
     world.clock.advance(seconds=30)
     for _ in range(3):
         _die_after_claim(monkeypatch, world, report)
         world.clock.advance(seconds=121)
     final = world.advance(report)
-    assert (final.state, final.emission_attempts) == ("limite_de_tentativas", 3)
+    assert (final.state, final.emission_attempts) == ("limite_de_tentativas", 0)
     assert world.sent("/Emitir") == []
-    assert _problems(world) == ["aberta"]
+    with tenant_context(world.tenant_id):
+        [problem] = CycleException.objects.filter(reason_code=REPORT_FAILED)
+        assert (problem.subject_ref, problem.owner_id, problem.state) == (
+            report.pk,
+            world.responsible.pk,
+            "aberta",
+        )
+        [call] = ProviderCall.objects.filter(operation="SP-SIT-R")
+        assert (call.state, call.attempts, call.abandoned_leases) == ("falhou", 0, 3)
     assert world.budget().reserved == 0
     # A new request is no longer handed the stuck report.
     world.script(protocol_reply())
     assert world.request().pk != report.pk
+
+
+def test_three_possibly_sent_emissions_reach_the_limit_with_owned_work(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = _protocol(world)
+    world.clock.advance(seconds=30)
+    for attempt in (1, 2, 3):
+        _die_after_claim(monkeypatch, world, report, started=True)
+        world.clock.advance(seconds=121)
+        report = world.advance(report)
+        assert report.emission_attempts == attempt
+        if attempt < 3:
+            assert report.wait_until is not None
+            world.clock.current = report.wait_until
+    assert report.state == "limite_de_tentativas"
+    assert [row[:2] for row in _calls(world)] == [("incerta", 1)] * 3
+    assert world.sent("/Emitir") == []
+    assert _problems(world) == ["aberta"]
 
 
 # --- B2 RV1-202-WAIT-REPLACED-BY-DEFAULT -------------------------------------------

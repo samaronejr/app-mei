@@ -126,7 +126,7 @@ def test_current_owner_with_old_fence_cannot_start(
     assert peer.requests == []
 
 
-def test_dispatch_itself_quarantines_an_expired_lease(
+def test_dispatch_itself_recovers_an_expired_unsent_lease(
     provider_link: ClientProviderLink,
 ) -> None:
     # Given an expired lease not yet visited by another claim sweep.
@@ -140,8 +140,11 @@ def test_dispatch_itself_quarantines_an_expired_lease(
     # When its original worker resumes directly at dispatch.
     with ProviderPeer() as peer, pytest.raises(StaleClaimError):
         perform(ticket, peer)
-    # Then the refusal commits uncertainty instead of rolling it back with an error.
-    assert reload_call(provider_link, row.pk).state == CallState.UNCERTAIN
+    # The old ticket cannot start; a new ticket can take the same call.
+    assert reload_call(provider_link, row.pk).state == CallState.RESERVED
+    again = claim(provider_link.tenant_id, row.pk)
+    assert again is not None
+    assert again.fence > ticket.fence
     assert peer.requests == []
 
 
@@ -165,7 +168,7 @@ def test_dispatch_rechecks_the_lease_after_admission(
     with suppress(StaleClaimError):
         begin_io(ticket)
     stored = reload_call(provider_link, row.pk)
-    assert (stored.state, stored.attempts) == (CallState.UNCERTAIN, 0)
+    assert (stored.state, stored.attempts) == (CallState.RESERVED, 0)
 
 
 def test_journal_schema_refuses_another_tenant_even_with_valid_fields(
