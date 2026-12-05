@@ -74,6 +74,7 @@ from tests.fakes.serpro import FakeSerpro
 from tests.integrations import pagtoweb_support, pgmei_support, sitfis_support
 from tests.integrations import test_call_lock_modes as modes
 from tests.integrations import test_call_lock_order as order
+from tests.integrations import test_pagtoweb_locked_pages as page_cells
 from tests.integrations.abandoned_lease_worker import (
     CRASH_AFTER_WRITE,
     after_recovery_write,
@@ -2166,7 +2167,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-2a", "E-2b", "E-3", "F", "G"})
+LATER: Final = frozenset({"E-2a2", "E-2b", "E-3", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -2191,9 +2192,17 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
         "lease-expiry",
         "sitfis",
     ): test_a_live_uncertain_wire_veto_rewinds_and_closes_only_its_work,
+    (
+        "lease-expiry",
+        "page",
+    ): page_cells.test_a_pre_dispatch_page_lapse_defers_until_the_bound_ends_it,
+    (
+        "busy",
+        "page",
+    ): page_cells.test_a_held_page_yields_at_the_call_sql_without_writing,
     **{
-        (cut, "page"): "E-2a"
-        for cut in ("lease-expiry", "busy", "link-lost", "termo-lost", "actor-lost")
+        (cut, "page"): page_cells.test_access_loss_ends_and_releases_an_unsent_page
+        for cut in ("link-lost", "termo-lost", "actor-lost")
     },
     (
         "termo-uncertain-item",
@@ -2226,6 +2235,7 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
+    assert frozenset({"E-2a2", "E-2b", "E-3", "F", "G"}) == LATER  # review :5134
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
     assert set(CELLS) <= grid

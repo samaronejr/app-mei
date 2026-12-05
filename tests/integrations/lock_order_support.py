@@ -674,14 +674,11 @@ def r1(locks: list[Lock]) -> list[str]:
 
 
 def r4(locks: list[Lock]) -> list[str]:
-    """R4: after 5-6 a call row is taken without waiting, but in `_resolve_call`."""
+    """R4: after 5-6 a call row is taken without waiting, without exceptions."""
     return [
         f"R4: {lock.table} {lock.mode} after {top}"
         for lock, top, _ in first(locks)
-        if lock.wait
-        and lock.position == 4
-        and top in {5, 6}
-        and lock.phase != "_resolve_call"
+        if lock.wait and lock.position == 4 and top in {5, 6}
     ]
 
 
