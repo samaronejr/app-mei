@@ -36,10 +36,10 @@ from apps.integrations.call_models import (
 )
 from apps.integrations.call_observations import meter, observe
 from apps.integrations.call_state import (
-    admit,
+    Disposition,
     current_epoch,
+    dispose,
     lock_controls,
-    record_refusal,
     uncertain,
 )
 from apps.integrations.call_unopened import (
@@ -190,36 +190,17 @@ class StateReader(Protocol):
 
 
 def _prepare(ticket: Claim) -> Dispatch | AdmissionDeniedError | StaleClaimError:
-    link_id = ProviderCall.objects.values_list("link_id", flat=True).get(
-        pk=ticket.call_id, client_id=ticket.client_id
+    decision = dispose(
+        ticket.tenant_id, ticket.call_id, site=DISPATCH_SITE, ticket=ticket
     )
-    tenant, link = lock_controls(ticket.tenant_id, link_id)
-    call = ProviderCall.objects.select_for_update().get(
-        pk=ticket.call_id, client_id=ticket.client_id
-    )
-    call.link = link
-    if (
-        call.fence != ticket.fence
-        or call.lease_owner != ticket.owner
-        or call.execution_epoch != ticket.execution_epoch
-        or current_epoch() != ticket.execution_epoch
-        or call.state != CallState.CLAIMED
-        or call.dispatch_started_at is not None
-    ):
+    if decision.kind == Disposition.ABSENT:
+        raise ProviderCall.DoesNotExist
+    if decision.refusal is not None:
+        return decision.refusal
+    call = decision.call
+    if decision.kind != Disposition.READY or call is None:
         return StaleClaimError()
     operation = operation_for(call.operation)
-    if call.lease_until is None or call.lease_until <= timezone.now():
-        uncertain(call)
-        return StaleClaimError()
-    try:
-        admit(call, tenant, operation)
-    except AdmissionDeniedError as error:
-        record_refusal(call, error)
-        return error.at(DISPATCH_SITE, retry=call.attempts > 0, call_id=call.pk)
-    # Policy/authority locks may have blocked past the lease deadline.
-    if call.lease_until <= timezone.now():
-        uncertain(call)
-        return StaleClaimError()
     unopened = prior_unopened(call)
     call.attempts += 1
     call.dispatch_started_at = timezone.now()
