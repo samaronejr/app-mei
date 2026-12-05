@@ -74,6 +74,9 @@ EXPECTED_EXEMPTION_KEYS: Final = frozenset(
         # require a live staff session, capability and the exact client fence.
         "ciencia-conclusive-resolution",
         "ciencia-xml-import",
+        # Proposal-independent recovery IDs require a live firm session and portfolio.
+        "ciencia-record-detail",
+        "ciencia-record-resolution",
         # T16: scoped publication/link identifiers, never bearer credentials.
         "portal-publication-detail",
         "portal-publication-download",
