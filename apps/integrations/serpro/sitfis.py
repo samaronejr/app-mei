@@ -39,6 +39,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -71,6 +72,7 @@ from apps.integrations.authority import (
 from apps.integrations.budget_pricing import BudgetDeniedError
 from apps.integrations.budget_settlement import release
 from apps.integrations.call_contracts import (
+    PRE_DISPATCH_LIMIT,
     AdmissionDeniedError,
     CallRequest,
     CallResult,
@@ -1112,7 +1114,7 @@ def _decide(  # noqa: PLR0911 - each return names one A7.3 waiting point
         if call.state in {CallState.CLAIMED, CallState.STARTED}:
             if call.lease_until is not None and call.lease_until > now:
                 return None
-            # The claim quarantines the expired lease; the next pass applies it.
+            # Claim disposes the expired lease; the next pass reads that decision.
             return _step(report, operation, key, attempt)
         _apply(report, call, operation, attempt)
         return _after_apply(report)
@@ -1126,11 +1128,14 @@ def _apply(
 ) -> None:
     """Map one final call onto the report; the call row is the only input."""
     state = call.state
-    denied: str = FiscalReportState.NEGADO
-    if state == CallState.DENIED and call.http_status == 403:  # noqa: PLR2004
-        denied = DENIAL_ENDINGS.get(
-            denial_cause(call.provider_code), FiscalReportState.FALHA
-        )
+    if state == CallState.FAILED and call.provider_code == PRE_DISPATCH_LIMIT:
+        _finish(report, FiscalReportState.LIMITE_DE_TENTATIVAS, operation, call)
+        return
+    denied = (
+        DENIAL_ENDINGS.get(denial_cause(call.provider_code), FiscalReportState.FALHA)
+        if state == CallState.DENIED and call.http_status == HTTPStatus.FORBIDDEN
+        else FiscalReportState.NEGADO
+    )
     # Refused before sending: the firm's block, or else the client's authority.
     refused = (
         FiscalReportState.FALHA
@@ -1159,8 +1164,8 @@ def _apply(
         state == CallState.SUCCESS and call.http_status == 204  # noqa: PLR2004
     )
     if pending:
-        # Every emission identity counts toward the cap, sent or not: an identity
-        # is never reused, so the report always reaches a final state.
+        # Moving on to another emission identity uses one place in this cap.
+        # Abandoned grants stay on the same call and have their own limit.
         report.emission_attempts = attempt
         if attempt >= MAX_EMISSION_ATTEMPTS:
             _finish(report, FiscalReportState.LIMITE_DE_TENTATIVAS, operation, call)
@@ -1312,7 +1317,7 @@ def _run(tenant_id: UUID, report_id: UUID, step: _Step) -> None:
         row = reserve(tenant_id, step.link_id, request)
         ticket = claim(tenant_id, row.pk)
         if ticket is None:
-            return  # Another runner's live lease, refusal or quarantined lease.
+            return  # No grant was issued; the next decision reads the stored call.
         adapter = SitfisAdapter(
             SerproAdapter(
                 _transport(step.environment),

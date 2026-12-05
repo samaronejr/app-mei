@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 HTTP_STATUS_MIN: Final = 100
 HTTP_STATUS_MAX: Final = 599
 MAX_ATTEMPTS: Final = 3
+PRE_DISPATCH_LIMIT: Final = "limite_pre_despacho"
 
 
 class IntentConflictError(Exception):
