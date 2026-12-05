@@ -33,6 +33,14 @@
 {% endcomment %}
 <section id="cadastro" class="ui-panel p-4" aria-labelledby="onboarding-title"><h2 id="onboarding-title" class="ui-panel-heading">Cadastro e autorizações</h2><ul>{% for item in checklist %}<li>{{ item.label }} · {{ item.status|situacao_onboarding }}</li>{% empty %}<li>Checklist não registrado.</li>{% endfor %}</ul>{% if may_set_up %}<p class="mt-3"><a class="ui-link" href="{% url 'client-setup' client.pk %}">Cadastro, contatos e acessos</a></p><p class="mt-2 text-sm text-ink-600">Serviço contratado, perfil tributário, contatos e responsáveis deste cliente.</p>{% endif %}</section>
 {% if authority_panel %}{% include "integrations/authority_panel.html" with panel=authority_panel %}{% endif %}
+{% if recovered_ciencias %}
+<section class="ui-panel p-4" aria-labelledby="recovered-ciencia-title">
+  <h2 class="ui-panel-heading" id="recovered-ciencia-title">Ciências recuperadas e acompanhamento</h2>
+  <ul class="mt-3 grid gap-3">{% for record in recovered_ciencias %}
+    <li><a class="ui-link break-all" href="{% url 'ciencia-record-detail' record.pk %}">{{ record.document_key }}</a> · responsável {{ record.owner }} · {% if record.resolution %}resolução registrada{% elif record.confirmed_at %}manifestação conclusiva pendente{% else %}resultado incerto; consulta pendente{% endif %}</li>
+  {% endfor %}</ul>
+</section>
+{% endif %}
 <section id="solicitacoes" class="ui-panel p-4" aria-labelledby="requests-title"><h2 id="requests-title" class="ui-panel-heading">Solicitações</h2>
   <p class="text-sm text-ink-600">Documentos e comprovantes pedidos ao cliente nesta competência. Crie, envie e lembre pelo ciclo; o título, a orientação e o prazo aparecem no portal.</p>
   {% if period_requests %}<ul class="mt-3 grid gap-3">{% for row in period_requests %}<li class="border-t border-ink-200 pt-3" data-request-id="{{ row.request_id }}" data-request-state="{{ row.state }}" data-request-kind="{{ row.kind }}" data-client-status="{{ row.client_status }}">

@@ -113,6 +113,7 @@ def client_workspace(
             "authority_panel": authority_panel(
                 request.user, workspace.client, timezone.localdate()
             ),
+            "recovered_ciencias": workspace.recovered_ciencias,
             # AXRM-015: the Receita Federal section loads from its own endpoint.
             "federal_payments_enabled": tenant_has(
                 workspace.client.tenant_id, "federal_checks"

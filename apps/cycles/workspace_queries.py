@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Final, TypedDict
+from typing import TYPE_CHECKING, Final, TypedDict, cast
 from uuid import UUID
 
 from django.contrib.postgres.expressions import ArraySubquery
@@ -63,6 +63,7 @@ from apps.cycles.workspace import (
 )
 from apps.cycles.workspace_sections import PeriodRequest, project_request
 from apps.delivery.timeline import PeriodCommunication, period_communication
+from apps.integrations.ciencia_models import CienciaRecord
 from apps.obligations.coverage import (
     FACET_KINDS,
     CoverageInputs,
@@ -76,7 +77,7 @@ from apps.obligations.models import (
     ObservationSubjectKind,
     SourceObservation,
 )
-from apps.tenants.models import Membership
+from apps.tenants.models import Membership, TenantRole
 
 if TYPE_CHECKING:
     from django.db.models import Model, QuerySet
@@ -107,6 +108,13 @@ class EngagementRow(TypedDict):
 
     row: ModelRow
     responsible: PersonRow
+
+
+class CienciaRow(TypedDict):
+    """A recovered target and its already joined display owner."""
+
+    row: ModelRow
+    owner: PersonRow
 
 
 class CycleRow(TypedDict):
@@ -184,6 +192,7 @@ class WorkspaceArrays(TypedDict):
     workspace_roster: list[MemberRow]
     workspace_events: list[CycleHistoryRow]
     workspace_audits: list[AuditHistoryRow]
+    workspace_ciencias: list[CienciaRow]
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +206,7 @@ class WorkspaceRead:
     engagements: list[Engagement]
     definitions: list[PlaybookVersion]
     documents: list[Document]
+    recovered_ciencias: list[CienciaRecord]
     obligations: list[Obligation]
     coverage: list[CoverageItem]
     contacts: list[ClientContact]
@@ -311,6 +321,33 @@ DOCUMENT_FIELDS: Final = (
     "client_upload",
     "retention_class",
     "purged_at",
+)
+CIENCIA_FIELDS: Final = (
+    "tenant",
+    "client",
+    "call",
+    "read_call",
+    "environment",
+    "document_key",
+    "proposal_ref",
+    "cycle_ref",
+    "fiscal_revision_ref",
+    "engagement_ref",
+    "owner",
+    "issued_on",
+    "authorized_on",
+    "annex_ii",
+    "confirmed_at",
+    "verified_at",
+    "read_sequence",
+    "cycle_exception",
+    "issue",
+    "resolution",
+    "resolved_by",
+    "resolved_at",
+    "recovered",
+    "version",
+    "created_at",
 )
 CONTACT_FIELDS: Final = (
     "tenant",
@@ -500,6 +537,17 @@ def _registry_sources() -> dict[str, ArraySubquery]:
             ),
             _record("clients.onboardingitem", CHECKLIST_FIELDS),
         ),
+        "workspace_ciencias": _array(
+            CienciaRecord.objects.filter(
+                tenant_id=OuterRef("tenant_id"),
+                client_id=OuterRef("pk"),
+                recovered=True,
+            ).order_by("issued_on", "document_key"),
+            JSONObject(
+                row=_record("integrations.cienciarecord", CIENCIA_FIELDS),
+                owner=JSONObject(id="owner_id", email="owner__email"),
+            ),
+        ),
     }
 
 
@@ -585,6 +633,7 @@ def _aggregate(
         workspace_checklist=registry["workspace_checklist"],
         workspace_events=history["workspace_events"],
         workspace_audits=history["workspace_audits"],
+        workspace_ciencias=registry["workspace_ciencias"],
     )
 
 
@@ -627,6 +676,19 @@ def _obligations(rows: list[ObligationRow]) -> list[Obligation]:
             ObligationType, payload["obligation_type"]
         )
         result.append(obligation)
+    return result
+
+
+def _ciencias(rows: list[CienciaRow]) -> list[CienciaRecord]:
+    result = []
+    for payload in rows:
+        record = _restore(CienciaRecord, payload["row"])
+        owner = _person(cast("PersonRow", payload.get(TenantRole.OWNER.value)))
+        if owner is None:
+            message = "A recovered Ciencia target requires an owner."
+            raise TypeError(message)
+        record.owner = owner
+        result.append(record)
     return result
 
 
@@ -756,6 +818,7 @@ def read_workspace(actor: User, client_id: UUID, period: date) -> WorkspaceRead:
         engagements=engagements,
         definitions=_definitions(row.workspace_definitions),
         documents=[_restore(Document, payload) for payload in row.workspace_documents],
+        recovered_ciencias=_ciencias(row.workspace_ciencias),
         obligations=obligations,
         coverage=coverage_from_rows(
             CoverageInputs(engagements, profiles, obligations, observations),

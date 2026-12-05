@@ -106,9 +106,10 @@ APPROVED_LITERAL_SOURCES: Final[dict[LiteralPin, str]] = {
         "apps/cycles/workspace_queries.py",
         "owner",
         '"owner",',
+        count=2,
     ): (
-        "AXR1-035: ServiceCycle field name in the workspace aggregate's "
-        "serialized field list."
+        "AXR1-035/AXRM-022: ServiceCycle and CienciaRecord relation field names "
+        "in the workspace aggregate's two serialized field lists."
     ),
     LiteralPin(
         "apps/cycles/workspace_queries.py",
