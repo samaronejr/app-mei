@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, timedelta
 from itertools import count
@@ -15,13 +16,18 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.test import override_settings
 from django.utils import timezone
 
 from apps.clients.models import ClientCompany, Engagement
 from apps.core.tenancy import tenant_context
+from apps.cycles.effects.executors import execute
+from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
+from apps.cycles.models import ActionProposal, ServiceCycle
 from apps.cycles.models import Exception as CycleException
+from apps.cycles.services.approvals import approve, propose
+from apps.cycles.services.cycle import open_cycle
 from apps.integrations import (
     call_contracts,
     call_dispatch,
@@ -29,10 +35,16 @@ from apps.integrations import (
     call_reservation,
     provider_journal,
 )
-from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
+from apps.integrations.budget_models import ProviderBudget, ProviderReservation
+from apps.integrations.call_models import (
+    CallState,
+    ProviderCall,
+    ProviderCallAttempt,
+    ProviderEffectBarrier,
+)
 from apps.integrations.call_protocol import begin_io, claim, reserve
 from apps.integrations.ciencia_models import CienciaRecord
-from apps.integrations.focus import ciencia_recovery
+from apps.integrations.focus import ciencia_recovery, tasks
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest, response_key
 from apps.integrations.focus.ciencia_binding import registration_request
@@ -48,12 +60,14 @@ from tests.integrations.ciencia_fixtures import (
     accepted,
     ciencia_world,
     install_ciencia,
+    manifestation_kind,
     outcome,
     provider_state,
     register_ciencia,
     request_of,
     worker,
 )
+from tests.integrations.ciencia_restore_support import snapshot
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -394,21 +408,180 @@ def _replay() -> object:
         )
 
 
-def _truncate() -> None:
-    """Answer 3's one-table restore: TRUNCATE (0020 keeps it), never a DELETE."""
-    with connection.cursor() as cursor:
-        cursor.execute("RESET ROLE")
-        try:
-            cursor.execute("TRUNCATE integrations_cienciarecord")
-        finally:
-            cursor.execute("SET ROLE app_runtime")
-
-
 def _record(world: CienciaWorld) -> CienciaRecord:
     with tenant_context(world.tenant_id):
         record = CienciaRecord.objects.filter(document_key=key(1)).first()
     assert record is not None, "no record for the key"
     return record
+
+
+def _reserve_at_recovery(
+    world: CienciaWorld, call: ProviderCall, monkeypatch: pytest.MonkeyPatch
+) -> list[CallState]:
+    """Observe protocol settlement when the command enters the domain callback."""
+    seen: list[CallState] = []
+    recover = ciencia_recovery.recover
+
+    def observe(records: list[JournalRecord]) -> None:
+        with tenant_context(world.tenant_id):
+            row = ProviderCall.objects.get(pk=call.pk)
+            reservation = ProviderReservation.objects.get(
+                call=row, attempt_number=row.attempts
+            )
+            assert (reservation.state, reservation.microbrl) == ("released", 0)
+            seen.append(CallState(row.state))
+        recover(records)
+
+    for name in ("FC-CIE", "FC-CIE-R"):
+        operation = call_contracts.operation_for(name)
+        monkeypatch.setitem(
+            call_contracts._OPERATIONS, name, replace(operation, recover=observe)
+        )
+    return seen
+
+
+def _completed_replay() -> None:
+    stdout = io.StringIO()
+    with override_settings(PROVIDERS_PAUSED=True):
+        result = outcome(
+            lambda: call_command(
+                "reconcile_provider_operations", restore_ref=str(uuid4()), stdout=stdout
+            )
+        )
+    assert result is None, result
+    assert stdout.getvalue().strip().endswith("; providers remain paused")
+
+
+def _confirmed_state(world: CienciaWorld) -> tuple[object, ...]:
+    record = _record(world)
+    with tenant_context(world.tenant_id):
+        duties = tuple(
+            CycleException.objects.filter(reason_code=FOLLOW_UP).values_list(
+                "owner_id", "due_on"
+            )
+        )
+    return (
+        world.calls()[0].state,
+        record.read_call_id,
+        record.read_sequence,
+        record.confirmed_at,
+        record.verified_at,
+        record.authorized_on,
+        duties,
+    )
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["current", "restored"])
+@pytest.mark.parametrize("newest", ["confirmed", "reset"])
+def test_replay_uses_only_the_latest_read_of_each_record(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    restored: bool,
+    newest: str,
+) -> None:
+    """The superseded GET journaled success, but crashed before finalization."""
+    latest = (
+        provider_state(authorized_at="2026-09-17T08:00:00-03:00")
+        if newest == "confirmed"
+        else Reply(reset=True)
+    )
+
+    def crash(*_: object) -> bool:
+        message = "crashed after storing the successful GET"
+        raise RuntimeError(message)
+
+    first = provider_state(authorized_at="2026-09-16T08:00:00-03:00")
+    with (
+        snapshot() if restored else nullcontext() as restore,
+        FakeFocus((Reply(reset=True), first, latest)) as fake,
+    ):
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        proposal = world.queued()
+        worker().process_batch(world.tenant_id, proposal.pk)
+        (call,) = world.calls()
+        assert call.state == CallState.UNCERTAIN
+        with monkeypatch.context() as seam:
+            seam.setattr(call_protocol, "finalize", crash)
+            assert isinstance(world.reconcile(call), RuntimeError)
+        monkeypatch.setattr(timezone, "now", lambda: START + timedelta(hours=2))
+        assert world.reconcile(call) is False  # quarantine the expired read
+        assert world.reconcile(call) is (newest == "confirmed")
+        older, newer = world.calls(operation="FC-CIE-R")
+        assert older.state == CallState.UNCERTAIN
+        assert any(
+            row.call_id == older.pk
+            and row.result is not None
+            and row.result.state == CallState.SUCCESS
+            for row in provider_journal.read(world.tenant_id)
+        )
+        live = _confirmed_state(world)
+        assert live[:3] == (world.calls()[0].state, newer.pk, 2)
+        if newest == "reset":
+            assert live == (CallState.UNCERTAIN, newer.pk, 2, None, None, None, ())
+        else:
+            assert live[0] == CallState.RECONCILED
+            assert live[3:6] == (
+                newer.finalized_at,
+                newer.finalized_at,
+                date(2026, 9, 17),
+            )
+            assert live[-1] == ((world.graph.actor.pk, date(2026, 12, 16)),)
+        if restore is not None:
+            restore()
+        seen = _reserve_at_recovery(world, call, monkeypatch)
+        for _ in range(2):
+            _completed_replay()
+            assert _confirmed_state(world) == live
+        assert seen == [
+            CallState.RECONCILED
+            if newest == "confirmed" and not restored
+            else CallState.UNCERTAIN,
+            CallState.RECONCILED if newest == "confirmed" else CallState.UNCERTAIN,
+        ]
+        if restore is not None and newest == "reset":
+            # Moving receipt times does not make an older ordinal the current read.
+            _rejournal(older, days=1)
+            restore()
+            _completed_replay()
+            assert _confirmed_state(world) == live
+        assert [request.method for request in fake.requests] == ["POST", "GET", "GET"]
+
+
+def test_different_records_keep_their_own_read_ordinals_after_restore(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    world.documents += (world.ingest_summary(2),)
+    reset = Reply(reset=True)
+    replies = (reset, reset, reset, provider_state(1), provider_state(2))
+    with snapshot() as restore, FakeFocus(replies) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        proposal = world.queued()
+        worker().process_batch(world.tenant_id, proposal.pk)
+        with tenant_context(world.tenant_id):
+            writes = {
+                record.document_key: record.call
+                for record in CienciaRecord.objects.select_related("call")
+            }
+        assert world.reconcile(writes[key(1)]) is False
+        assert world.reconcile(writes[key(1)]) is True
+        assert world.reconcile(writes[key(2)]) is True
+        restore()
+        _completed_replay()
+        with tenant_context(world.tenant_id):
+            records = dict(
+                CienciaRecord.objects.filter(
+                    call__state=CallState.RECONCILED, verified_at__isnull=False
+                ).values_list("document_key", "read_sequence")
+            )
+            assert records == {key(1): 2, key(2): 1}
+        assert [request.method for request in fake.requests] == [
+            "POST",
+            "POST",
+            "GET",
+            "GET",
+            "GET",
+        ]
 
 
 def _objects(call: ProviderCall) -> list[str]:
@@ -690,18 +863,22 @@ def _revoke(world: CienciaWorld, owner: str) -> None:
 
 
 @pytest.mark.parametrize("owner", OWNERS)
-def test_a_truncated_record_is_recreated_from_its_objects_for_its_current_owner(
+def test_a_restored_record_is_recreated_from_its_objects_for_its_current_owner(
     world: CienciaWorld,
     settings: SettingsWrapper,
     monkeypatch: pytest.MonkeyPatch,
     owner: str,
 ) -> None:
-    """Answer 3: TRUNCATE the record table, then replay (REC ref :341's arms)."""
+    """A clone before the proposal keeps enrollment, but none of the key's rows."""
     with tenant_context(world.tenant_id):  # the write names the staff as its owner
         Engagement.objects.update(responsible=world.graph.staff)
-    _call, read = _read_unconfirmed(world, settings, monkeypatch)
-    before = _record(world)
-    _truncate()
+    with snapshot() as restore:
+        _call, read = _read_unconfirmed(world, settings, monkeypatch)
+        before = _record(world)
+        restore()
+    with tenant_context(world.tenant_id):
+        assert not CienciaRecord.objects.exists()
+        assert not ActionProposal.objects.exists()
     _revoke(world, owner)
     with FakeFocus(()) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
@@ -750,8 +927,16 @@ def test_a_registered_write_is_recreated_from_its_own_receipt_first(
     read: bool,
 ) -> None:
     """Its receipt confirms the key; a later read keeps that, even journaled first."""
-    world.queued()
-    (call,) = world.calls()
+    if read:
+        with tenant_context(world.tenant_id):
+            current = ProviderBudget.objects.get(provider="focus")
+            ProviderBudget.objects.create(
+                tenant_id=world.tenant_id,
+                provider=current.provider,
+                window_start=date(2026, 10, 1),
+                cap_microbrl=current.cap_microbrl,
+                tariff_revision=current.tariff_revision,
+            )
     ticks = count(1)  # each reading of the clock a later instant (22-10b's D-5)
     monkeypatch.setattr(
         timezone, "now", lambda: START + timedelta(microseconds=next(ticks))
@@ -772,22 +957,35 @@ def test_a_registered_write_is_recreated_from_its_own_receipt_first(
 
     api = worker()
     replies = (accepted(), provider_state()) if read else (accepted(),)
-    with FakeFocus(replies) as fake, monkeypatch.context() as seam:
+    with (
+        snapshot() as restore,
+        FakeFocus(replies) as fake,
+        monkeypatch.context() as seam,
+    ):
+        world.queued()
+        (call,) = world.calls()
         settings.FOCUS_FAKE_ORIGIN = fake.origin
         seam.setattr(ciencia_recovery, "_prepare", known)
         if not read:  # the worker stops after its proof, before its own read-back
             seam.setattr(api, "_reconcile", stopped)
         result = outcome(lambda: api.process_registration(world.tenant_id, call.pk))
-    assert (result is None, world.calls()[0].state) == (read, CallState.SUCCESS), result
-    before = _record(world)
-    (receipt,) = [
-        row
-        for row in provider_journal.read(world.tenant_id)
-        if row.call_id == call.pk and row.result is not None
-    ]
-    if read:  # its receipts move a month on, after its read's: still valid paths
-        _rejournal(call, days=31)
-    _truncate()
+        assert (result is None, world.calls()[0].state) == (read, CallState.SUCCESS)
+        before = _record(world)
+        (receipt,) = [
+            row
+            for row in provider_journal.read(world.tenant_id)
+            if row.call_id == call.pk and row.result is not None
+        ]
+        if read:  # the later month reverses receipt path order as well as time order
+            _rejournal(call, days=31)
+            operations = [
+                row.operation for row in provider_journal.read(world.tenant_id)
+            ]
+            assert operations == ["FC-CIE-R", "FC-CIE-R", "FC-CIE", "FC-CIE"]
+        restore()
+    with tenant_context(world.tenant_id):
+        assert not CienciaRecord.objects.exists()
+        assert not ActionProposal.objects.exists()
     with FakeFocus(()) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
         assert _replay() is None
@@ -803,7 +1001,208 @@ def test_a_registered_write_is_recreated_from_its_own_receipt_first(
         len(reads),
         date(2026, 9, 16) if read else date(2026, 9, 17),
     )
-    assert record.cycle_exception_id == before.cycle_exception_id is not None
+    with tenant_context(world.tenant_id):
+        duties = list(CycleException.objects.filter(reason_code=FOLLOW_UP))
+    assert len(duties) == 1
+    (duty,) = duties
+    assert (record.cycle_exception_id, duty.owner_id) == (duty.pk, before.owner_id)
+
+
+def _queue_on(world: CienciaWorld, cycle: ServiceCycle) -> ActionProposal:
+    graph = world.graph
+    with tenant_context(world.tenant_id):
+        pending = propose(
+            graph.staff,
+            cycle.pk,
+            ProposalDraft(
+                ProposalInput(
+                    action_kind=manifestation_kind(),
+                    step_key="ciencia",
+                    fiscal_document_ids=(world.documents[0].pk,),
+                    provider_link_id=world.capture.link.pk,
+                ),
+                expires_at=timezone.now() + timedelta(hours=72),
+            ),
+            expected_version=cycle.version,
+        )
+        approved = approve(graph.actor, pending.pk, expected_version=pending.version)
+        execution = execute(
+            graph.staff, pending.pk, expected_version=approved.proposal.version
+        )
+    assert execution.executed
+    return execution.proposal
+
+
+def _check_owned_resolution(
+    world: CienciaWorld, cycle: ServiceCycle, proposal: ActionProposal, pre_cycle: bool
+) -> None:
+    record, owner = _record(world), world.graph.actor.pk
+    with tenant_context(world.tenant_id):
+        barrier = ProviderEffectBarrier.objects.get(call=record.call)
+        problems = CycleException.objects.filter(reason_code=FOLLOW_UP)
+        issues = IntegrationIssue.objects.filter(reason=FOLLOW_UP, service="FC-CIE")
+        if pre_cycle:
+            issue = issues.get()
+            assert (record.issue_id, issue.owner_id, issue.evidence_refs) == (
+                issue.pk,
+                owner,
+                [str(record.pk)],
+            )
+            assert issue.due_on == date(2026, 12, 15)
+            assert record.cycle_exception_id is None
+            assert not problems.exists()
+        else:
+            problem = problems.get()
+            assert (record.cycle_exception_id, problem.cycle_id, problem.owner_id) == (
+                problem.pk,
+                cycle.pk,
+                owner,
+            )
+            assert problem.due_on == date(2026, 12, 15)
+            assert record.issue_id is None
+            assert not issues.exists()
+        assert ProviderEffectBarrier.objects.count() == 1
+        assert barrier.business_effect_key == record.call.business_effect_key
+    evidence = {
+        "outcome": "official_event",
+        "event": "desconhecimento",
+        "registered_on": "2026-09-20",
+        "protocol": "synthetic official proof",
+    }
+    resolved = world.resolve_record(record, evidence, version=record.version)
+    assert isinstance(resolved, CienciaRecord), resolved
+    assert (resolved.resolution, resolved.resolved_by_id) == (evidence, owner)
+    with tenant_context(world.tenant_id):
+        if pre_cycle:
+            assert issues.get().state == "resolvida"
+        else:
+            assert problems.get().due_on is None
+        assert not ActionProposal.objects.filter(pk=proposal.pk).exists()
+
+
+def _check_paused_rounds(
+    world: CienciaWorld,
+    original: CienciaRecord,
+    known: bool,
+    fake: FakeFocus,
+) -> None:
+    sent = len(fake.requests)
+    with override_settings(PROVIDERS_PAUSED=True):
+        for _ in range(2):
+            _completed_replay()
+            record = _record(world)
+            assert (record.pk, record.owner_id, record.recovered) == (
+                original.pk,
+                world.graph.actor.pk,
+                True,
+            )
+            (restored,) = world.calls()
+            assert (record.call_id, restored.pk) == (original.call_id, original.call_id)
+            assert restored.proposal_id is None
+            assert restored.fiscal_revision_id is None
+            if not known:
+                assert restored.state == CallState.UNCERTAIN
+                assert (
+                    record.confirmed_at,
+                    record.verified_at,
+                    record.issue_id,
+                    record.cycle_exception_id,
+                ) == (None, None, None, None)
+            assert tasks.dispatch_ciencia() == 0
+            assert len(fake.requests) == sent
+
+
+@pytest.mark.parametrize("horizon", ["before-proposal", "before-cycle"])
+@pytest.mark.parametrize("known", [True, False], ids=["known", "unknown"])
+def test_snapshot_recovers_owned_work_without_approval(
+    world: CienciaWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    horizon: str,
+    known: bool,
+) -> None:
+    graph = world.graph
+    seed = world.capture.setup.cycle
+    pre_cycle = horizon == "before-cycle"
+    with tenant_context(world.tenant_id):
+        # A second historical engagement lets the same client keep an open cycle.
+        target = (
+            Engagement.objects.create(
+                tenant=graph.tenant,
+                client=graph.client,
+                service_kind=graph.engagement.service_kind,
+                starts_on=date(2026, 8, 1),
+                ends_on=date(2026, 10, 1),
+                responsible=graph.actor,
+                provenance=graph.engagement.provenance,
+            )
+            if pre_cycle
+            else graph.engagement
+        )
+
+    def before_result(*_: object) -> None:
+        raise JournalError
+
+    first = accepted() if known else Reply(reset=True)
+    with snapshot() as restore, FakeFocus((first, provider_state())) as fake:
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        with tenant_context(world.tenant_id):
+            ref = open_cycle(
+                graph.actor,
+                target.pk,
+                seed.period_start,
+                seed.playbook_version_id,
+                idempotency_key="ciencia-restore-target",
+            )
+            cycle = ServiceCycle.objects.get(pk=ref.id)
+            assert ref.created is pre_cycle
+        proposal = _queue_on(world, cycle)
+        with monkeypatch.context() as seam:
+            if not known:
+                seam.setattr(call_protocol, "record_result", before_result)
+            ran = outcome(lambda: worker().process_batch(world.tenant_id, proposal.pk))
+        assert ran is None if known else isinstance(ran, JournalError)
+        (call,) = world.calls()
+        old_record = _record(world)
+        restore()
+        with tenant_context(world.tenant_id):
+            assert not ActionProposal.objects.filter(pk=proposal.pk).exists()
+            assert not CienciaRecord.objects.exists()
+            assert not ProviderReservation.objects.exists()
+            assert ServiceCycle.objects.filter(pk=cycle.pk).exists() is not pre_cycle
+            assert ServiceCycle.objects.filter(pk=seed.pk).exists()
+        seen = _reserve_at_recovery(world, call, monkeypatch)
+        _check_paused_rounds(world, old_record, known, fake)
+        assert seen == [CallState.SUCCESS if known else CallState.UNCERTAIN] * 2
+        if not known:
+            assert tasks.dispatch_ciencia() == 1, "A restored key needs its exact GET."
+            assert world.calls()[0].state == CallState.RECONCILED
+        assert tasks.dispatch_ciencia() == 0
+        request = fake.requests[-1]
+        assert [row.method for row in fake.requests] == ["POST", "GET"]
+        assert request.path == (
+            f"/v2/nfes_recebidas/{key(1)}?cnpj={graph.client.cnpj}&completa=1"
+        )
+        (read,) = world.calls(operation="FC-CIE-R")
+        record = _record(world)
+        assert (read.link_id, read.client_id, read.environment) == (
+            call.link_id,
+            call.client_id,
+            call.environment,
+        )
+        assert (
+            read.state,
+            read.attempts,
+            read.proposal_id,
+            read.fiscal_revision_id,
+        ) == (CallState.SUCCESS, 1, None, None)
+        assert (
+            record.read_call_id,
+            record.authorized_on,
+            record.verified_at,
+        ) == (read.pk, date(2026, 9, 16), read.finalized_at)
+        _check_owned_resolution(world, cycle, proposal, pre_cycle)
+        assert [row.method for row in fake.requests] == ["POST", "GET"]
 
 
 def test_a_replay_runs_each_recover_once_after_every_call_is_restored(
