@@ -2167,7 +2167,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-2a2", "E-2b", "E-3", "F", "G"})
+LATER: Final = frozenset({"E-2b", "E-3", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -2235,7 +2235,7 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
-    assert frozenset({"E-2a2", "E-2b", "E-3", "F", "G"}) == LATER  # review :5134
+    assert frozenset({"E-2b", "E-3", "F", "G"}) == LATER  # review :5145
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
     assert set(CELLS) <= grid
