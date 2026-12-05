@@ -918,7 +918,7 @@ def _post(  # noqa: PLR0913 - the route's own inputs
     return response
 
 
-def _says(response: HttpResponse) -> str:
+def _says(response: HttpResponse | _MonkeyPatchedWSGIResponse) -> str:
     return unescape(response.content.decode())
 
 
