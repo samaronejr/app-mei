@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Ciência e acompanhamento da chave{% endblock %}
+{% block heading %}Ciência e acompanhamento da chave{% endblock %}
+{% block content %}
+<div class="mx-auto grid max-w-4xl gap-6 px-4 py-6">
+  <header>
+    <p class="mt-2 break-all font-mono">{{ record.document_key }}</p>
+    <p>{{ record.client.legal_name }} · {{ environment_label }} · responsável {{ record.owner }}</p>
+    {% if record.recovered %}<p class="mt-2">Identidade recuperada do objeto protegido e do diário independente. A aprovação original não é recriada.</p>{% endif %}
+  </header>
+  <section class="ui-panel grid gap-3 p-4">
+    {% if record.confirmed_at %}
+      <h2 class="ui-panel-heading">Ciência registrada</h2>
+      <p>Prazo: {{ dates.deadline|date:"d/m/Y" }}. Prazo geral: {{ dates.general_deadline|date:"d/m/Y" }}.</p>
+      {% if not record.authorized_on %}<p>Base conservadora: emissão em {{ record.issued_on|date:"d/m/Y" }}. A autorização ainda precisa ser verificada; esta data provisória não permite confirmação por silêncio.</p>{% endif %}
+      {% if record.annex_ii %}<p>prazo mais curto possivel (Anexo II)</p>{% endif %}
+      {% if record.resolution %}
+        <h3 class="font-semibold">Resolução registrada</h3>
+        {% if record.resolution.outcome == "silence" %}
+          <p>Confirmação por silêncio em {{ record.resolution.confirmed_on }}. Ausência de evento atestada por {{ record.resolved_by }}, fonte {{ record.resolution.source }}, consultada em {{ record.resolution.checked_at }}.</p>
+        {% else %}
+          <p>Evento {{ record.resolution.event }} em {{ record.resolution.registered_on }} · protocolo {{ record.resolution.protocol }}.</p>
+        {% endif %}
+      {% elif may_resolve %}
+        <form method="post" action="{% url 'ciencia-record-resolution' record.pk %}" class="grid gap-3">{% csrf_token %}
+          <input type="hidden" name="expected_version" value="{{ record.version }}">
+          <input type="hidden" name="outcome" value="official_event">
+          <div class="ui-field"><label class="ui-field-label" for="official-event">Evento registrado no sistema oficial</label><select class="ui-field-input" id="official-event" name="event" required><option value="">Selecione</option><option value="confirmacao">Confirmação da operação</option><option value="desconhecimento">Desconhecimento da operação</option><option value="nao_realizada">Operação não realizada</option></select></div>
+          <div class="ui-field"><label class="ui-field-label" for="registered-on">Data do registro oficial</label><input class="ui-field-input" id="registered-on" type="date" name="registered_on" required></div>
+          <div class="ui-field"><label class="ui-field-label" for="official-protocol">Protocolo oficial</label><input class="ui-field-input" id="official-protocol" name="protocol" maxlength="128" required></div>
+          <button class="ui-btn ui-btn-primary" type="submit">Registrar evidência desta chave</button>
+          <p>Este registro é interno. O Axorim não envia evento conclusivo.</p>
+        </form>
+        {% if silence_allowed %}
+        <form method="post" action="{% url 'ciencia-record-resolution' record.pk %}" class="grid gap-3 border-t border-ink-200 pt-4">{% csrf_token %}
+          <input type="hidden" name="expected_version" value="{{ record.version }}">
+          <input type="hidden" name="outcome" value="silence">
+          <p>A confirmação por silêncio exige o fim dos 90 dias e a ausência verificada de evento conclusivo.</p>
+          <div class="ui-field"><label class="ui-field-label" for="absence-source">Fonte oficial consultada para esta chave</label><input class="ui-field-input" id="absence-source" name="absence_source" maxlength="500" required></div>
+          <div class="ui-field"><label class="ui-field-label" for="absence-time">Data e hora da verificação</label><input class="ui-field-input" id="absence-time" type="datetime-local" name="absence_checked_at" required></div>
+          <label><input type="checkbox" name="absence_attested" value="true" required> Atesto, sob minha responsabilidade profissional, que consultei o histórico desta chave na fonte indicada e não existe evento conclusivo registrado.</label>
+          <button class="ui-btn ui-btn-quiet" type="submit">Registrar confirmação por silêncio após 90 dias</button>
+        </form>
+        {% endif %}
+      {% endif %}
+    {% else %}
+      <h2 class="ui-panel-heading">{{ call_state_label }}</h2>
+      <p>O acompanhamento conserva esta chave e seu responsável. Nenhum novo POST é permitido; um resultado incerto só pode ser confirmado pela consulta histórica autorizada.</p>
+    {% endif %}
+  </section>
+  <a class="ui-link" href="{% url 'client-detail' record.client_id %}">Voltar ao cliente</a>
+</div>
+{% endblock %}

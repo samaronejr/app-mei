@@ -118,6 +118,8 @@ def _evidence(
         raise ValidationError(message) from error
     if registered_on > today or registered_on < date.fromisoformat(entry["basis_date"]):
         message = "A data do evento deve estar entre a emiss\u00e3o e hoje."
+        if registered_on <= today and entry.get("verified_record_floor"):
+            message = "A data do evento não pode ser anterior à autorização verificada."
         raise ValidationError(message)
     return {
         "outcome": "official_event",
@@ -239,7 +241,8 @@ def resolve_record(
             {
                 "authorized_on": record.authorized_on,
                 "general_deadline": dates.general_deadline.isoformat(),
-                "basis_date": record.issued_on.isoformat(),
+                "basis_date": dates.basis_date.isoformat(),
+                "verified_record_floor": record.authorized_on is not None,
             },
             resolution,
             actor.pk,

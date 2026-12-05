@@ -79,6 +79,12 @@ FIRM_ROUTES: Final = (
     Route("cycle-exception-action", {"pk": "cycles.exception"}),
     Route("proposal-create", {"pk": "cycles.servicecycle"}),
     Route("approval-card", {"pk": "cycles.actionproposal"}),
+    Route("ciencia-record-detail", {"pk": "integrations.cienciarecord"}),
+    Route(
+        "ciencia-record-resolution",
+        {"pk": "integrations.cienciarecord"},
+        control_own_object=False,
+    ),
     Route("evidence-index", {"pk": "cycles.servicecycle"}),
     Route("evidence-export-detail", {"pk": "cycles.evidenceexport"}),
     Route("evidence-export-download", {"pk": "cycles.evidenceexport"}),

@@ -8,23 +8,30 @@ from django import forms
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.http import HttpResponse
-from django.shortcuts import get_object_or_404, redirect
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from apps.accounts.views import AuthenticatedRequest
-from apps.authz.services import require_can
+from apps.authz.services import can, require_can
 from apps.clients.maintenance import load_client
 from apps.clients.views import require_tenant
 from apps.core.refusal import WayBack, refusal_page, sentences
 from apps.cycles.errors import IllegalTransition, VersionConflict
 from apps.cycles.models import ActionProposal
 from apps.cycles.services.cycle import tenant_id
+from apps.integrations.call_models import CallState
+from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.ciencia_resolution import (
     ABSENCE_SOURCE_LIMIT,
     PROTOCOL_LIMIT,
     resolve_entry,
+    resolve_record,
 )
+from apps.integrations.models import ProviderEnvironment
+from apps.obligations.fiscal_dates import CienciaDates
+from apps.tenants.models import TenantRole
 
 
 class ConclusiveEvidenceForm(forms.Form):
@@ -111,4 +118,70 @@ def resolve_conclusive_entry(
         heading="N\u00e3o foi poss\u00edvel registrar a resolu\u00e7\u00e3o",
         reason=error,
         back=WayBack(reverse("approval-card", args=[pk]), "Voltar ao lote"),
+    )
+
+
+@require_http_methods(["GET"])
+@login_required
+@require_tenant
+def ciencia_record_detail(request: AuthenticatedRequest, pk: UUID) -> HttpResponse:
+    """Show the private action for a restored key without a surviving proposal."""
+    record = get_object_or_404(
+        CienciaRecord.objects.select_related(
+            TenantRole.OWNER.value, "resolved_by", "client", "call"
+        ),
+        pk=pk,
+    )
+    load_client(request.user, tenant_id(), record.client_id)
+    dates = CienciaDates(record.issued_on, record.authorized_on, record.annex_ii)
+    return render(
+        request,
+        "integrations/ciencia_record.html",
+        {
+            "record": record,
+            "dates": dates,
+            "environment_label": dict(ProviderEnvironment.choices).get(
+                record.environment, "Ambiente não identificado"
+            ),
+            "call_state_label": CallState(record.call.state).label,
+            "silence_allowed": (
+                record.authorized_on is not None
+                and timezone.localdate() > dates.general_deadline
+            ),
+            "may_resolve": can(request.user, "cycles.operate", record.client),
+        },
+    )
+
+
+@require_http_methods(["POST"])
+@login_required
+@require_tenant
+@require_can("cycles.operate")
+def resolve_ciencia_record(request: AuthenticatedRequest, pk: UUID) -> HttpResponse:
+    """Record attributed evidence on a client-scoped, proposal-independent duty."""
+    record = get_object_or_404(CienciaRecord.objects, pk=pk)
+    load_client(request.user, tenant_id(), record.client_id)
+    form = ConclusiveEvidenceForm(request.POST)
+    error = "Revise a evidência de resolução desta chave."
+    status = HTTPStatus.UNPROCESSABLE_CONTENT
+    if form.is_valid():
+        try:
+            resolve_record(
+                request.user,
+                record.pk,
+                expected_version=form.cleaned_data["expected_version"],
+                resolution=_resolution(form.cleaned_data),
+            )
+        except VersionConflict as exc:
+            error, status = str(exc), HTTPStatus.CONFLICT
+        except (ValidationError, IllegalTransition) as exc:
+            error = sentences(exc)
+        else:
+            return redirect("ciencia-record-detail", pk=pk)
+    return refusal_page(
+        request,
+        status,
+        heading="Não foi possível resolver esta chave",
+        reason=error,
+        back=WayBack(reverse("ciencia-record-detail", args=[pk]), "Voltar à chave"),
     )

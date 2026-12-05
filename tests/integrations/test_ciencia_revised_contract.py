@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from html import unescape
+from io import StringIO
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 from uuid import uuid4
@@ -19,13 +21,16 @@ from uuid import uuid4
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.db import transaction
 from django.http import Http404, HttpResponse
+from django.test import Client, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from apps.accounts.models import User
 from apps.audit.models import Event as AuditEvent
+from apps.clients.models import Engagement
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.build import BuildError
 from apps.cycles.errors import IllegalTransition, VersionConflict
@@ -45,12 +50,13 @@ from apps.cycles.services.approvals import approve, revalidate
 from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.exceptions import open_exception, transition_exception
 from apps.integrations import call_dispatch, call_protocol, provider_journal
-from apps.integrations.call_models import CallState, ProviderEffectBarrier
+from apps.integrations.call_models import CallState, ProviderCall, ProviderEffectBarrier
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.capture import synchronize
 from apps.integrations.focus.capture_lock import SharedTokenRateLimiter
 from apps.integrations.focus.capture_wire import company_token
 from apps.integrations.focus.ciencia_work import entry_for, refresh_fiscal_dates
+from apps.integrations.journal_schema import JournalError
 from apps.integrations.models import IntegrationIssue, IssueReason
 from apps.obligations.models import FiscalDocument, FiscalRevision
 from apps.tenants.models import Membership, TenantRole
@@ -73,6 +79,7 @@ from tests.integrations.ciencia_fixtures import (
     resolution,
     worker,
 )
+from tests.integrations.ciencia_restore_support import snapshot
 from tests.integrations.test_ciencia import fiscal_dates
 from tests.obligations.fiscal_fixtures import COUNTERPART
 
@@ -80,11 +87,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from uuid import UUID
 
-    from django.test import Client
     from django.test.client import _MonkeyPatchedWSGIResponse
-    from pytest_django.fixtures import SettingsWrapper
-
-    from apps.integrations.call_models import ProviderCall
+    from pytest_django.fixtures import DjangoAssertNumQueries, SettingsWrapper
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -914,7 +918,7 @@ def _post(  # noqa: PLR0913 - the route's own inputs
     return response
 
 
-def _says(response: HttpResponse) -> str:
+def _says(response: HttpResponse | _MonkeyPatchedWSGIResponse) -> str:
     return unescape(response.content.decode())
 
 
@@ -1397,19 +1401,83 @@ def test_the_card_offers_each_unresolved_key_its_own_evidence_forms(
 # its duty sits on the surviving cycle or on one FC-CIE client issue. 22-13 routes it.
 
 RECORD_REFUSED = "Esta chave não possui uma pendência conclusiva aberta."
+AUTHORIZATION_REFUSED = (
+    "A data do evento não pode ser anterior à autorização verificada."
+)
 
 
-def _without_cycle(world: CienciaWorld, keys: int) -> list[ProviderCall]:
-    """Queue and start `keys` keys, in key order, whose cycle is then gone (D-1)."""
-    world.documents = world.documents[:keys]
-    world.queued()
-    chave = {row.current_revision_id: row.document_key for row in world.documents}
-    calls = sorted(world.calls(), key=lambda row: chave[row.fiscal_revision_id])
-    for call in calls:
-        world.start(call)
+def _replay_record_duties() -> None:
+    with override_settings(PROVIDERS_PAUSED=True):
+        call_command(
+            "reconcile_provider_operations", restore_ref=str(uuid4()), stdout=StringIO()
+        )
+
+
+def _restore_resolution_records(
+    world: CienciaWorld, days: tuple[int | None, ...], *, pending: int = 0
+) -> None:
+    graph, setup = world.graph, world.capture.setup
+    seed = setup.cycle
+    world.documents = world.documents[: len(days)]
     with tenant_context(world.tenant_id):
-        CienciaRecord.objects.update(cycle_ref=uuid4())
-    return calls
+        engagement = Engagement.objects.create(
+            tenant=graph.tenant,
+            client=graph.client,
+            service_kind=graph.engagement.service_kind,
+            starts_on=date(2026, 8, 1),
+            ends_on=date(2026, 10, 1),
+            responsible=graph.actor,
+            provenance=graph.engagement.provenance,
+        )
+    with snapshot() as restore:
+        with tenant_context(world.tenant_id):
+            opened = open_cycle(
+                graph.actor,
+                engagement.pk,
+                seed.period_start,
+                seed.playbook_version_id,
+                idempotency_key="ciencia-resolution-restore",
+            )
+            cycle = ServiceCycle.objects.get(pk=opened.id)
+        assert opened.created
+        assert cycle.pk != seed.pk
+        with patch.object(setup, "cycle", cycle):
+            proposal = world.queued()
+        keys = {doc.current_revision_id: doc.document_key for doc in world.documents}
+        calls = sorted(world.calls(), key=lambda call: keys[call.fiscal_revision_id])
+        assert len(calls) == len(days)
+        for index, (call, day) in enumerate(zip(calls, days, strict=True), 1):
+            if index != pending:
+                world.register(call, days={} if day is None else {index: day})
+                continue
+            with (
+                FakeFocus((Reply(reset=True),)) as fake,
+                override_settings(FOCUS_FAKE_ORIGIN=fake.origin),
+                patch.object(call_protocol, "record_result", side_effect=JournalError),
+            ):
+                result = outcome(
+                    partial(worker().process_registration, world.tenant_id, call.pk)
+                )
+            assert isinstance(result, JournalError), result
+            assert [request.method for request in fake.requests] == ["POST"]
+        restore()
+        with tenant_context(world.tenant_id):
+            assert not ServiceCycle.objects.filter(pk=cycle.pk).exists()
+            assert ServiceCycle.objects.filter(pk=seed.pk).exists()
+            assert not ActionProposal.objects.filter(pk=proposal.pk).exists()
+            assert not CienciaRecord.objects.exists()
+        _replay_record_duties()
+    with tenant_context(world.tenant_id):
+        records = list(CienciaRecord.objects.order_by("document_key"))
+        assert [record.call_id for record in records] == [call.pk for call in calls]
+        for index, record in enumerate(records, 1):
+            assert (record.recovered, record.cycle_ref, record.cycle_exception_id) == (
+                True,
+                cycle.pk,
+                None,
+            )
+            assert (record.confirmed_at is not None) == (index != pending)
+            assert (record.issue_id is not None) == (index != pending)
 
 
 def _issues(world: CienciaWorld) -> dict[UUID | None, tuple[str, int, list[str]]]:
@@ -1426,9 +1494,7 @@ def test_a_record_resolution_updates_its_cycle_entry_and_closes_it(
     _verified(world, 2)
     monkeypatch.setattr(timezone, "now", lambda: AFTER_DEADLINE)
     actor = world.graph.actor
-    # Key 2's official event falls on its issue date, before its verified day: the
-    # record's own basis is the issue date.
-    official = {**OFFICIAL, "registered_on": "2026-09-15"}
+    official = {**OFFICIAL, "registered_on": "2026-09-17"}
     silence = {
         "outcome": "silence",
         "confirmed_on": "2026-12-15",
@@ -1480,11 +1546,28 @@ def test_a_record_resolution_updates_its_cycle_entry_and_closes_it(
     assert bodies == ["Todas as chaves têm resolução conclusiva registrada."]
 
 
+def test_record_event_on_issue_day_is_refused_before_verified_authorization(
+    world: CienciaWorld,
+) -> None:
+    _verified(world, 2)
+    record = _record(world, 2)
+    assert (record.issued_on, record.authorized_on) == (
+        date(2026, 9, 15),
+        date(2026, 9, 17),
+    )
+    before = _written(world)
+    received = world.resolve_record(
+        record, {**OFFICIAL, "registered_on": "2026-09-15"}, version=record.version
+    )
+    assert isinstance(received, ValidationError), received
+    assert received.messages == [AUTHORIZATION_REFUSED]
+    assert _written(world) == before
+
+
 def test_a_resolved_issue_duty_stays_closed_and_a_new_key_opens_another(
     world: CienciaWorld,
 ) -> None:
-    first, second = _without_cycle(world, 2)
-    world.prove(first)
+    _restore_resolution_records(world, (None, None), pending=2)
     record = _record(world, 1)
     resolved = world.resolve_record(record, OFFICIAL, version=record.version)
     assert isinstance(resolved, CienciaRecord), resolved
@@ -1494,8 +1577,18 @@ def test_a_resolved_issue_duty_stays_closed_and_a_new_key_opens_another(
     ]
     # Proving key 1 again leaves its resolved duty alone; key 2, proven after that
     # issue closed, opens a second one and leaves the first untouched.
-    world.prove(first)
-    world.prove(second)
+    _replay_record_duties()
+    with tenant_context(world.tenant_id):
+        second = ProviderCall.objects.get(pk=_record(world, 2).call_id)
+    with (
+        FakeFocus((provider_state(2, authorized_at=None),)) as fake,
+        override_settings(FOCUS_FAKE_ORIGIN=fake.origin),
+    ):
+        assert world.reconcile(second) is True
+    path = f"/v2/nfes_recebidas/{key(2)}?cnpj={world.graph.client.cnpj}&completa=1"
+    assert [(request.method, request.path) for request in fake.requests] == [
+        ("GET", path)
+    ]
     later = _record(world, 2)
     issues = _issues(world)
     assert _record(world, 1).issue_id == record.issue_id
@@ -1512,8 +1605,7 @@ def test_a_record_resolution_refuses_unproven_resolved_stale_and_unscoped_keys(
     world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Only key 2 is proven. With no cycle, no later read repeats the portfolio fence.
-    _first, second = _without_cycle(world, 2)
-    world.prove(second)
+    _restore_resolution_records(world, (None, None), pending=1)
     unproven, proven = _record(world, 1), _record(world, 2)
     outsider = User.objects.create_user(email="outsider@ciencia.test")
     Membership.objects.create(
@@ -1548,8 +1640,7 @@ def test_a_record_resolution_refuses_unproven_resolved_stale_and_unscoped_keys(
 def test_a_capability_lapse_inside_a_record_resolution_refuses_and_writes_nothing(
     world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (call,) = _without_cycle(world, 1)
-    world.prove(call)
+    _restore_resolution_records(world, (None,))
     record = _record(world, 1)
     module = resolution()
     fence = module.load_client
@@ -1566,6 +1657,214 @@ def test_a_capability_lapse_inside_a_record_resolution_refuses_and_writes_nothin
     refused = world.resolve_record(record, OFFICIAL, version=record.version)
     assert isinstance(refused, PermissionDenied), refused
     assert _written(world) == before
+
+
+def _record_path(record: CienciaRecord) -> str:
+    return f"/integracoes/ciencia/{record.pk}/"
+
+
+def _record_post(
+    world: CienciaWorld,
+    browser: Client,
+    record: CienciaRecord,
+    data: dict[str, str],
+) -> HttpResponse:
+    browser.raise_request_exception = False
+    response = world.quietly(
+        lambda: browser.post(
+            _record_path(record) + "resolver/",
+            {"expected_version": record.version, **data},
+        ),
+        scoped=False,
+    )
+    assert isinstance(response, HttpResponse), response
+    return response
+
+
+@pytest.mark.parametrize("choice", ["official_event", "silence"])
+def test_recovered_record_page_resolves_an_owned_issue_without_its_cycle(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch, choice: str
+) -> None:
+    _restore_resolution_records(world, (16,))
+    monkeypatch.setattr(timezone, "now", lambda: AFTER_DEADLINE)
+    record = _record(world, 1)
+    graph = world.graph
+    browser, path = world.capture.setup.firm(graph.staff), _record_path(record)
+    page = browser.get(path)
+    assert page.status_code == 200, page.status_code
+    html = _says(page)
+    assert record.document_key in html
+    assert graph.client.legal_name in html
+    assert str(record.owner) in html
+    assert "15/12/2026" in html
+    assert "A aprovação original não é recriada." in html
+    assert html.count(f'action="{path}resolver/"') == 2
+    assert 'name="csrfmiddlewaretoken"' in html
+    assert "O Axorim não envia evento conclusivo." in html
+    evidence = OFFICIAL if choice == "official_event" else SILENCE
+    response = _record_post(world, browser, record, evidence)
+    assert (response.status_code, response.get("Location")) == (302, path)
+    updated = _record(world, 1)
+    assert updated.resolution is not None
+    assert updated.resolution["outcome"] == choice
+    assert (updated.resolved_by_id, updated.resolved_at, updated.version) == (
+        graph.staff.pk,
+        AFTER_DEADLINE,
+        record.version + 1,
+    )
+    assert _issues(world)[record.issue_id][0] == "resolvida"
+    with tenant_context(world.tenant_id):
+        assert not ActionProposal.objects.filter(pk=record.proposal_ref).exists()
+        trail = AuditEvent.objects.filter(
+            action="integrations.ciencia_entry_resolved", object_id=str(record.pk)
+        )
+        assert list(trail.values_list("actor_id", "metadata")) == [
+            (graph.staff.pk, {"outcome": choice})
+        ]
+    resolved = browser.get(path)
+    assert resolved.status_code == 200
+    html = _says(resolved)
+    assert "Resolução registrada" in html
+    assert f'action="{path}resolver/"' not in html
+    if choice == "official_event":
+        assert OFFICIAL["protocol"] in html
+        assert OFFICIAL["registered_on"] in html
+    else:
+        assert SILENCE["absence_source"] in html
+        assert "2026-12-15" in html
+        assert str(graph.staff) in html
+
+
+def test_record_route_refuses_early_event_and_returns_to_the_same_key(
+    world: CienciaWorld,
+) -> None:
+    _restore_resolution_records(world, (17,))
+    record = _record(world, 1)
+    browser, path = world.capture.setup.firm(), _record_path(record)
+    before = _written(world)
+    early = _record_post(
+        world, browser, record, {**OFFICIAL, "registered_on": "2026-09-15"}
+    )
+    assert early.status_code == 422, early.status_code
+    html = _says(early)
+    assert AUTHORIZATION_REFUSED in html
+    assert f'href="{path}">Voltar à chave' in html
+    assert _written(world) == before
+    page = browser.get(path)
+    assert page.status_code == 200
+    assert f'action="{path}resolver/"' in _says(page)
+    boundary = {**OFFICIAL, "registered_on": "2026-09-17"}
+    accepted = _record_post(world, browser, record, boundary)
+    assert (accepted.status_code, accepted.get("Location")) == (302, path)
+    assert _record(world, 1).resolution == boundary
+
+
+def test_record_route_uses_issue_day_only_for_a_provisional_date(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _restore_resolution_records(world, (None,))
+    monkeypatch.setattr(timezone, "now", lambda: AFTER_DEADLINE)
+    record = _record(world, 1)
+    browser, path = world.capture.setup.firm(), _record_path(record)
+    page = browser.get(path)
+    assert page.status_code == 200, page.status_code
+    assert "Base conservadora: emissão em 15/09/2026." in _says(page)
+    assert 'value="silence"' not in _says(page)
+    before = _written(world)
+    for data in (
+        {**OFFICIAL, "registered_on": "2026-09-14"},
+        {**OFFICIAL, "registered_on": "2026-12-17"},
+        {**OFFICIAL, "protocol": ""},
+        SILENCE,
+    ):
+        assert _record_post(world, browser, record, data).status_code == 422
+    assert _written(world) == before
+    boundary = {**OFFICIAL, "registered_on": "2026-09-15"}
+    assert _record_post(world, browser, record, boundary).status_code == 302
+    assert _record(world, 1).resolution == boundary
+
+
+def test_unconfirmed_record_explains_the_exact_read_without_offering_resolution(
+    world: CienciaWorld,
+) -> None:
+    _restore_resolution_records(world, (None,), pending=1)
+    record = _record(world, 1)
+    browser, path = world.capture.setup.firm(), _record_path(record)
+    page = browser.get(path)
+    assert page.status_code == 200, page.status_code
+    html = _says(page)
+    assert record.document_key in html
+    assert CallState.UNCERTAIN.label in html
+    assert "Nenhum novo POST é permitido" in html
+    assert f'action="{path}resolver/"' not in html
+    before = _written(world)
+    refused = _record_post(world, browser, record, OFFICIAL)
+    assert refused.status_code == 422
+    assert RECORD_REFUSED in _says(refused)
+    assert _written(world) == before
+
+
+def test_record_routes_check_methods_identity_portfolio_capability_and_version(
+    world: CienciaWorld,
+) -> None:
+    _verified(world)
+    record = _record(world, 1)
+    graph = world.graph
+    host = f"{graph.tenant.slug}.localhost"
+    path = _record_path(record)
+    owner = world.capture.setup.firm()
+    outsider = User.objects.create_user(email="unassigned-record@ciencia.test")
+    Membership.objects.create(
+        tenant=graph.tenant, user=outsider, role=TenantRole.STAFF_ACCOUNTANT
+    )
+    unassigned = _session_for(outsider, host)
+    visitor = _staff()
+    _grant_for(graph.tenant, graph.actor, visitor, client_ids=(graph.client.pk,))
+    support = _session_for(visitor, host)
+    other = approval_graph("ciencia-record-foreign")
+    foreign = _session_for(other.graph.actor, "ciencia-record-foreign.localhost")
+    anonymous = Client(SERVER_NAME=host)
+    before = _written(world)
+    assert owner.post(path).status_code == 405
+    assert owner.get(path + "resolver/").status_code == 405
+    assert anonymous.get(path).status_code == 302
+    assert anonymous.post(path + "resolver/").status_code == 302
+    for denied in (unassigned, foreign):
+        hidden = denied.get(path)
+        assert hidden.status_code == 404
+        assert record.document_key not in _says(hidden)
+        # An invalid payload still cannot reveal the form or command.
+        assert _record_post(world, denied, record, {}).status_code == 404
+    assert _record_post(world, support, record, {}).status_code == 403
+    stale = _record_post(
+        world, owner, record, {"expected_version": str(record.version - 1), **OFFICIAL}
+    )
+    assert stale.status_code == 409
+    assert f'href="{path}">Voltar à chave' in _says(stale)
+    after = _written(world)
+    assert (after[:-1], after[-1]) == (before[:-1], cast("int", before[-1]) + 1)
+
+
+@pytest.mark.parametrize("surface", ["detail", "refusal"])
+def test_recovered_record_pages_stay_within_the_read_budget(
+    world: CienciaWorld,
+    surface: str,
+    django_assert_max_num_queries: DjangoAssertNumQueries,
+) -> None:
+    _restore_resolution_records(world, (17,))
+    record = _record(world, 1)
+    browser, path = world.capture.setup.firm(), _record_path(record)
+    with django_assert_max_num_queries(25) as queries:
+        page = (
+            browser.get(path)
+            if surface == "detail"
+            else browser.post(path + "resolver/", {"expected_version": record.version})
+        )
+    status = 200 if surface == "detail" else 422
+    assert page.status_code == status, page.status_code
+    sys.stdout.write(
+        f"\nAXRM_CIENCIA_RECORD_READ surface={surface} queries={len(queries)}\n"
+    )
 
 
 # b5 (22-11b): a full NF-e keeps its frozen member pinned only when this batch's own

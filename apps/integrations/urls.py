@@ -3,7 +3,11 @@
 from django.urls import path
 
 from apps.integrations.ciencia_import import import_received_xml
-from apps.integrations.ciencia_views import resolve_conclusive_entry
+from apps.integrations.ciencia_views import (
+    ciencia_record_detail,
+    resolve_ciencia_record,
+    resolve_conclusive_entry,
+)
 from apps.integrations.serpro.views import (
     consult_federal_payments,
     cycle_federal_payments_section,
@@ -13,6 +17,16 @@ from apps.integrations.serpro.views import (
 from apps.integrations.views import authority_action
 
 urlpatterns = [
+    path(
+        "integracoes/ciencia/<uuid:pk>/",
+        ciencia_record_detail,
+        name="ciencia-record-detail",
+    ),
+    path(
+        "integracoes/ciencia/<uuid:pk>/resolver/",
+        resolve_ciencia_record,
+        name="ciencia-record-resolution",
+    ),
     path(
         "ciclos/<uuid:pk>/ciencia/<str:chave>/importar-xml/",
         import_received_xml,
