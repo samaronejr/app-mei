@@ -7,6 +7,7 @@ import re
 import threading
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import pytest
 from django.db import OperationalError, connection
@@ -18,15 +19,25 @@ from apps.integrations import call_protocol
 from apps.integrations.budget_models import ProviderReservation
 from apps.integrations.call_contracts import CallRequest, VersionMovedError
 from apps.integrations.call_models import CallState, ProviderCall
-from apps.integrations.models import ClientProviderLink, LinkStatus
+from apps.integrations.models import ClientProviderLink, IntegrationIssue, LinkStatus
 from apps.integrations.serpro import payments
 from apps.integrations.serpro.codec import build_request
+from apps.integrations.serpro.models import PaymentQuery
 from apps.integrations.serpro.pagtoweb import PAGE_OPERATION, page_data
 from apps.integrations.serpro.parties import termo_parties
 from apps.integrations.serpro.termo_state import termo_head
+from apps.obligations.models import FederalConsultation
 from apps.tenants.models import TenantRole
 from tests.integrations.lifecycle_support import Recorder, assert_call_invariants
-from tests.integrations.lock_order_support import RETURNED, Gate, Session, edge, lock_on
+from tests.integrations.lock_order_support import (
+    RETURNED,
+    Gate,
+    LockRecorder,
+    Session,
+    conform,
+    edge,
+    lock_on,
+)
 from tests.integrations.pagtoweb_support import WINDOW, World, page, world
 from tests.integrations.test_pagtoweb import runner, scheduled_query
 from tests.integrations.test_pagtoweb_ownership import (
@@ -34,16 +45,18 @@ from tests.integrations.test_pagtoweb_ownership import (
     access,
     lease_runs_out,
     run,
+    staff_query,
     stored,
     untouched,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
     from uuid import UUID
 
     from apps.integrations.call_contracts import Claim
-    from apps.integrations.serpro.models import PaymentQuery
+    from apps.integrations.serpro.codec import Parties
 
 __all__ = ["world"]
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -245,6 +258,15 @@ def test_a_possibly_sent_page_with_uncertain_work_is_not_a_query_ending(
     assert world.sent() == []
 
 
+def _expire_termo(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    with tenant_context(world.termo.tenant.pk):
+        head = termo_head(world.link.connection_id)
+        assert head is not None
+        assert head.valid_until is not None
+        expired = head.valid_until + timedelta(days=1)
+    monkeypatch.setattr(timezone, "localdate", lambda: expired)
+
+
 @pytest.mark.parametrize(
     ("cut", "code"),
     [
@@ -277,12 +299,7 @@ def test_access_loss_ends_and_releases_an_unsent_page(
                 status=LinkStatus.REVOGADA, version=F("version") + 1
             )
     else:
-        with tenant_context(query.tenant_id):
-            head = termo_head(world.link.connection_id)
-            assert head is not None
-            assert head.valid_until is not None
-            expired = head.valid_until + timedelta(days=1)
-        monkeypatch.setattr(timezone, "localdate", lambda: expired)
+        _expire_termo(world, monkeypatch)
     recorder = _record(query, monkeypatch)
     assert recorder.run("redeliver", lambda: run(query)) == "falha"
     assert stored(world, query.pk).failure_code == code
@@ -290,6 +307,154 @@ def test_access_loss_ends_and_releases_an_unsent_page(
     assert world.sent() == []
     recorder.settle()
     assert_call_invariants(recorder.trace, passes=[("returned", "falha")], sends=0)
+
+
+def _orphan_grant(
+    world: World, query: PaymentQuery, grant: str, prior: int
+) -> tuple[ProviderCall, ProviderReservation]:
+    call = _page_call(world, query)
+    dead = uuid4()  # No session ever holds this runner's liveness lock.
+    with tenant_context(query.tenant_id):
+        PaymentQuery.objects.filter(pk=query.pk).update(
+            state="em_andamento", started_at=timezone.now(), version=F("version") + 1
+        )
+        if prior:
+            # The core already proves the earlier lapses; seed only their count.
+            ProviderCall.objects.filter(pk=call.pk).update(abandoned_leases=prior)
+    assert payments._own(query, 0, dead)
+    ticket = call_protocol.claim(query.tenant_id, call.pk)
+    assert ticket is not None
+    started = grant == "started"
+    if started:
+        call_protocol.begin_io(ticket)
+    if grant != "live":
+        _expire(ticket)
+    lease_runs_out(world, query.pk)
+    with tenant_context(query.tenant_id):
+        owner = PaymentQuery.objects.filter(pk=query.pk, settlement_owner=dead)
+        assert owner.filter(payments._free(uuid4())).exists()
+        call.refresh_from_db()
+    ticket_id = (ticket.call_id, ticket.fence, ticket.owner, ticket.execution_epoch)
+    assert (call.pk, call.fence, call.lease_owner, call.execution_epoch) == ticket_id
+    claimed = CallState.STARTED if started else CallState.CLAIMED
+    grant_shape = (claimed, int(started), prior)
+    assert (call.state, call.attempts, call.abandoned_leases) == grant_shape
+    assert (call.dispatch_started_at is not None) == started
+    assert call.lease_until is not None
+    assert (call.lease_until > timezone.now()) == (grant == "live")
+    slot = _slot(call)
+    reserved = (call.pk, 1, "reserved", call.reserved_microbrl)
+    assert (slot.call_id, slot.attempt_number, slot.state, slot.microbrl) == reserved
+    assert world.sent() == []
+    return call, slot
+
+
+def _lose_access(world: World, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    if cut == "termo":
+        _expire_termo(world, monkeypatch)
+    elif cut == "actor":
+        access(world, TenantRole.STAFF_ACCOUNTANT)
+    else:
+        real = payments._page
+
+        def page_after_loss(
+            query: PaymentQuery, parties: Parties, index: int, runner: UUID
+        ) -> PaymentQuery | None:
+            access(world, TenantRole.STAFF_ACCOUNTANT)
+            return real(query, parties, index, runner)
+
+        monkeypatch.setattr(payments, "_page", page_after_loss)
+
+
+def _grant_outcome(
+    cut: str, grant: str, prior: int
+) -> tuple[str, str, CallState, str, str]:
+    active = "em_andamento"
+    failed = "falha"
+    if grant == "started":
+        item = "chamada_provedor_incerta"
+        return active, "", CallState.UNCERTAIN, "uncertain", item
+    if grant == "live":
+        return active, "", CallState.CLAIMED, "reserved", ""
+    if prior == 2:
+        return failed, "limite_pre_despacho", CallState.FAILED, "released", FAILED
+    if cut == "termo":
+        return failed, "termo_ausente", CallState.CANCELLED, "released", ""
+    return failed, "solicitante_sem_permissao", CallState.CANCELLED, "released", FAILED
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(("actor", "claimed", 0), id="actor-claimed"),
+        pytest.param(("actor", "started", 0), id="actor-started"),
+        pytest.param(("termo", "claimed", 0), id="termo-claimed"),
+        pytest.param(("termo", "started", 0), id="termo-started"),
+        pytest.param(("page", "claimed", 0), id="page-preflight"),
+        pytest.param(("termo", "claimed", 2), id="third-lapse"),
+        pytest.param(("actor", "live", 0), id="live-grant"),
+    ],
+)
+def test_denial_decides_the_orphaned_page_grant(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    django_capture_on_commit_callbacks: Callable[[], AbstractContextManager[object]],
+    case: tuple[str, str, int],
+) -> None:
+    cut, grant, prior = case
+    query = staff_query(world, django_capture_on_commit_callbacks, "denied-grant")
+    call, held = _orphan_grant(world, query, grant, prior)
+    _lose_access(world, monkeypatch, cut)
+    recorder = _record(query, monkeypatch)
+    with LockRecorder().transactions() as transactions:
+        delivered = recorder.run("denied grant", lambda: run(query))
+    current = stored(world, query.pk)
+    [decided] = world.calls()
+    slot = _slot(decided)
+    after = untouched(world, query.pk)
+    state, code, call_state, slot_state, issue = _grant_outcome(cut, grant, prior)
+    ended = state == "falha"
+    assert (
+        (delivered, current.state, current.failure_code, after["finished_events"]),
+        (decided.pk, decided.state, decided.attempts, decided.abandoned_leases),
+        (slot.pk, slot.state, slot.version, slot.microbrl),
+        after["issues"],
+    ) == (
+        (state, state, code, int(ended)),
+        (call.pk, call_state, int(grant == "started"), prior + int(ended)),
+        (held.pk, slot_state, held.version + int(grant != "live"), held.microbrl),
+        [(issue, "aberta", PAGE_OPERATION)] if issue else [],
+    )
+    assert [fault for phase in transactions for fault in conform(phase)] == []
+    if grant == "live":
+        # A live answer returns, not even a second locked preflight.
+        table = PaymentQuery._meta.db_table
+        visits = [tx for tx in transactions if any(lock.table == table for lock in tx)]
+        assert len(visits) == 2
+    if cut == "page":
+        assert access(world) == TenantRole.STAFF_ACCOUNTANT
+    with tenant_context(query.tenant_id):
+        if grant == "started":
+            owned = IntegrationIssue.objects.get(reason=issue)
+            assert owned.owner_id is not None
+            assert owned.evidence_refs == [str(call.pk)]
+        if prior:
+            receipt = FederalConsultation.objects.get()
+            assert receipt.provider_ref == str(call.pk)
+            assert receipt.scope_digest == call.request_digest
+    assert recorder.run("repeat", lambda: run(query)) == state
+    assert untouched(world, query.pk) == after
+    assert world.calls()[0].version == decided.version
+    assert _slot(decided).version == slot.version
+    assert world.sent() == []
+    recorder.settle()
+    owners = {f"issue:{issue}:aberta"} if grant == "started" else set()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", state)] * 2,
+        sends=0,
+        owned=frozenset(owners),
+    )
 
 
 class ReserveRolledBackError(Exception):

@@ -685,7 +685,7 @@ def _refused(
             # saved there since is the recorded fact: it settles whole, by its own
             # cause, digest and call, never grafted onto this veto (AXRM-045).
             _unless_kept(query, index)
-            ended = _saved_ending(query, index)
+            ended = _saved_ending(query, index, refusing=True)
         if ended is not None:
             return ended
         query.refused_stage = stage
@@ -1162,6 +1162,7 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
     """
     assert_no_transaction()
     runner = uuid4()
+    disposed_pages: set[int] = set()
     with _alive(runner):
         while True:
             try:
@@ -1169,15 +1170,29 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
             except _AdoptKeptPage:
                 # The decision that would have failed it rolled back: adopt it.
                 continue
+            except _DecidePageGrant as grant:
+                if grant.index not in disposed_pages:
+                    disposed_pages.add(grant.index)
+                    # The denial's transaction has unwound; take controls here.
+                    with tenant_context(tenant_id):
+                        decision = dispose(tenant_id, grant.call_id)
+                    if decision.kind not in (Disposition.LIVE, Disposition.BUSY):
+                        continue  # Re-lock the consultation and check access anew.
+                with tenant_context(tenant_id):
+                    return _yield_query(query_id)
 
 
-def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
+def _saved_ending(
+    query: PaymentQuery, index: int, *, refusing: bool = False
+) -> PaymentQuery | None:
     """Defer a held page or end by a locked recorded refusal, else continue.
 
     Read before every fresh permission or termo check, at both preflights, and
     again as the last read when such a check denies (`_denied_ending`): a refusal
     the protocol recorded for the open page is the one it settles with. One
     committed after the last read never amends the ending (AXRM-045).
+    A denial that meets an outstanding grant hands it back to the runner to
+    decide outside this transaction.
     """
     saved, busy = _locked_page_call(query, index)
     if busy:
@@ -1196,7 +1211,18 @@ def _saved_ending(query: PaymentQuery, index: int) -> PaymentQuery | None:
             saved.provider_code,
             receipt=_receipt(query, saved.request_digest, str(saved.pk)),
         )
+    if refusing and saved.state in LIVE_PAGE:
+        raise _DecidePageGrant(index, saved.pk)
     return None
+
+
+class _DecidePageGrant(Exception):  # noqa: N818 - a restart signal, not an error
+    """Leave the consultation lock before inspecting this page's grant."""
+
+    def __init__(self, index: int, call_id: UUID) -> None:
+        super().__init__(index, call_id)
+        self.index = index
+        self.call_id = call_id
 
 
 class _AdoptKeptPage(Exception):  # noqa: N818 - a restart signal, not an error
@@ -1222,7 +1248,9 @@ def _denied_ending(query: PaymentQuery, index: int, code: str) -> PaymentQuery:
     for and kept since is adopted instead, never dropped (AXRM-045).
     """
     _unless_kept(query, index)
-    return _saved_ending(query, index) or _finish(query, PaymentQueryState.FALHA, code)
+    return _saved_ending(query, index, refusing=True) or _finish(
+        query, PaymentQueryState.FALHA, code
+    )
 
 
 def _ends_before_pages(query: PaymentQuery) -> PaymentQuery | None:
