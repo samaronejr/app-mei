@@ -22,9 +22,10 @@ import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
-from django.db import transaction
+from django.db import connection, transaction
 from django.http import Http404, HttpResponse
 from django.test import Client, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -57,7 +58,7 @@ from apps.integrations.focus.capture_lock import SharedTokenRateLimiter
 from apps.integrations.focus.capture_wire import company_token
 from apps.integrations.focus.ciencia_work import entry_for, refresh_fiscal_dates
 from apps.integrations.journal_schema import JournalError
-from apps.integrations.models import IntegrationIssue, IssueReason
+from apps.integrations.models import ClientProviderLink, IntegrationIssue, IssueReason
 from apps.obligations.models import FiscalDocument, FiscalRevision
 from apps.tenants.models import Membership, TenantRole
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
@@ -783,16 +784,8 @@ def test_a_registered_key_whose_cycle_is_gone_is_owned_by_one_client_issue(
             owner=graph.actor,
             review_on=date(2026, 9, 21),
         )
-    world.documents = world.documents[:2]
-    world.queued()
-    calls = world.calls()
-    for call in calls:
-        world.start(call)
-    # As after a restore taken before the cycle existed (D-1): no cycle survives.
-    with tenant_context(world.tenant_id):
-        CienciaRecord.objects.update(cycle_ref=uuid4())
-    for call in [*calls, *calls]:
-        world.prove(call)
+    _restore_resolution_records(world, (None, None))
+    _replay_record_duties()
     with tenant_context(world.tenant_id):
         issues = list(
             IntegrationIssue.objects.filter(reason=FOLLOW_UP, service="FC-CIE")
@@ -1865,6 +1858,126 @@ def test_recovered_record_pages_stay_within_the_read_budget(
     sys.stdout.write(
         f"\nAXRM_CIENCIA_RECORD_READ surface={surface} queries={len(queries)}\n"
     )
+
+
+def _workspace_decoys(world: CienciaWorld) -> tuple[CienciaRecord, CienciaRecord]:
+    """Other client and live-only history, both under the normal scoped role."""
+    graph, setup = world.graph, world.capture.setup
+    with tenant_context(world.tenant_id):
+        foreign_link = ClientProviderLink.objects.create(
+            tenant=graph.tenant,
+            client=setup.other_client,
+            connection_id=world.capture.link.connection_id,
+            provider_company_ref="workspace-other-client",
+        )
+        candidates = []
+        for index, link in ((4, foreign_link), (5, world.capture.link)):
+            call = ProviderCall.objects.create(
+                tenant=graph.tenant,
+                client_id=link.client_id,
+                link=link,
+                operation="FC-CIE",
+                provider="focus",
+                environment="fake",
+                request_key=f"workspace-decoy-{index}",
+            )
+            candidates.append(
+                CienciaRecord.objects.create(
+                    tenant=graph.tenant,
+                    client_id=link.client_id,
+                    call=call,
+                    environment="fake",
+                    document_key=key(index),
+                    proposal_ref=uuid4(),
+                    cycle_ref=setup.cycle.pk,
+                    fiscal_revision_ref=uuid4(),
+                    engagement_ref=graph.engagement.pk,
+                    owner=graph.actor,
+                    issued_on=date(2026, 9, 15),
+                    recovered=index == 4,
+                )
+            )
+        IntegrationIssue.objects.create(
+            tenant=graph.tenant,
+            client=graph.client,
+            reason=FOLLOW_UP,
+            service="FC-NFE",
+            owner=graph.actor,
+            review_on=date(2026, 9, 20),
+            evidence_refs=["workspace-other-service"],
+        )
+    foreign, live = candidates
+    return foreign, live
+
+
+def test_workspace_discovers_restored_duties_within_the_read_budget(
+    world: CienciaWorld,
+) -> None:
+    graph, setup = world.graph, world.capture.setup
+    browser = setup.firm()
+    path = reverse("client-detail", args=[graph.client.pk]) + "?periodo=2026-09"
+    with CaptureQueriesContext(connection) as empty_queries:
+        empty = browser.get(path)
+    assert empty.status_code == 200
+    assert len(empty_queries) <= 25
+    assert 'id="recovered-ciencia-title"' not in _says(empty)
+    _restore_resolution_records(world, (16, 17, None), pending=3)
+    first, resolved, uncertain = (_record(world, index) for index in (1, 2, 3))
+    assert isinstance(
+        world.resolve_record(resolved, OFFICIAL, version=resolved.version),
+        CienciaRecord,
+    )
+    assert first.issue_id is not None
+    with tenant_context(world.tenant_id):
+        issue = IntegrationIssue.objects.get(pk=first.issue_id)
+        assert (issue.service, issue.owner_id, issue.state) == (
+            "FC-CIE",
+            graph.actor.pk,
+            "aberta",
+        )
+        assert str(first.pk) in issue.evidence_refs
+        # Another valid firm contact point guards against per-row owner queries.
+        CienciaRecord.objects.filter(pk=uncertain.pk).update(owner=graph.staff)
+    foreign, live = _workspace_decoys(world)
+    with CaptureQueriesContext(connection) as full_queries:
+        page = browser.get(path)
+    assert page.status_code == 200
+    html = _says(page)
+    # The parent renders this workspace and its other open cycle, but no key link.
+    assert f'href="{reverse("cycle-detail", args=[setup.cycle.pk])}"' in html
+    assert f'href="{_record_path(first)}"' in html
+    section = html.split('id="recovered-ciencia-title"', 1)[1].split("</section>", 1)[0]
+    assert re.findall(r'href="([^"]+)"', section) == [
+        _record_path(record) for record in (first, resolved, uncertain)
+    ]
+    for record, owner, status in (
+        (first, graph.actor, "manifestação conclusiva pendente"),
+        (resolved, graph.actor, "resolução registrada"),
+        (uncertain, graph.staff, "resultado incerto; consulta pendente"),
+    ):
+        row = section.split(f'href="{_record_path(record)}"', 1)[1].split("</li>", 1)[0]
+        assert record.document_key in row
+        assert f"responsável {owner} · {status}" in row
+    assert _record_path(foreign) not in html
+    assert _record_path(live) not in html
+    assert "workspace-other-service" not in html
+    assert len(full_queries) <= 25
+    assert len(full_queries) == len(empty_queries)
+    sys.stdout.write(f"\nAXRM_CIENCIA_WORKSPACE_READ queries={len(full_queries)}\n")
+    hidden = setup.firm(graph.staff).get(
+        reverse("client-detail", args=[setup.other_client.pk])
+    )
+    assert hidden.status_code == 404
+    action = browser.get(_record_path(first))
+    assert action.status_code == 200
+    assert first.document_key in _says(action)
+    response = _record_post(world, browser, first, OFFICIAL)
+    assert (response.status_code, response.get("Location")) == (
+        302,
+        _record_path(first),
+    )
+    assert _issues(world)[first.issue_id][0] == "resolvida"
+    assert _record(world, 1).resolution == OFFICIAL
 
 
 # b5 (22-11b): a full NF-e keeps its frozen member pinned only when this batch's own

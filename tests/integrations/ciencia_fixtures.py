@@ -320,7 +320,7 @@ class CienciaWorld:
         """Reserve, claim and start one queued key through the real protocol (KD-6).
 
         The start writes and reads back the key's private record before its permit;
-        no byte is sent: the protocol's own crash path, and the cycle-gone edit (D-1).
+        no byte is sent: the protocol's own crash path.
         """
         reserved = outcome(
             lambda: reserve(self.tenant_id, call.link_id, request_of(call))
@@ -329,21 +329,6 @@ class CienciaWorld:
         ticket = claim(self.tenant_id, call.pk)
         assert ticket is not None
         begin_io(ticket)
-
-    def prove(self, call: ProviderCall) -> None:
-        """Record a started key's registered POST, as the worker does, for the
-        cycle-gone edit (D-1) until 22-13's restores.
-
-        Resolved at call time: a parent without owned duties records nothing, so
-        each witness fails on its own duty assertion.
-        """
-        if find_spec("apps.integrations.focus.ciencia_work") is not None:
-            from apps.integrations.focus.ciencia_work import (  # noqa: PLC0415
-                keep_registered,
-            )
-
-            result = outcome(lambda: keep_registered(self.tenant_id, call.pk))
-            assert result is None, result
 
     def uncertain(self, call: ProviderCall, monkeypatch: pytest.MonkeyPatch) -> None:
         """Start the key, let its lease lapse, and the next claim quarantines it.
