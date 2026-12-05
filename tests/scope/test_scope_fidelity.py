@@ -266,6 +266,8 @@ PROVIDER_RECOVERY_FILES = frozenset(
         "apps/integrations/serpro/pgmei.py",
         # AXRM-022: only GET read-back of an exact-approved event's uncertain call.
         "apps/integrations/focus/ciencia.py",
+        # The card reads recovery state; it does not reconcile or send anything.
+        "apps/integrations/focus/ciencia_binding.py",
         "apps/integrations/focus/ciencia_work.py",
         "apps/integrations/focus/tasks.py",
     }
