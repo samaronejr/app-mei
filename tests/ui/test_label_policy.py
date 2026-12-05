@@ -123,6 +123,8 @@ PT_BR_LABELS: Final[frozenset[str]] = frozenset(
         # 22-05 ii(b): the received-XML import form in apps/integrations.
         "Ambiente",
         "XML original da NF-e",
+        "Vínculo Focus para ciência",
+        "NF-e recebidas (resumos)",
     }
 )
 APPROVED_ENGLISH_LABELS: Final[dict[str, str]] = {}

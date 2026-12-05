@@ -1,5 +1,6 @@
 """Forms carry exact selections and optimistic revisions, never arbitrary JSON."""
 
+from datetime import date, datetime, timedelta
 from typing import cast
 from uuid import UUID
 
@@ -7,6 +8,7 @@ from django import forms
 from django.utils import timezone
 
 from apps.clients.models import ClientContact
+from apps.cycles.effects.build import FISCAL_EFFECTS, NFE_KEY_LENGTH
 from apps.cycles.effects.inputs import MoneyBinding, ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import (
@@ -17,7 +19,9 @@ from apps.cycles.models import (
     PublicationState,
     ServiceCycle,
 )
+from apps.obligations.fiscal_dates import CienciaDates
 from apps.obligations.models import (
+    FiscalDocument,
     ObservationKind,
     ObservationSourceKind,
     ObservationVerificationStatus,
@@ -70,6 +74,9 @@ def observation_status_label(source: str, status: str) -> str:
 class ProposalForm(forms.Form):
     """Select real client-scoped records before showing their frozen effect."""
 
+    fiscal_fields = ("provider_link_id", "fiscal_documents")
+    fiscal_links: tuple[tuple[str, str, str], ...] = ()
+
     expected_version = forms.IntegerField(min_value=1, widget=forms.HiddenInput)
     previous_id = forms.UUIDField(required=False, widget=forms.HiddenInput)
     previous_version = forms.IntegerField(required=False, widget=forms.HiddenInput)
@@ -98,6 +105,18 @@ class ProposalForm(forms.Form):
     )
     document_links = forms.MultipleChoiceField(
         label="Documentos", required=False, widget=forms.CheckboxSelectMultiple
+    )
+    provider_link_id = forms.ChoiceField(
+        label="Vínculo Focus para ciência", required=False
+    )
+    fiscal_documents = forms.MultipleChoiceField(
+        label="NF-e recebidas (resumos)",
+        required=False,
+        widget=forms.CheckboxSelectMultiple,
+        help_text=(
+            "Selecione até 100 chaves. A validade termina no primeiro prazo "
+            "selecionado ou em até 72 h. Outra pessoa deverá aprovar o lote exato."
+        ),
     )
     evidence_requests = forms.MultipleChoiceField(
         label="Solicitações de evidência",
@@ -144,8 +163,9 @@ class ProposalForm(forms.Form):
         ),
     )
 
-    def set_choices(self, cycle: ServiceCycle) -> None:
+    def set_choices(self, cycle: ServiceCycle, preferred_link: str = "") -> None:
         """Constrain selections to this already-authorized cycle and client."""
+        self._set_fiscal_choices(cycle, preferred_link)
         cast("forms.ChoiceField", self.fields["supersedes_publication_id"]).choices = [
             ("", "Sem publicação anterior"),
             *[
@@ -214,6 +234,83 @@ class ProposalForm(forms.Form):
             ):
                 field.widget.attrs["class"] = "ui-field-input"
 
+    def _set_fiscal_choices(self, cycle: ServiceCycle, preferred_link: str) -> None:
+        self.expired_fiscal_documents: list[tuple[str, date]] = []
+        self._fiscal_ends: dict[str, datetime] = {}
+        kind = ActionKind.FISCAL_MANIFESTATION
+        effect = FISCAL_EFFECTS.get(kind)
+        if self["action_kind"].value() != kind or effect is None:
+            return
+        now = timezone.now()
+        self.fiscal_links = links = effect.link_choices(cycle, now)
+        if not links:
+            return
+        cast("forms.ChoiceField", self.fields["action_kind"]).choices = [
+            (kind, "Registrar ciencia (lote)")
+        ]
+        cast("forms.ChoiceField", self.fields["provider_link_id"]).choices = [
+            ("", "Selecione o vínculo"),
+            *((pk, label) for pk, label, _ in links),
+        ]
+        if self.is_bound:
+            chosen = self.data.get("provider_link_id")
+        else:
+            chosen = preferred_link or self.initial.get("provider_link_id")
+            if not chosen and len(links) == 1:
+                chosen = links[0][0]
+            self.initial["provider_link_id"] = chosen
+        environment = next((env for pk, _, env in links if pk == chosen), None)
+        options: list[tuple[str, str]] = []
+        rows = (
+            FiscalDocument.objects.filter(
+                client_id=cycle.client_id,
+                family="nfe",
+                key_namespace="sefaz",
+                client_role="destinatario",
+                summary_only=True,
+                source="captura",
+                provider="focus",
+                fiscal_state="autorizada",
+                issue_date__range=(cycle.period_start, cycle.period_end),
+                environment=environment,
+                current_revision__source_namespace="focus:nfe_recebidas",
+            )
+            .select_related("current_revision")
+            .order_by("document_key")
+        )
+        for row in rows if environment is not None else ():
+            dates = CienciaDates.from_document(row)
+            chave = row.document_key
+            if (
+                dates is None
+                or row.current_provider != "focus"
+                or len(chave) != NFE_KEY_LENGTH
+                or not chave.isascii()
+                or not chave.isalnum()
+            ):
+                continue
+            if now >= dates.admission_end:
+                self.expired_fiscal_documents.append((chave, dates.admission_deadline))
+                continue
+            self._fiscal_ends[str(row.pk)] = dates.admission_end
+            amount = "Valor não informado" if row.total is None else f"{row.total} BRL"
+            label = (
+                f"{chave} · {row.counterpart_name} · {row.counterpart_id} · "
+                f"{amount} · {row.issue_date:%d/%m/%Y} · {row.environment} · "
+                f"Ciência · Último dia: {dates.admission_deadline:%d/%m/%Y}"
+            )
+            options.append((str(row.pk), label))
+        cast(
+            "forms.MultipleChoiceField", self.fields["fiscal_documents"]
+        ).choices = options
+        if not self.is_bound:
+            expiry = now + timedelta(hours=72)
+            for pk in self["fiscal_documents"].value() or ():
+                expiry = min(expiry, self._fiscal_ends.get(pk, expiry))
+            self.initial["expires_at"] = timezone.localtime(expiry).strftime(
+                "%Y-%m-%dT%H:%M"
+            )
+
     def draft(self) -> ProposalDraft:
         """Return typed ids and rendered text after Django has validated the form."""
         data = self.cleaned_data
@@ -221,6 +318,8 @@ class ProposalForm(forms.Form):
         for value in data["money"]:
             link, name = value.split(":", 1)
             money.append(MoneyBinding(UUID(link), name))
+        selected = data["fiscal_documents"]
+        expiry = min([data["expires_at"], *(self._fiscal_ends[pk] for pk in selected)])
         return ProposalDraft(
             ProposalInput(
                 action_kind=ActionKind(data["action_kind"]),
@@ -229,6 +328,10 @@ class ProposalForm(forms.Form):
                 recipient_ids=tuple(UUID(value) for value in data["recipients"]),
                 document_link_ids=tuple(
                     UUID(value) for value in data["document_links"]
+                ),
+                fiscal_document_ids=tuple(UUID(pk) for pk in selected),
+                provider_link_id=(
+                    UUID(data["provider_link_id"]) if data["provider_link_id"] else None
                 ),
                 evidence_request_ids=tuple(
                     UUID(value) for value in data["evidence_requests"]
@@ -245,7 +348,7 @@ class ProposalForm(forms.Form):
                     else None
                 ),
             ),
-            data["expires_at"],
+            expiry,
             not_before=data["not_before"],
             previous_id=data["previous_id"],
             previous_version=data["previous_version"],

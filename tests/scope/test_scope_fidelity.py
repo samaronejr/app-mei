@@ -313,6 +313,18 @@ FISCAL_RECEIPT_SCOPE_LINES: tuple[tuple[str, str, int, str], ...] = (
     # AXRM-022: exact received-key selection and authorization-date provenance.
     # These lines permit no invoice issuance, automatic event or bank import.
     (
+        "apps/cycles/approval_forms.py",
+        'label="NF-e recebidas (resumos)",',
+        1,
+        "Names the finite received-summary selection." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/cycles/approval_forms.py",
+        'family="nfe",',
+        1,
+        "Limits the chooser to the client's received identities." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
         "apps/cycles/effects/inputs.py",
         'msg = "Selecione de 1 a 100 NF-e recebidas e o vínculo Focus."',
         1,

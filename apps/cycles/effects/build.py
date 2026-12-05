@@ -92,6 +92,12 @@ class FiscalEffect(Protocol):
         """Return per-key provider certainty without issuing any request."""
         ...
 
+    def link_choices(
+        self, cycle: ServiceCycle, now: datetime
+    ) -> tuple[tuple[str, str, str], ...]:
+        """Return admissible (link id, label, environment) for an authorized cycle."""
+        ...
+
 
 # By action kind: empty in production until 22-14; tests register through a fixture.
 FISCAL_EFFECTS: dict[str, FiscalEffect] = {}

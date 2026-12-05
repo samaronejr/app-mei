@@ -7,9 +7,17 @@
   <p class="mt-4 font-semibold">{{ cycle.client.legal_name }} · {{ cycle.period_start|date:'m/Y' }}</p>
   <p class="mt-2 text-sm text-ink-600">Selecione exatamente o que será autorizado. No próximo cartão, confira os destinatários, o texto completo, os valores, os arquivos e a política antes de pedir aprovação.</p>
   {% if may_configure %}<p class="mt-2"><a class="ui-link" href="{% url 'approval-policy' %}">Política de aprovação do escritório</a></p>{% endif %}
+  {% if form.fiscal_links|length > 1 %}<nav class="mt-4" aria-label="Vínculos Focus para Ciência">
+    {% for link_id, label, environment in form.fiscal_links %}<p><a class="ui-link" href="?acao=fiscal_manifestation&amp;vinculo={{ link_id }}{% if form.initial.previous_id %}&amp;revisao_de={{ form.initial.previous_id }}{% endif %}">Carregar NF-e de {{ label }}</a></p>{% endfor %}
+  </nav>{% endif %}
+  {% if form.expired_fiscal_documents %}<section class="ui-panel mt-4 p-4" aria-labelledby="expired-ciencia-title">
+    <h2 class="ui-panel-heading" id="expired-ciencia-title">Prazo de Ciência encerrado</h2>
+    <p class="mt-2 text-sm">Estas chaves não podem ser selecionadas. Obtenha o XML no sistema oficial ou com o emitente para importação.</p>
+    <ul class="mt-3 grid gap-2 text-sm">{% for chave, deadline in form.expired_fiscal_documents %}<li class="min-w-0"><p class="break-all">{{ chave }}</p><p>Último dia admissível: {{ deadline|date:"d/m/Y" }}.</p><a class="ui-link" href="{% url 'ciencia-xml-import' cycle.pk chave %}">Importar XML obtido desta chave</a></li>{% endfor %}</ul>
+  </section>{% endif %}
   <form method="post" class="ui-panel mt-6 grid min-w-0 gap-5 p-4" data-proposal-form>{% csrf_token %}
     {% if form.non_field_errors %}<div role="alert">{{ form.non_field_errors }}</div>{% endif %}
-    {% for field in form %}
+    {% for field in form %}{% if form.fiscal_links or field.name not in form.fiscal_fields %}
       {% if field.is_hidden %}{{ field }}{% elif field.field.widget.allow_multiple_selected %}
       <fieldset class="min-w-0 break-words">
         <legend class="ui-field-label">{{ field.label }}</legend>
@@ -23,7 +31,7 @@
         {% if field.help_text %}<p class="mt-1 text-xs text-ink-600">{{ field.help_text }}</p>{% endif %}
         {% if field.errors %}<div role="alert" class="mt-1 text-sm">{{ field.errors }}</div>{% endif %}
       </div>{% endif %}
-    {% endfor %}
+    {% endif %}{% endfor %}
     <p class="text-sm text-ink-600">Somente os campos relevantes para a ação integram o cartão. Criar a proposta não executa o efeito.</p>
     <div><button class="ui-btn ui-btn-primary" type="submit">Congelar efeitos e conferir cartão</button></div>
   </form>

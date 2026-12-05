@@ -111,6 +111,48 @@ def registration_request(chave: str) -> ProviderRequest:
     return ProviderRequest(subject=chave, body=b'{"tipo":"ciencia"}')
 
 
+def link_choices(
+    cycle: ServiceCycle, now: datetime
+) -> tuple[tuple[str, str, str], ...]:
+    """Project eligible links; the locked bind repeats the admission checks."""
+    # PLATFORM_QUERY_OK: feature flags for the tenant of the authorized cycle.
+    tenant = Tenant.objects.get(pk=cycle.tenant_id)
+    if not tenant_row_has(tenant, "document_capture"):
+        return ()
+    choices = []
+    links = (
+        ClientProviderLink.objects.filter(
+            client_id=cycle.client_id,
+            connection__provider="focus",
+            connection__status="ativa",
+            status="ativa",
+            disablement_state="ativa",
+            streams__contains=["nfe_recebidas"],
+        )
+        .select_related("connection")
+        .order_by("pk")
+    )
+    for link in links:
+        decision = authority_for(
+            cycle.client, "FC-CIE", today=timezone.localdate(now), link=link
+        )
+        record = decision.record
+        if (
+            not decision.usable
+            or record is None
+            or record.kind != "autorizacao_ciencia"
+            or (evidence := record.evidence_document) is None
+            or evidence.client_id != cycle.client_id
+            or evidence.portal_visible
+            or evidence.client_upload
+        ):
+            continue
+        environment = link.connection.environment
+        label = f"Focus · {environment} · {link.provider_company_ref}"
+        choices.append((str(link.pk), label, environment))
+    return tuple(choices)
+
+
 def queue_batch(proposal: ActionProposal) -> None:
     """Persist one unsent registration per approved key inside the R1 transaction."""
     frozen = json.loads(bytes(proposal.manifest_bytes))
