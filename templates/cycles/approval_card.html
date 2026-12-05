@@ -85,9 +85,9 @@ Empty collections share one compact line, and the technical identity of this ver
         <p class="px-4 pt-3 text-sm">Evento: ciência da operação. Ambiente: {{ frozen.payload.environment }}. Custo máximo: {{ frozen.payload.maximum_cost_microbrl }} microBRL.</p>
         <ul class="grid gap-3 px-4 py-3">{% for document in fiscal_documents %}<li class="min-w-0 border-t border-ink-200 pt-3 first:border-t-0 first:pt-0" data-frozen-fiscal-document>
           <p class="break-all font-semibold">{{ document.chave }}</p>
-          <p class="break-words text-sm">{{ document.issuer_name }} · {{ document.issuer|cnpj_mask }}</p>
-          <p class="text-sm">Valor: {{ document.value }} BRL · emissão: {{ document.date }}</p>
-          <p class="text-sm">Último dia para Ciência: {{ document.admission_deadline }}{% if document.deadline_basis == 'issue_date' %} · base conservadora: emissão, pois a autorização ainda não foi obtida{% else %} · base: autorização verificada{% endif %}.</p>
+          <p class="break-words text-sm">Emitente: {% if document.issuer_name %}{{ document.issuer_name }}{% else %}não informado{% endif %} · CPF/CNPJ: {% if document.issuer %}{{ document.issuer|cnpj_mask }}{% else %}não informado{% endif %}</p>
+          <p class="text-sm">Valor: {% if document.value is None %}não informado no resumo congelado{% else %}{{ document.value }} BRL{% endif %} · emissão: {{ document.date }}</p>
+          <p class="text-sm">Último dia para Ciência: {{ document.admission_deadline }}{% if document.deadline_basis == 'issue_date' %} · base conservadora: emissão, pois a data da autorização não havia sido verificada quando esta versão foi congelada{% else %} · base: autorização verificada{% endif %}.</p>
           <p class="mt-1 text-sm" data-fiscal-call-state>{{ document.status }}</p>
         </li>{% endfor %}</ul>
         <p class="px-4 pb-3 text-sm">Após o registro de Ciência, o XML completo pode chegar pela sincronização. A manifestação conclusiva será tratada pela equipe fora do Axorim.</p>

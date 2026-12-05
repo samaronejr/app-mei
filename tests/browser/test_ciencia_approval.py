@@ -125,6 +125,18 @@ def test_mixed_batch_keeps_conclusive_evidence_with_its_key(
         panel = page.locator('section[aria-labelledby="frozen-documents"]')
         follow_up = panel.locator("[data-conclusive-key]")
         expect(follow_up).to_have_count(1)
+        confirmed_key = revisions[calls[0].fiscal_revision_id]
+        confirmed = panel.locator("[data-frozen-fiscal-document]").filter(
+            has_text=confirmed_key
+        )
+        expect(confirmed).to_contain_text("Último dia para Ciência: 2026-09-25")
+        expect(confirmed).to_contain_text("Ciência registrada")
+        expect(follow_up).to_have_attribute("data-conclusive-key", confirmed_key)
+        expect(follow_up).to_contain_text("Autorização: 2026-09-16")
+        assert (
+            "a data da autorização não havia sido verificada "
+            "quando esta versão foi congelada" in confirmed.inner_text()
+        )
         _snapshot(opened, "AXRM-022-approval-card-mixed")
         follow_up.get_by_label("Evento registrado no sistema oficial").select_option(
             "confirmacao"

@@ -35,6 +35,7 @@ from tests.integrations.ciencia_fixtures import (
     provider_state,
     register_ciencia,
 )
+from tests.obligations.fiscal_fixtures import summary
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -77,6 +78,45 @@ def test_the_card_reads_frozen_nfe_details_not_the_current_source(
     assert frozen["documents"][0]["semantic_digest"] in html
 
 
+def test_the_card_distinguishes_absent_zero_and_positive_frozen_totals(
+    world: CienciaWorld,
+) -> None:
+    world.ingest_summary(2, version=102, total="")
+    world.ingest_summary(3, version=103, total="0.00")
+    proposal = world.proposal()
+    world.ingest_summary(2, version=104, total="9123.45")
+    html = world.card(proposal)
+    assert "9123.45" not in html
+    rows = _fiscal_rows(html)
+    assert len(rows) == 3
+    for index, amount in (
+        (1, "1500.25 BRL"),
+        (3, "0.00 BRL"),
+        (2, "não informado no resumo congelado"),
+    ):
+        row = next(item for item in rows if key(index) in item)
+        assert f"Valor: {amount} · emissão: 2026-09-15" in row
+
+
+@pytest.mark.parametrize(
+    ("missing", "expected"),
+    [
+        ("xNome", "Emitente: não informado · CPF/CNPJ: 11.444.777/0001-61"),
+        ("CNPJ", "Emitente: Synthetic issuer · CPF/CNPJ: não informado"),
+    ],
+)
+def test_the_card_discloses_each_missing_issuer_field(
+    world: CienciaWorld, missing: str, expected: str
+) -> None:
+    world.capture.ingest(
+        version=101,
+        summary={**summary(), "chNFe": key(1), missing: ""},
+    )
+    rows = _fiscal_rows(world.card(world.proposal()))
+    assert len(rows) == 3
+    assert expected in next(item for item in rows if key(1) in item)
+
+
 def test_queue_receipt_and_attributable_get_are_separate_per_key(
     world: CienciaWorld, settings: SettingsWrapper
 ) -> None:
@@ -100,6 +140,17 @@ def test_queue_receipt_and_attributable_get_are_separate_per_key(
     for index, status in enumerate(expected, start=1):
         row = next(item for item in rows if key(index) in item)
         assert f"data-fiscal-call-state>{status}</p>" in row
+    confirmed = next(item for item in rows if key(1) in item)
+    assert (
+        "Último dia para Ciência: 2026-09-25 · base conservadora: emissão" in confirmed
+    )
+    current = re.search(rf'data-conclusive-key="{key(1)}">(.*?)</li>', html, re.DOTALL)
+    assert current is not None
+    assert "Autorização: 2026-09-16" in current[1]
+    assert (
+        "a data da autorização não havia sido verificada "
+        "quando esta versão foi congelada" in confirmed
+    )
 
 
 def test_open_fiscal_follow_up_fits_the_card_read_budget(
