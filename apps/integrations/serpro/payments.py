@@ -172,6 +172,7 @@ SETTLEMENT_LEASE: Final = timedelta(minutes=10)
 # A kept page lives until its consultation applies it or ends; one still here after
 # this long belongs to a consultation stuck far beyond any continuation and goes.
 PAGE_RETENTION: Final = timedelta(days=7)
+_RECOVERY_BATCH: Final = 20
 OWNER_SETTING: Final = "app.payment_settlement_owner"
 # Session-level advisory lock keyed by the runner's token; `integrations.0009`'s
 # `integrations_payment_runner_alive` derives the same key from the stored owner.
@@ -634,6 +635,7 @@ SITE_STAGES: Final = {
 }
 # The states a refused admission leaves recorded on its call (`record_refusal`).
 RECORDED_REFUSALS: Final = (CallState.AUTHORITY, CallState.PAUSED, CallState.QUOTA)
+RECOVERY_RESULTS: Final = (CallState.SUCCESS, CallState.DENIED, CallState.FAILED)
 UNRESOLVED: Final = (CallState.QUEUED, CallState.WAITING, CallState.UNCERTAIN)
 LIVE_PAGE: Final = (CallState.CLAIMED, CallState.STARTED)
 
@@ -1140,6 +1142,50 @@ def _adopt(tenant_id: UUID, query_id: UUID, runner: UUID) -> PaymentQuery | None
     )
 
 
+def recorded_payment_queries(tenant_id: UUID) -> Iterator[UUID]:
+    """Discover owner-free queries with a kept page or a recorded next result.
+
+    Walk one bounded batch per transaction, always advancing past unusable
+    rows. Do not hold a scan transaction across settlement (review :5252).
+    """
+    cutoff = timezone.now()
+    probe = uuid4()
+    after = None
+    while True:
+        with tenant_context(tenant_id):
+            eligible = PaymentQuery.objects.filter(
+                _free(probe),
+                state=PaymentQueryState.EM_ANDAMENTO,
+                created_at__lte=cutoff,
+            )
+            if after is not None:
+                eligible = eligible.filter(pk__gt=after)
+            queries = list(eligible.order_by("pk")[:_RECOVERY_BATCH])
+            if not queries:
+                return
+            keys = {q.pk: _page_key(q, q.pages_fetched) for q in queries}
+            kept = set(
+                PaymentPage.objects.filter(query_id__in=keys).values_list(
+                    "query_id", "index"
+                )
+            )
+            results = set(
+                ProviderCall.objects.filter(
+                    client_id__in=[q.client_id for q in queries],
+                    request_key__in=keys.values(),
+                    operation=PAGE_OPERATION,
+                    state__in=(*RECORDED_REFUSALS, *RECOVERY_RESULTS),
+                ).values_list("client_id", "request_key")
+            )
+        for query in queries:
+            if (query.pk, query.pages_fetched) in kept or (
+                query.client_id,
+                keys[query.pk],
+            ) in results:
+                yield query.pk
+        after = queries[-1].pk
+
+
 def purge_kept_pages() -> int:
     """Delete the current firm's kept pages that nothing will settle any more.
 
@@ -1153,12 +1199,15 @@ def purge_kept_pages() -> int:
     return deleted
 
 
-def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
+def run_payment_query(
+    tenant_id: UUID, query_id: UUID, *, recorded_only: bool = False
+) -> PaymentQuery:
     """Run (or resume) one consultation; each phase owns its own short transaction.
 
     A consultation whose settlement lease another runner holds is returned as
     stored, with nothing written: its owner finishes it, or a later delivery
     resumes it once that lease has run out and its owner's connection is gone.
+    Scheduled recovery uses only committed page facts, never fresh admission.
     """
     assert_no_transaction()
     runner = uuid4()
@@ -1166,7 +1215,7 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
     with _alive(runner):
         while True:
             try:
-                return _run(tenant_id, query_id, runner)
+                return _run(tenant_id, query_id, runner, recorded_only=recorded_only)
             except _AdoptKeptPage:
                 # The decision that would have failed it rolled back: adopt it.
                 continue
@@ -1183,7 +1232,11 @@ def run_payment_query(tenant_id: UUID, query_id: UUID) -> PaymentQuery:
 
 
 def _saved_ending(
-    query: PaymentQuery, index: int, *, refusing: bool = False
+    query: PaymentQuery,
+    index: int,
+    *,
+    refusing: bool = False,
+    recorded_only: bool = False,
 ) -> PaymentQuery | None:
     """Defer a held page or end by a locked recorded refusal, else continue.
 
@@ -1195,12 +1248,10 @@ def _saved_ending(
     decide outside this transaction.
     """
     saved, busy = _locked_page_call(query, index)
-    if busy:
+    if busy or (saved is not None and saved.state in UNRESOLVED):
         return query
     if saved is None:
         return None
-    if saved.state in UNRESOLVED:
-        return query
     if saved.state in RECORDED_REFUSALS:
         receipt = _receipt(query, saved.request_digest, str(saved.pk))
         return _settle_saved(query, index, saved, receipt)
@@ -1211,6 +1262,13 @@ def _saved_ending(
             saved.provider_code,
             receipt=_receipt(query, saved.request_digest, str(saved.pk)),
         )
+    if recorded_only and saved.state in RECOVERY_RESULTS:
+        # A finalizer may have kept the page since the first adoption check.
+        # Look again with the call locked before deciding from its outcome.
+        _unless_kept(query, index)
+        if saved.state != CallState.FAILED or saved.provider_code:
+            receipt = _receipt(query, saved.request_digest, str(saved.pk))
+            return _end_without_page(query, index, saved, receipt)
     if refusing and saved.state in LIVE_PAGE:
         raise _DecidePageGrant(index, saved.pk)
     return None
@@ -1268,7 +1326,9 @@ def _ends_before_pages(query: PaymentQuery) -> PaymentQuery | None:
     return None
 
 
-def _run(tenant_id: UUID, query_id: UUID, runner: UUID) -> PaymentQuery:
+def _run(
+    tenant_id: UUID, query_id: UUID, runner: UUID, *, recorded_only: bool
+) -> PaymentQuery:
     adopted = _adopt(tenant_id, query_id, runner)
     if adopted is not None:
         return adopted
@@ -1276,7 +1336,11 @@ def _run(tenant_id: UUID, query_id: UUID, runner: UUID) -> PaymentQuery:
         query = _unowned(query_id, runner)
         if query is None:
             return _yield_query(query_id)
-        ended = _ends_before_pages(query)
+        ended = (
+            _saved_ending(query, query.pages_fetched, recorded_only=True) or query
+            if recorded_only
+            else _ends_before_pages(query)
+        )
         if ended is not None:
             return ended
         parties = termo_parties(query.link.connection_id, query.client.cnpj)
