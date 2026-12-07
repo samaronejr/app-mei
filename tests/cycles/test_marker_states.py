@@ -1138,8 +1138,12 @@ def _crossed(
 
 @pytest.mark.parametrize("case", list(CROSSED))
 def test_a_crossed_or_broken_claim_is_cancelled_before_start_and_the_next_is_sent(
-    settings: SettingsWrapper, case: str
+    settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    if case == "fiscal-proposal":
+        monkeypatch.delitem(
+            build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
+        )
     dispatched = _dispatch_bad_then_good(
         settings, f"crossed-{case}", lambda setup, first: _crossed(case, setup, first)
     )
@@ -1150,7 +1154,12 @@ def test_a_crossed_or_broken_claim_is_cancelled_before_start_and_the_next_is_sen
 # pending sibling, and authorization still comes before its kind is disclosed.
 
 
-def test_a_reopening_with_a_pending_fiscal_sibling_attempts_no_write() -> None:
+def test_a_reopening_with_a_pending_fiscal_sibling_attempts_no_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(
+        build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
+    )
     setup, reviewer, decided, cycle = _reopening("fiscal-sibling-no-dml")
     sibling = stored_row(setup.graph, cycle, RowShape())
     tenant = cycle.tenant_id
@@ -1172,8 +1181,13 @@ def test_a_reopening_with_a_pending_fiscal_sibling_attempts_no_write() -> None:
     )
 
 
-def test_the_reopening_keeps_its_own_sibling_check() -> None:
+def test_the_reopening_keeps_its_own_sibling_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A direct domain call past the executor still meets _reopen's own refusal."""
+    monkeypatch.delitem(
+        build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
+    )
     setup, reviewer, decided, cycle = _reopening("fiscal-sibling-defensive")
     stored_row(setup.graph, cycle, RowShape())
     marker(decided)
@@ -1241,8 +1255,13 @@ def test_an_unassigned_actor_cannot_tell_a_stored_row_from_a_missing_one(
     assert _state(tenant, row) == before
 
 
-def test_the_system_path_skips_the_portfolio_check(world: StorageWorld) -> None:
+def test_the_system_path_skips_the_portfolio_check(
+    world: StorageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The trusted dispatcher reads as no one; an unassigned initiator is moot."""
+    monkeypatch.delitem(
+        build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
+    )
     row = fiscal_proposal(world)
     graph = world.graph
     with tenant_context(world.tenant_id):

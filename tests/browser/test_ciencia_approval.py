@@ -10,7 +10,11 @@ from pytest_django.fixtures import SettingsWrapper
 from pytest_django.live_server_helper import LiveServer
 
 from apps.accounts.models import User
+from apps.core.tenancy import tenant_context
+from apps.cycles.models import ActionProposal, Approval
 from apps.integrations import call_dispatch
+from apps.integrations.call_models import CallState, ProviderEffectBarrier
+from config.celery import app
 from tests.browser.harness import BrowserPage, LiveFirm, axe_check
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
@@ -149,3 +153,73 @@ def test_mixed_batch_keeps_conclusive_evidence_with_its_key(
         )
         _snapshot(opened, "AXRM-022-approval-card-evidence")
     assert [request.method for request in fake.requests] == ["POST", "GET", "POST"]
+
+
+def test_cycle_batch_reaches_the_scheduled_worker_after_approval(
+    browser_server: LiveServer,
+    open_page: Callable[[LiveFirm, User | None], BrowserPage],
+    settings: SettingsWrapper,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = ciencia_world(settings, tmp_path, monkeypatch, received=1)
+    live = _live(browser_server, world)
+    with FakeFocus((accepted(), provider_state())) as peer:
+        settings.FOCUS_FAKE_ORIGIN = peer.origin
+        initiator = open_page(live, world.graph.staff)
+        path = reverse("cycle-detail", args=[world.capture.setup.cycle.pk])
+        assert initiator.goto(live.url(path)).status == 200
+        link = initiator.page.get_by_role("link", name="Registrar ciencia (lote)")
+        expect(link).to_be_visible()
+        _snapshot(initiator, "AXRM-022-activated-cycle")
+        link.click()
+        selection = initiator.page.locator('input[name="fiscal_documents"]')
+        expect(selection).to_have_count(1)
+        selection.check()
+        initiator.page.get_by_role(
+            "button", name="Congelar efeitos e conferir cartão"
+        ).click()
+        expect(initiator.page.locator("[data-approval-card]")).to_be_visible()
+        owner = open_page(live, world.graph.actor)
+        owner.goto(initiator.page.url)
+        owner.page.get_by_role("button", name="Aprovar estes efeitos").click()
+        expect(owner.page.locator('[data-proposal-state="aprovada"]')).to_be_visible()
+        assert world.provider_rows() == (0, 0, 0)
+        with tenant_context(world.tenant_id):
+            proposal = ActionProposal.objects.get()
+            approval = Approval.objects.get(proposal=proposal)
+            assert approval.approver_id == world.graph.actor.pk != proposal.initiator_id
+            assert approval.digest == proposal.digest
+        owner.page.get_by_role("button", name="Executar efeitos aprovados").click()
+        expect(owner.page.get_by_text("Na fila", exact=True)).to_have_count(1)
+        expect(owner.page.get_by_text("Ciência registrada", exact=True)).to_have_count(
+            0
+        )
+        expect(owner.page.get_by_text("Lote colocado na fila em")).to_be_visible()
+        (queued,) = world.calls()
+        assert (queued.state, peer.requests) == (CallState.QUEUED, [])
+        _snapshot(owner, "AXRM-022-activated-queued")
+
+        schedule = settings.CELERY_BEAT_SCHEDULE.get("dispatch-ciencia")
+        assert schedule is not None
+        dispatch = app.tasks.get(schedule["task"])
+        assert dispatch is not None
+        assert dispatch() == 1
+        assert dispatch() == 0
+        owner.goto(owner.page.url)
+        expect(owner.page.get_by_text("Ciência registrada", exact=True)).to_have_count(
+            1
+        )
+        expect(owner.page.get_by_text("Lote colocado na fila em")).to_be_visible()
+        _snapshot(owner, "AXRM-022-activated-confirmed")
+
+    (saved,) = world.calls()
+    assert (saved.pk, saved.state, saved.attempts) == (queued.pk, CallState.SUCCESS, 1)
+    with tenant_context(world.tenant_id):
+        assert ProviderEffectBarrier.objects.filter(call=saved).count() == 1
+    key = world.documents[0].document_key
+    cnpj = world.graph.client.cnpj
+    assert [(request.method, request.path) for request in peer.requests] == [
+        ("POST", f"/v2/nfes_recebidas/{key}/manifesto"),
+        ("GET", f"/v2/nfes_recebidas/{key}?cnpj={cnpj}&completa=1"),
+    ]

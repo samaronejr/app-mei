@@ -29,6 +29,8 @@ from apps.cycles.capabilities import CYCLES_OPERATE, CYCLES_REOPEN
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail, operation_label
 from apps.cycles.display_requests import display_internal
+from apps.cycles.effects.build import FISCAL_EFFECTS
+from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.errors import IllegalTransition, VersionConflict
 from apps.cycles.evidence import SUSPENDED_STATES, ReviewDecision
 from apps.cycles.exception_context import (
@@ -343,6 +345,7 @@ def _render_detail(
         {
             "cycle": cycle,
             "fiscal_documents_enabled": fiscal_enabled,
+            "ciencia_enabled": ActionKind.FISCAL_MANIFESTATION in FISCAL_EFFECTS,
             "fiscal_documents": reads.fiscal_documents,
             "coverage": reads.coverage,
             # AXRM-015: the Receita Federal section loads from its own endpoint.

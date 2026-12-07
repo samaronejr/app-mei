@@ -45,7 +45,7 @@ from apps.cycles.completion_sources import source_subjects
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail
 from apps.cycles.effects import delivery as approved_delivery
-from apps.cycles.effects.build import initiation_capability
+from apps.cycles.effects.build import FISCAL_EFFECTS, initiation_capability
 from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import effects_started
 from apps.cycles.effects.inputs import MoneyBinding, ProposalDraft, ProposalInput
@@ -1828,8 +1828,12 @@ def _target(
 
 @pytest.mark.parametrize("case", list(TAXONOMY))
 def test_r2_each_known_refusal_has_its_own_pre_start_code(
-    settings: SettingsWrapper, case: str
+    settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    if case.startswith("fiscal"):
+        monkeypatch.delitem(
+            FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
+        )
     dispatched = _dispatch_bad_then_good(
         settings, f"r2-{case}", lambda setup, first: _target(case, setup, first)
     )

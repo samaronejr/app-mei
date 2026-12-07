@@ -87,6 +87,44 @@ Staff decisions on billed reads are not proof of provider non-execution. Do not
 delete a barrier or change a request key to bypass uncertainty. A known read
 retry from before the backup is quarantined rather than transmitted by recovery.
 
+For Focus Ciência (`FC-CIE`), an attributable `FC-CIE-R` GET settles one call
+(`ciencia_por_get`), not its open `chamada_provedor_incerta` issue. The owner
+reviews each linked call and records or escalates unresolved evidence without
+another POST. Conclusive manifestation for that NF-e is a separate staff duty.
+
+**Roll back Ciência activation.** Keep journals, epochs, tables and barriers;
+unregistered expired leases are neither reclaimed nor moved to `incerta`.
+Set `PROVIDERS_PAUSED=true` in `.env.prod` and verify `:previous` is the intended
+revert. Run from the deploy directory in Bash. Never purge a nonempty queue.
+
+```sh
+set -euo pipefail; export PROVIDERS_PAUSED=true; repo=${AXORIM_IMAGE_REPO:-app-mei}
+compose() { docker compose --env-file .env.prod -f docker-compose.prod.yml "$@"; }
+compose stop caddy beat web
+compose stop -t 120 worker && compose up -d --wait --no-deps --no-build --force-recreate worker || exit 1
+for state in active reserved scheduled; do
+  compose exec -T worker celery -A config inspect "$state" --json |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); print(d); assert d and all(v == [] for v in d.values())'
+done
+test "$(compose exec -T redis redis-cli llen celery | tee /dev/stderr)" = 0
+compose stop worker
+docker tag "$repo:prod" "$repo:ciencia-activated"
+row() { compose run --rm --no-deps -T web python manage.py shell -c "from django_celery_beat.models import PeriodicTask as P; t=P.objects.get(name='dispatch-ciencia', task='apps.integrations.focus.tasks.dispatch_ciencia'); $*; t.refresh_from_db(); print(t.name, t.enabled); assert not t.enabled and not P.objects.filter(task=t.task, enabled=True).exists()"; }
+row 't.enabled=False; t.save()'
+docker tag "$repo:previous" "$repo:prod"
+compose up -d --no-deps --no-build web
+row pass && compose up -d --wait --no-deps --no-build beat && row pass || exit 1
+```
+
+For replay, use the kept image (both registrars and KD-8), never the revert.
+Keep the pause and use the same `PROVIDER_RESTORE_REF` from above:
+
+```sh
+compose stop beat worker
+printf 'services:\n  web:\n    image: %s:ciencia-activated\n' "$repo" |
+  compose -f - run --rm --no-deps -T web python manage.py reconcile_provider_operations --restore-ref "$PROVIDER_RESTORE_REF"
+```
+
 Only after complete reconciliation and uncertainty review may the operator
 restart workers with the deliberate unpause. Reverting application code means
 flags off and tables retained. The protocol and provider-metric migrations
