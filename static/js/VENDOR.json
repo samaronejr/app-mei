@@ -10,9 +10,9 @@
     {
       "file": "alpine-csp.min.js",
       "package": "@alpinejs/csp",
-      "version": "3.17.5",
+      "version": "3.17.6",
       "source": "dist/cdn.min.js",
-      "sha256": "48c170c92032e527cbae71b8ce75cf1f96ca06fa869a6120ef0fe438d8e92c36"
+      "sha256": "4f1fac7f289fcd8ef4d00f8d0d99a002afe0bcc98c8807bc585b0992bf7fc892"
     }
   ]
 }
