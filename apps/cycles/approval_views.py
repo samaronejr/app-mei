@@ -529,10 +529,24 @@ def proposal_create(request: AuthenticatedRequest, pk: UUID) -> HttpResponse:
         )
         transaction.set_rollback(True)
         return response
+    if (
+        not initial.get("previous_id")
+        and request.GET.get("acao") == ActionKind.FISCAL_MANIFESTATION
+        and ActionKind.FISCAL_MANIFESTATION in FISCAL_EFFECTS
+    ):
+        occurrences = ActionProposal.objects.filter(
+            cycle=cycle, action_kind=ActionKind.FISCAL_MANIFESTATION
+        ).values_list("input_spec__occurrence", flat=True)
+        last = max((n for n in occurrences if isinstance(n, int)), default=0)
+        initial.update(
+            action_kind=ActionKind.FISCAL_MANIFESTATION,
+            step_key="ciencia",
+            occurrence=last + 1,
+        )
     form = ProposalForm(
         request.POST if request.method == "POST" else None, initial=initial
     )
-    form.set_choices(cycle)
+    form.set_choices(cycle, request.GET.get("vinculo", ""))
     status = HTTPStatus.OK
     if request.method == "POST" and form.is_valid():
         try:
