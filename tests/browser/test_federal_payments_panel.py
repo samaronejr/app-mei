@@ -1,15 +1,18 @@
-"""AXRM-015's Receita Federal section at 1440x900 and 390x844: lists, labels, click."""
+"""AXRM-015's Receita Federal section at 1440x900 and 390x844: lists, labels, clicks."""
 
+import re
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 from unittest import mock
+from urllib.parse import urlsplit
 from uuid import uuid4
 
-from playwright.sync_api import expect
+from playwright.sync_api import Response, expect
 from pytest_django.fixtures import Settings
 
 from apps.accounts.models import User
+from apps.audit.models import Event
 from apps.core.tenancy import tenant_context
 from apps.integrations.models import ClientProviderLink, ProviderConnection
 from apps.integrations.serpro.models import PaymentQuery
@@ -19,6 +22,15 @@ from tests.ui.factories import add_client
 
 FLAGS = ("cycles_r1", "scan_required", "federal_checks")
 PERIOD = date(2026, 9, 1)
+
+
+def _section_load(company_pk: object) -> Callable[[Response], bool]:
+    """Match the workspace's htmx load of the Receita Federal section."""
+    prefix = f"/clientes/{company_pk}/receita/pagamentos/competencia/"
+    return lambda response: (
+        response.request.method == "GET"
+        and urlsplit(response.url).path.startswith(prefix)
+    )
 
 
 def _seed(live: LiveFirm) -> str:
@@ -135,4 +147,60 @@ def test_the_receita_federal_section_at_both_widths(
     ).to_have_count(0)
     opened.screenshot("AXRM-015-panel-queued")
     axe_check(opened.page)
+    opened.assert_clean_console()
+
+
+def test_the_receipt_button_inside_the_table_submits(
+    live_firm: Callable[..., LiveFirm],
+    open_page: Callable[[LiveFirm, User | None], BrowserPage],
+    settings: Settings,
+) -> None:
+    """The row form renders inside the table's `only` include; the click must land.
+
+    The redirect lands on the workspace, which loads the section again by htmx. The
+    test ends only after that request has answered and the section is drawn: a test
+    that returned on the URL alone left the request running in the live server,
+    where it deadlocked with the teardown's flush.
+    """
+    settings.SERPRO_ENVIRONMENT = "fake"
+    live = live_firm("browser-pagtoweb-receipt", features=FLAGS)
+    path = _seed(live)
+    opened = open_page(live, None)
+    opened.goto(live.url(path))
+    row = opened.page.locator("[data-federal-payment]").filter(
+        has_text="07082207696788000"
+    )
+    # The first page's own section load has answered, so the one awaited below can
+    # only be the landed page's.
+    expect(row).to_be_visible()
+    company_pk = urlsplit(path).path.split("/")[2]
+    with opened.page.expect_response(_section_load(company_pk)) as landed:
+        with (
+            mock.patch(
+                "apps.integrations.serpro.tasks.emit_payment_receipt_task.delay"
+            ) as delay,
+            opened.page.expect_response(
+                lambda response: response.request.method == "POST"
+            ) as posted,
+        ):
+            row.get_by_role("button", name="Emitir comprovante").click()
+        assert posted.value.status == 302, (
+            f"Emitir comprovante answered {posted.value.status} in a real browser"
+        )
+    section = landed.value
+    section.finished()  # the whole body arrived; the view's transaction committed
+    assert section.status == 200, f"{section.url} answered {section.status}"
+    # The landed section replaced its placeholder (the redirect does not keep the
+    # competence, so which payments it lists is not this test's to assert).
+    expect(opened.page.locator("[data-federal-payments-panel]")).to_be_visible()
+    expect(opened.page.locator("[data-federal-payments-placeholder]")).to_have_count(0)
+    assert delay.call_count == 1
+    with tenant_context(live.firm.tenant.pk):
+        assert (
+            Event.objects.filter(
+                action="integrations.payment_receipt_requested"
+            ).count()
+            == 1
+        )
+    expect(opened.page).to_have_url(re.compile(r"#receita-federal$"))
     opened.assert_clean_console()
