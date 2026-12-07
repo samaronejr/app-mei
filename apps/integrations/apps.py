@@ -14,6 +14,8 @@ class IntegrationsConfig(AppConfig):
 
     def ready(self) -> None:
         """Attach the settings guard, the issue reasons and the sweep rule."""
+        from apps.cycles.effects.build import FISCAL_EFFECTS  # noqa: PLC0415
+        from apps.cycles.effects.manifest import ActionKind  # noqa: PLC0415
         from apps.cycles.openers import TENANT_EVALUATORS  # noqa: PLC0415
         from apps.cycles.services.exceptions import (  # noqa: PLC0415
             register_exception_reason,
@@ -26,7 +28,11 @@ class IntegrationsConfig(AppConfig):
             REASONS as BUDGET_REASONS,
         )
         from apps.integrations.checks import check_provider_settings  # noqa: PLC0415
-        from apps.integrations.focus import ciencia_work  # noqa: PLC0415
+        from apps.integrations.focus import (  # noqa: PLC0415
+            ciencia_binding,
+            ciencia_policy,
+            ciencia_work,
+        )
         from apps.integrations.focus.capture import (  # noqa: PLC0415
             FAILURE_REASON,
         )
@@ -81,7 +87,9 @@ class IntegrationsConfig(AppConfig):
         )
         register_serpro_operations()
         register_focus_operations()
+        ciencia_policy.register()
         register_exception_reason(ciencia_work.FOLLOW_UP, ciencia_work.REASON)
+        FISCAL_EFFECTS[ActionKind.FISCAL_MANIFESTATION] = ciencia_binding
         HEAD_OBSERVERS["ciencia"] = ciencia_work.refresh_fiscal_dates
         # Registers the `pagtoweb` qualification scenario (todo 13's extension point).
         import apps.integrations.serpro.pagtoweb_qualification  # noqa: F401, PLC0415

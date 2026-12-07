@@ -127,6 +127,9 @@ class Closed:
 def closed(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Closed:
+    monkeypatch.delitem(
+        build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
+    )
     return Closed(storage_world(settings, tmp_path, monkeypatch))
 
 

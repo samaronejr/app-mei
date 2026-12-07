@@ -87,6 +87,14 @@ Staff decisions on billed reads are not proof of provider non-execution. Do not
 delete a barrier or change a request key to bypass uncertainty. A known read
 retry from before the backup is quarantined rather than transmitted by recovery.
 
+For Focus Ciência (`FC-CIE`), an attributable `FC-CIE-R` GET settles one call
+(`ciencia_por_get`), not its open `chamada_provedor_incerta` issue. The owner
+reviews each linked call and records or escalates unresolved evidence without
+another POST. Conclusive manifestation for that NF-e is a separate staff duty.
+For activation rollback, pause and drain provider workers; preserve the journal
+and barriers. Unregistering an operation leaves its expired leases in place:
+they are neither reclaimed nor moved to `incerta`.
+
 Only after complete reconciliation and uncertainty review may the operator
 restart workers with the deliberate unpause. Reverting application code means
 flags off and tables retained. The protocol and provider-metric migrations

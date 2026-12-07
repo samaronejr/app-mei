@@ -28,6 +28,7 @@ JOB_LABELS: Final = {
     "ping_scanner": "Verificador antivírus",
     "extract_documents": "Extração de documentos",
     "capture_documents": "Captura de documentos fiscais",
+    "dispatch_ciencia": "Registro de Ciência em lotes aprovados",
     "open_deterministic_exceptions": "Abertura de exceções",
     "purge_access_logs": "Retenção de registros de acesso",
     "materialize_receipt_observations": "Leitura de comprovantes",

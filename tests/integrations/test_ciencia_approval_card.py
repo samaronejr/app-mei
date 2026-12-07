@@ -1,27 +1,22 @@
-"""Frozen fiscal disclosure without enabling fiscal work at startup."""
+"""Frozen fiscal disclosure and queue admission."""
 
 import json
 import re
 from collections.abc import Callable
 from pathlib import Path
-from types import FunctionType
 
 import pytest
-from django.core.exceptions import ValidationError
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.core.tenancy import tenant_context
-from apps.cycles.effects.build import FISCAL_EFFECTS
 from apps.cycles.models import ActionProposal
 from apps.cycles.models import Exception as CycleException
-from apps.integrations import call_contracts, call_dispatch
+from apps.integrations import call_dispatch
 from apps.integrations.call_models import CallState
 from apps.integrations.focus.ciencia import process_registration
-from apps.integrations.focus.tasks import dispatch_ciencia
-from config.celery import app
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
@@ -214,23 +209,13 @@ def test_cycle_entry_names_the_verified_floor_without_changing_it(
     assert accepted_on_floor.status_code == 302
 
 
-def test_production_startup_does_not_admit_even_a_forged_valid_selection(
+def test_startup_admits_the_exact_fiscal_draft_without_sending(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert {"FC-CIE", "FC-CIE-R"}.isdisjoint(call_contracts._OPERATIONS)
-    assert not FISCAL_EFFECTS
-    assert isinstance(dispatch_ciencia, FunctionType)
-    name = "apps.integrations.focus.tasks.dispatch_ciencia"
-    assert name not in app.tasks
-    assert all(
-        entry["task"] != name for entry in settings.CELERY_BEAT_SCHEDULE.values()
-    )
-    closed = ciencia_world(settings, tmp_path, monkeypatch, received=1)
-    with tenant_context(closed.tenant_id):
-        before = ActionProposal.objects.count()
-    refused = closed.attempt()
-    assert isinstance(refused, ValidationError), refused
-    assert refused.code == "fiscal_manifestation_unavailable"
-    with tenant_context(closed.tenant_id):
-        assert ActionProposal.objects.count() == before
-    assert closed.provider_rows() == (0, 0, 0)
+    world = ciencia_world(settings, tmp_path, monkeypatch, received=1)
+    proposal = world.attempt()
+    assert isinstance(proposal, ActionProposal), proposal
+    (document,) = world.documents
+    frozen = json.loads(bytes(proposal.manifest_bytes))
+    assert [row["chave"] for row in frozen["documents"]] == [document.document_key]
+    assert world.provider_rows() == (0, 0, 0)

@@ -1,10 +1,9 @@
-"""The exact fiscal draft and the still-closed startup admission boundary."""
+"""The exact fiscal draft and its admission boundary."""
 
 from __future__ import annotations
 
 import json
 from datetime import UTC, date, datetime, timedelta
-from types import FunctionType
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
@@ -15,12 +14,10 @@ from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.build import FISCAL_EFFECTS
+from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import ActionProposal
-from apps.integrations import call_contracts
-from apps.integrations.focus.tasks import dispatch_ciencia
 from apps.integrations.models import ClientProviderLink, ProviderConnection
 from apps.obligations.models import Document, FiscalDocument, FiscalRevision
-from config.celery import app
 from tests.integrations.capture_fixtures import START, key
 from tests.integrations.ciencia_fixtures import (
     CienciaWorld,
@@ -348,17 +345,28 @@ def test_chooser_preserves_portfolio_and_predecessor_authorization(
     assert setup.portal().get(card).status_code in {403, 404}
 
 
-def test_production_startup_has_no_chooser_registration_or_forged_admission(
+def test_registered_batch_link_opens_the_exact_chooser(world: CienciaWorld) -> None:
+    setup = world.capture.setup
+    browser = setup.firm(world.graph.staff)
+    cycle = browser.get(reverse("cycle-detail", args=[setup.cycle.pk]))
+    assert cycle.status_code == 200
+    assert f'href="{_url(world)}"' in cycle.content.decode()
+    draft = browser.get(_url(world))
+    assert draft.context is not None
+    assert set(_choices(draft.context["form"], "fiscal_documents")) == {
+        str(row.pk) for row in world.documents
+    }
+
+
+def test_unregistered_effect_hides_and_refuses_the_forged_fiscal_draft(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert {"FC-CIE", "FC-CIE-R"}.isdisjoint(call_contracts._OPERATIONS)
-    assert not FISCAL_EFFECTS
-    assert isinstance(dispatch_ciencia, FunctionType)
-    name = "apps.integrations.focus.tasks.dispatch_ciencia"
-    assert name not in app.tasks
-    assert all(row["task"] != name for row in settings.CELERY_BEAT_SCHEDULE.values())
+    monkeypatch.delitem(FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False)
     closed = ciencia_world(settings, tmp_path, monkeypatch, received=1)
     browser = closed.capture.setup.firm(closed.graph.staff)
+    detail = browser.get(reverse("cycle-detail", args=[closed.capture.setup.cycle.pk]))
+    assert detail.status_code == 200
+    assert f'href="{_url(closed)}"' not in detail.content.decode()
     draft = browser.get(_url(closed))
     assert draft.status_code == 200
     assert draft.context is not None

@@ -797,6 +797,10 @@ if OUTBOX_MAX_QUEUED_AGE_SECONDS < 0 or OUTBOX_MAX_DEAD_LETTERS < 0:
     raise ImproperlyConfigured(_outbox_threshold_error)
 
 CELERY_BEAT_SCHEDULE: dict[str, Any] = {
+    "dispatch-ciencia": {
+        "task": "apps.integrations.focus.tasks.dispatch_ciencia",
+        "schedule": 60.0,
+    },
     "capture-documents": {
         "task": "apps.integrations.focus.tasks.capture_documents",
         "schedule": schedule(timedelta(hours=1)),

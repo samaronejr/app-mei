@@ -1,10 +1,9 @@
-"""The plain dispatcher visits only a finite queue of stored Ciência approvals."""
+"""The scheduled dispatcher visits only the finite queue of stored Ciência approvals."""
 
 from __future__ import annotations
 
 from copy import copy
 from datetime import timedelta
-from types import FunctionType
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
@@ -20,11 +19,13 @@ from django.db import (
 from apps.core.tasks import PlatformTask
 from apps.core.tenancy import current_tenant_id, tenant_context
 from apps.cycles.effects.build import FISCAL_EFFECTS
+from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.models import CycleEvent
+from apps.delivery.jobs import registered_jobs
 from apps.delivery.models import AutomationPause
-from apps.integrations import call_contracts, call_dispatch
+from apps.integrations import call_dispatch
 from apps.integrations.call_models import CallState, ProviderCall
-from apps.integrations.focus import tasks
+from apps.integrations.focus import ciencia_binding, tasks
 from config.celery import app
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply
@@ -85,20 +86,31 @@ def another_world(
     return other
 
 
-def test_production_advertises_neither_ciencia_operations_nor_the_dispatcher(
+def test_startup_registers_the_exact_ciencia_effect() -> None:
+    assert FISCAL_EFFECTS.get(ActionKind.FISCAL_MANIFESTATION) is ciencia_binding
+
+
+def test_dispatch_entry_is_the_bound_platform_task() -> None:
+    task = app.tasks.get(TASK_NAME)
+    assert isinstance(task, PlatformTask)
+    assert task.run == getattr(tasks.dispatch_ciencia, "run", None)
+    assert getattr(task.run, "__self__", None) is task
+
+
+def test_beat_schedules_the_dispatcher_once_every_minute(
     settings: SettingsWrapper,
 ) -> None:
-    assert "FC-CIE" not in call_contracts._OPERATIONS
-    assert "FC-CIE-R" not in call_contracts._OPERATIONS
-    assert not FISCAL_EFFECTS
-    assert TASK_NAME not in app.tasks
-    assert all(
-        entry["task"] != TASK_NAME for entry in settings.CELERY_BEAT_SCHEDULE.values()
-    )
+    assert [
+        (name, entry["schedule"])
+        for name, entry in settings.CELERY_BEAT_SCHEDULE.items()
+        if entry["task"] == TASK_NAME
+    ] == [("dispatch-ciencia", 60.0)]
 
 
-def test_dispatch_entry_is_a_plain_function() -> None:
-    assert isinstance(dispatcher(), FunctionType)
+def test_jobs_names_the_registered_ciencia_sweep() -> None:
+    assert [
+        job.label for job in registered_jobs() if job.name == "dispatch-ciencia"
+    ] == ["Registro de Ciência em lotes aprovados"]
 
 
 def test_scheduled_dispatch_runs_only_the_frozen_finite_queue(

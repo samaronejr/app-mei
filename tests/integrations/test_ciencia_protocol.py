@@ -24,6 +24,7 @@ from apps.integrations.call_protocol import begin_io, claim, reserve
 from apps.integrations.focus import capture, ciencia_binding, ciencia_policy
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.focus.capture_wire import digest
+from apps.integrations.focus.registration import register_focus_operations
 from apps.integrations.models import (
     ClientProviderLink,
     IntegrationIssue,
@@ -196,10 +197,20 @@ def _authority(result: object) -> None:
     assert str(result) == CallState.AUTHORITY
 
 
-def test_production_still_registers_no_ciencia_operation() -> None:
-    for operation in ("FC-CIE", "FC-CIE-R"):  # 22-10a's read included
-        with pytest.raises(AdmissionDeniedError):
-            call_contracts.operation_for(operation)
+@pytest.mark.parametrize("code", ["FC-CIE", "FC-CIE-R"])
+def test_startup_registers_the_pinned_ciencia_operations(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    live = call_contracts._OPERATIONS.get(code)
+    assert live is not None, code
+    monkeypatch.setattr(call_contracts, "_OPERATIONS", {})
+    install_ciencia(monkeypatch)
+    pinned = call_contracts.operation_for(code)
+    for field in fields(call_contracts.Operation):
+        assert getattr(live, field.name) == getattr(pinned, field.name), (
+            code,
+            field.name,
+        )
 
 
 def test_register_installs_exactly_what_the_fixture_installs(
@@ -207,24 +218,32 @@ def test_register_installs_exactly_what_the_fixture_installs(
 ) -> None:
     """22-11a pins the shipped `register()` to `install_ciencia`, field by field.
 
-    Each runs on its own copy of the registry, never the live one, which still
-    registers neither operation (gate review :5903, answer 4).
+    Build private copies of the unrelated Focus registrations (gate review :5955).
+    Startup itself could have already registered Ciência under the wrong code.
     """
     assert hasattr(ciencia_policy, "register"), "AXRM-022 22-11 must ship register()."
     codes = {"FC-CIE", "FC-CIE-R"}
     live = call_contracts._OPERATIONS
-    monkeypatch.setattr(call_contracts, "_OPERATIONS", dict(live))
-    install_ciencia(monkeypatch)
-    installed = call_contracts._OPERATIONS
-    shipped = dict(live)
-    monkeypatch.setattr(call_contracts, "_OPERATIONS", shipped)
-    ciencia_policy.register()
-    assert (set(shipped) - set(live), set(installed) - set(live)) == (codes, codes)
-    for code in sorted(codes):
-        for field in fields(call_contracts.Operation):
-            pinned = getattr(installed[code], field.name)
-            assert getattr(shipped[code], field.name) == pinned, (code, field.name)
-    assert not codes & set(live)
+    with monkeypatch.context() as isolated:
+        base: dict[str, call_contracts.Operation] = {}
+        isolated.setattr(call_contracts, "_OPERATIONS", base)
+        register_focus_operations()
+        isolated.setattr(call_contracts, "_OPERATIONS", dict(base))
+        install_ciencia(isolated)
+        installed = call_contracts._OPERATIONS
+        shipped = dict(base)
+        isolated.setattr(call_contracts, "_OPERATIONS", shipped)
+        ciencia_policy.register()
+        assert shipped.keys() == installed.keys() == base.keys() | codes
+        assert all(
+            shipped[code] is installed[code] is operation
+            for code, operation in base.items()
+        )
+        for code in sorted(codes):
+            for field in fields(call_contracts.Operation):
+                pinned = getattr(installed[code], field.name)
+                assert getattr(shipped[code], field.name) == pinned, (code, field.name)
+    assert call_contracts._OPERATIONS is live
 
 
 @pytest.mark.django_db(transaction=True)

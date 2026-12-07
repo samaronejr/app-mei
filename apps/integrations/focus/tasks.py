@@ -22,7 +22,8 @@ def capture_documents(_task: Task) -> int:
     return sweep()
 
 
-def dispatch_ciencia() -> int:
+@shared_task(base=PlatformTask, bind=True)
+def dispatch_ciencia(_task: Task) -> int:
     """Visit only persisted approved calls; never expand a batch from live documents."""
     assert_no_transaction()
     if settings.PROVIDERS_PAUSED or settings.FOCUS_PAUSED:
