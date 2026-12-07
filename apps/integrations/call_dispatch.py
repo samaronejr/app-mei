@@ -17,6 +17,7 @@ from django.utils import timezone
 from apps.core.tasks import assert_no_transaction
 from apps.core.tenancy import tenant_context
 from apps.integrations import provider_journal
+from apps.integrations.budget_models import ProviderReservation
 from apps.integrations.budget_settlement import billing_result, release_unsent
 from apps.integrations.call_contracts import (
     DISPATCH_SITE,
@@ -207,6 +208,13 @@ def _prepare(ticket: Claim) -> Dispatch | AdmissionDeniedError | StaleClaimError
     call.dispatch_started_at = timezone.now()
     call.x_request_tag = ticket.owner
     receipt = JournalRecord.started(call, ticket)
+    if operation.journaled:
+        slot_id = (
+            ProviderReservation.objects.filter(call=call, attempt_number=call.attempts)
+            .values_list("pk", flat=True)
+            .first()
+        )
+        receipt = replace(receipt, slot_id=slot_id)
     if operation.operation_class in {"issuance", "registration", "configuration"}:
         barrier, created = ProviderEffectBarrier.objects.get_or_create(
             tenant_id=ticket.tenant_id,
@@ -349,8 +357,11 @@ def _live_lease(ticket: Claim | FirmClaim) -> datetime | None:
 
 
 def _release_unsent(issued: Dispatch | FirmDispatch) -> None:
-    """Return a refused client attempt's reservation; firm calls hold none."""
-    if isinstance(issued, Dispatch):
+    """Publish the consumed dispatch's proof before returning its exact slot."""
+    if isinstance(issued, Dispatch) and issued.receipt.slot_id is not None:
+        proof = replace(issued.receipt, never_sent=True)
+        with _issue_unopened_write(proof):
+            provider_journal.append(proof)
         with tenant_context(issued.claim.tenant_id):
             release_unsent(issued.receipt)
 

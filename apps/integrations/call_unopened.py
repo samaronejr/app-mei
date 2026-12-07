@@ -15,14 +15,14 @@ from apps.integrations.budget_models import ProviderReservation
 from apps.integrations.budget_settlement import release_unsent
 from apps.integrations.call_contracts import CallResult
 from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
-from apps.integrations.journal_schema import JournalError
+from apps.integrations.journal_schema import JournalError, JournalRecord
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from django.db.models import QuerySet
 
-    from apps.integrations.journal_schema import FirmJournalRecord, JournalRecord
+    from apps.integrations.journal_schema import FirmJournalRecord
 
 UNOPENED_RESULT: Final = CallResult(
     CallState.FAILED, None, "wire_veto", "nao", settled_microbrl=0
@@ -44,7 +44,7 @@ _UNOPENED_WRITES: ContextVar[_UnopenedWriteScope | None] = ContextVar(
 
 @contextmanager
 def _issue_unopened_write(record: JournalRecord) -> Iterator[None]:
-    """Seal one append after the dispatch boundary consumed its admission right."""
+    """Seal one local no-wire append after the dispatch boundary refused its permit."""
     grants = {id(record): record}
     scope = _UnopenedWriteScope(getpid(), grants)
     token = _UNOPENED_WRITES.set(scope)
@@ -64,7 +64,7 @@ def unopened_write_scope(
     record: JournalRecord | FirmJournalRecord,
 ) -> Iterator[None]:
     """Keep marker validation and persistence atomic with its issuer's exit."""
-    if not is_unopened(record.operation, record.result):
+    if not _requires_write_grant(record):
         yield
         return
     scope = _UNOPENED_WRITES.get()
@@ -78,7 +78,7 @@ def unopened_write_scope(
 
 def consume_unopened_write(record: JournalRecord | FirmJournalRecord) -> None:
     """Reject direct, duplicate or copied marker appends at the public writer."""
-    if not is_unopened(record.operation, record.result):
+    if not _requires_write_grant(record):
         return
     pending = _UNOPENED_WRITES.get()
     if (
@@ -87,6 +87,12 @@ def consume_unopened_write(record: JournalRecord | FirmJournalRecord) -> None:
         or pending.grants.pop(id(record), None) is not record
     ):
         raise JournalError
+
+
+def _requires_write_grant(record: JournalRecord | FirmJournalRecord) -> bool:
+    return (isinstance(record, JournalRecord) and record.never_sent) or is_unopened(
+        record.operation, record.result
+    )
 
 
 def is_unopened(operation: str, result: CallResult | None) -> bool:
