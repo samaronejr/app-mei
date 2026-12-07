@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from typing import Final, Literal
 from uuid import UUID
@@ -43,6 +43,8 @@ class JournalRecord:
     occurred_at: datetime
     result: CallResult | None = None
     schema_version: Literal[1] = 1
+    slot_id: UUID | None = None
+    never_sent: bool = False
 
     @classmethod
     def started(cls, call: ProviderCall, ticket: Claim) -> "JournalRecord":
@@ -74,12 +76,16 @@ class JournalRecord:
 
     @property
     def path(self) -> str:
-        """Start and result have distinct, deterministic immutable object keys."""
-        suffix = "start" if self.result is None else "result"
+        """A provider result and local proof compete for the same outcome key."""
+        suffix = "result" if self.result is not None or self.never_sent else "start"
         return (
             f"provider-journal/{self.tenant_id}/{self.occurred_at:%Y/%m}/"
             f"{self.call_id}-{self.attempt_id}-{suffix}.json"
         )
+
+    def as_start(self) -> "JournalRecord":
+        """Return the exact start both kinds of outcome must cite."""
+        return replace(self, result=None, never_sent=False)
 
     def encode(self) -> bytes:
         """Serialize only this closed dataclass, never an adapter's response mapping."""
@@ -161,6 +167,11 @@ RESULT_KEYS: Final = frozenset(f.name for f in fields(CallResult)) - {"denial_ca
 
 def _encode(record: "JournalRecord | FirmJournalRecord") -> bytes:
     data = asdict(record)
+    if isinstance(record, JournalRecord):
+        if record.slot_id is None:
+            del data["slot_id"]
+        if not record.never_sent:
+            del data["never_sent"]
     if data["result"] is not None:
         del data["result"]["denial_cause"]
     return json.dumps(data, default=str, sort_keys=True).encode()
@@ -200,8 +211,9 @@ def _result(result_data: JSONValue) -> CallResult | None:
 def decode(raw: bytes, tenant_id: UUID) -> JournalRecord:
     """Parse one bounded object, rejecting extra fields and malformed identities."""
     data: JSONValue = json.loads(canonicalize_json(raw))
-    if not isinstance(data, dict) or set(data) != {
-        f.name for f in fields(JournalRecord)
+    optional = {"slot_id", "never_sent"}
+    if not isinstance(data, dict) or set(data) - optional != {
+        f.name for f in fields(JournalRecord) if f.name not in optional
     }:
         raise JournalError
 
@@ -217,6 +229,12 @@ def decode(raw: bytes, tenant_id: UUID) -> JournalRecord:
             raise JournalError
         return value
 
+    slot_id = UUID(text("slot_id")) if "slot_id" in data else None
+    never_sent = "never_sent" in data
+    if never_sent and (
+        data["never_sent"] is not True or slot_id is None or data["result"] is not None
+    ):
+        raise JournalError
     record = JournalRecord(
         tenant_id=UUID(text("tenant_id")),
         client_id=UUID(text("client_id")),
@@ -239,6 +257,8 @@ def decode(raw: bytes, tenant_id: UUID) -> JournalRecord:
         tariff_revision=text("tariff_revision"),
         occurred_at=datetime.fromisoformat(text("occurred_at")),
         result=_result(data["result"]),
+        slot_id=slot_id,
+        never_sent=never_sent,
     )
     CallRequest(
         record.operation,

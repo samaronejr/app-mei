@@ -7,7 +7,7 @@ from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.budget_pricing import BudgetDeniedError, classify
 from apps.integrations.call_contracts import CallResult, operation_for
 from apps.integrations.call_models import CallState, ProviderCall
-from apps.integrations.journal_schema import JournalRecord
+from apps.integrations.journal_schema import JournalError, JournalRecord
 
 BUCKETS = {
     "reserved": "reserved",
@@ -119,12 +119,19 @@ def release_unsent(receipt: JournalRecord) -> None:
             call_id=receipt.call_id,
             client_id=receipt.client_id,
             attempt_number=receipt.attempt_number,
-            state__in=("reserved", "uncertain"),
         )
         .first()
     )
-    if held is not None:
-        _move(held, "released")
+    if held is None:
+        return
+    if (
+        (receipt.slot_id is not None and held.pk != receipt.slot_id)
+        or held.microbrl != receipt.reserved_microbrl
+        or held.tariff_revision != receipt.tariff_revision
+        or held.state == "known"
+    ):
+        raise JournalError
+    _move(held, "released")
 
 
 def quarantine(call: ProviderCall) -> None:

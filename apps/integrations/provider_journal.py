@@ -72,7 +72,7 @@ def _save(path: str, raw: bytes) -> None:
 
 
 def append(record: JournalRecord | FirmJournalRecord) -> str:
-    """Persist one validated immutable start or result before proceeding."""
+    """Persist one validated immutable start or outcome before proceeding."""
     assert_no_transaction()
     with unopened_write_scope(record):
         consume_unopened_write(record)
@@ -81,7 +81,11 @@ def append(record: JournalRecord | FirmJournalRecord) -> str:
             if isinstance(record, FirmJournalRecord):
                 decode_firm(raw, record.tenant_id)
             else:
-                decode(raw, record.tenant_id)
+                parsed = decode(raw, record.tenant_id)
+                if parsed.never_sent:
+                    start = parsed.as_start()
+                    if decode(_bytes(start.path), start.tenant_id) != start:
+                        raise JournalError
             _save(record.path, raw)
         except (OSError, BotoCoreError, ClientError, ValueError, TypeError, KeyError):
             raise JournalError from None

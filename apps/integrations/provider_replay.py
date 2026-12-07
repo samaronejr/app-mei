@@ -14,6 +14,7 @@ from django.db import connection
 from apps.core.tasks import PlatformTask, assert_no_transaction
 from apps.core.tenancy import tenant_context
 from apps.integrations import provider_journal
+from apps.integrations.budget_settlement import release_unsent
 from apps.integrations.call_contracts import (
     CallResult,
     IntentConflictError,
@@ -51,20 +52,41 @@ REFUSALS: Final = {CallState.QUOTA, CallState.AUTHORITY, CallState.PAUSED}
 OUTCOMES: Final = {CallState.SUCCESS, CallState.FAILED, CallState.DENIED}
 
 
+def _has_outcome(record: JournalRecord | FirmJournalRecord) -> bool:
+    return record.result is not None or (
+        isinstance(record, JournalRecord) and record.never_sent
+    )
+
+
+def _client_outcome(record: JournalRecord) -> CallResult:
+    if record.never_sent:
+        return CallResult(
+            CallState.FAILED, None, "dispatch_never_sent", "nao", settled_microbrl=0
+        )
+    return record.result or CallResult(
+        CallState.UNCERTAIN, None, "journal_start_only", "desconhecido"
+    )
+
+
 def _attempts[Receipt: (JournalRecord, FirmJournalRecord)](
     records: list[Receipt],
 ) -> list[Receipt]:
     starts: dict[UUID, Receipt] = {}
     replies: dict[UUID, Receipt] = {}
     for record in records:
-        target = starts if record.result is None else replies
+        target = replies if _has_outcome(record) else starts
         if record.attempt_id in target and target[record.attempt_id] != record:
             raise JournalError
         target[record.attempt_id] = record
     if replies.keys() - starts.keys():
         raise JournalError
     for attempt_id, reply in replies.items():
-        if replace(reply, result=None) != starts[attempt_id]:
+        start = (
+            reply.as_start()
+            if isinstance(reply, JournalRecord)
+            else replace(reply, result=None)
+        )
+        if start != starts[attempt_id]:
             raise JournalError
     resolved = [replies.get(row.attempt_id, row) for row in starts.values()]
     if any(is_unopened(row.operation, row.result) for row in resolved):
@@ -89,7 +111,7 @@ def _restore_attempt(call: ProviderCall, record: JournalRecord) -> Callable[[], 
     owned before any is rewound, settled or metered, so no work row follows 240110.
     """
     if (
-        record.result is None
+        not _has_outcome(record)
         and ProviderCallAttempt.objects.filter(
             call=call, attempt_id=record.attempt_id, observation="result"
         ).exists()
@@ -106,7 +128,7 @@ def _restore_attempt(call: ProviderCall, record: JournalRecord) -> Callable[[], 
             defaults={
                 "request_digest": record.request_digest,
                 "call": call,
-                "first_start_receipt": replace(record, result=None).path,
+                "first_start_receipt": record.as_start().path,
             },
         )
         if (
@@ -114,16 +136,14 @@ def _restore_attempt(call: ProviderCall, record: JournalRecord) -> Callable[[], 
             or barrier.call_id != call.pk
         ):
             raise IntentConflictError
-    result = record.result or CallResult(
-        CallState.UNCERTAIN, None, "journal_start_only", "desconhecido"
-    )
+    result = _client_outcome(record)
     observation = ProviderCallAttempt(
         attempt_id=record.attempt_id,
         attempt_number=record.attempt_number,
         fence=record.fence,
         occurred_at=record.occurred_at,
         reserved_microbrl=record.reserved_microbrl,
-        observation="result" if record.result is not None else "uncertain",
+        observation="result" if _has_outcome(record) else "uncertain",
     )
     created = observe(call, observation, result)
     # Hooks see this attempt's liability, not the last attempt's aggregate.
@@ -141,6 +161,9 @@ def _restore_attempt(call: ProviderCall, record: JournalRecord) -> Callable[[], 
         own_recorded_denial(attempt_call, result, record.occurred_at)
 
     def settle() -> int:
+        if record.never_sent:
+            release_unsent(record)
+            return int(created)
         if unopened:
             rewind_unopened(call, record)
         elif created:
@@ -206,12 +229,13 @@ def _restore(records: list[JournalRecord]) -> int:
             raise JournalError
         settles.append(_restore_attempt(call, record))
     latest = attempts[-1]
-    resolving = (
-        call.state == CallState.UNCERTAIN
-        and call.fence == latest.fence
+    same_start = (
+        call.fence == latest.fence
         and call.attempts == latest.attempt_number
         and call.lease_owner == call.x_request_tag == latest.attempt_id
-        and latest.result is not None
+    )
+    resolving = (
+        call.state == CallState.UNCERTAIN and same_start and _has_outcome(latest)
     )
     count = sum(settle() for settle in settles)
     # Human decisions, later DB attempts and finished outcomes outlive older receipts.
@@ -222,14 +246,18 @@ def _restore(records: list[JournalRecord]) -> int:
             call.attempts == latest.attempt_number and call.state in REFUSALS | OUTCOMES
         )
         or (
+            latest.never_sent
+            and call.attempts == latest.attempt_number
+            and call.fence >= latest.fence
+            and not same_start
+        )
+        or (
             call.fence > latest.fence
             and any(is_unopened(row.operation, row.result) for row in attempts)
         )
     ):
         return count
-    result = latest.result or CallResult(
-        CallState.UNCERTAIN, None, "journal_start_only", "desconhecido"
-    )
+    result = _client_outcome(latest)
     call.attempts = latest.attempt_number
     call.fence = max(call.fence, latest.fence)
     call.execution_epoch = latest.execution_epoch
@@ -238,7 +266,7 @@ def _restore(records: list[JournalRecord]) -> int:
     call.reserved_microbrl = latest.reserved_microbrl
     call.tariff_revision = latest.tariff_revision
     call.dispatch_started_at = latest.occurred_at
-    call.finalized_at = latest.occurred_at if latest.result is not None else None
+    call.finalized_at = latest.occurred_at if _has_outcome(latest) else None
     # A scheduled read retry is intentionally quarantined after restore, too:
     # no replay may itself authorize a new paid transmission.
     call.state = (
