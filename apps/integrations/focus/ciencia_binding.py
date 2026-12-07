@@ -6,6 +6,7 @@ import json
 from hashlib import sha256
 from typing import TYPE_CHECKING, cast
 
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
 from apps.core.flags import tenant_row_has
@@ -13,6 +14,7 @@ from apps.cycles.effects.build import BuildError, FiscalBinding
 from apps.cycles.effects.manifest import canonicalize
 from apps.integrations.authority import authority_for
 from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.focus.adapter import request_digest
 from apps.integrations.models import ClientProviderLink, ProviderConnection
 from apps.integrations.transport_types import ProviderRequest
@@ -151,3 +153,27 @@ def queue_batch(proposal: ActionProposal) -> None:
                 "billing_class": "incluido_no_plano",
             },
         )
+
+
+def statuses(proposal: ActionProposal) -> dict[str, str]:
+    """Read the exact writes and their attributable verification in one query."""
+    # A definitive POST can open the duty before the confirming GET comes back.
+    verified = CienciaRecord.objects.filter(
+        call_id=OuterRef("pk"), verified_at__isnull=False
+    )
+    result: dict[str, str] = {}
+    for chave, state, has_verified_read in (
+        ProviderCall.objects.filter(proposal=proposal, operation="FC-CIE")
+        .annotate(has_verified_read=Exists(verified))
+        .values_list(
+            "fiscal_revision__document__document_key", "state", "has_verified_read"
+        )
+    ):
+        if has_verified_read:
+            label = "Ciência registrada"
+        elif state in {CallState.SUCCESS, CallState.RECONCILED}:
+            label = "Aguardando confirmação por consulta"
+        else:
+            label = CallState(state).label
+        result[chave] = label
+    return result
