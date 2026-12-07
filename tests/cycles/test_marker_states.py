@@ -23,7 +23,7 @@ from uuid import uuid4
 
 import pytest
 from django.core import mail
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.exceptions import PermissionDenied
 from django.db import connection
 from django.http import Http404
 from django.test.utils import CaptureQueriesContext
@@ -63,6 +63,7 @@ from apps.cycles.models import (
 )
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.services.approvals import (
+    DecisionResult,
     _intent,
     approve,
     cancel,
@@ -99,6 +100,7 @@ from tests.cycles.test_execution_marker_kind import (
     marker,
     wrong_kind,
 )
+from tests.integrations.ciencia_fixtures import ciencia_world, outcome
 from tests.integrations.ciencia_storage_rows import (
     RowShape,
     fiscal_proposal,
@@ -124,7 +126,6 @@ if TYPE_CHECKING:
     from tests.integrations.ciencia_storage_rows import StorageWorld
 
 pytestmark = pytest.mark.django_db(transaction=True)
-REFUSAL = "fiscal_manifestation_unavailable"
 
 
 def part_api(module: str, name: str) -> Any:  # noqa: ANN401 - whatever the part adds
@@ -1104,8 +1105,6 @@ CROSSED = {
     "notice-as-publication": "effect_kind_mismatch",
     # Revalidating this proposal would invalidate it: the operation check comes first.
     "stale-notice-as-publication": "effect_kind_mismatch",
-    # 22-06a: a recognized kind with no effect yet is its own pre-start code.
-    "fiscal-proposal": "effect_unavailable",
     "malformed-proposal": "proposal_integrity",
     "mixed-history": "execution_conflict",
 }
@@ -1115,8 +1114,6 @@ def _crossed(
     case: str, setup: ApprovalGraph, first: ActionProposal
 ) -> tuple[dict[str, object], ActionProposal]:
     graph = setup.graph
-    if case == "fiscal-proposal":
-        return {"proposal_id": stored_row(graph, setup.cycle, RowShape()).pk}, first
     if case == "malformed-proposal":
         broken = stored_row(
             graph,
@@ -1138,67 +1135,12 @@ def _crossed(
 
 @pytest.mark.parametrize("case", list(CROSSED))
 def test_a_crossed_or_broken_claim_is_cancelled_before_start_and_the_next_is_sent(
-    settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch, case: str
+    settings: SettingsWrapper, case: str
 ) -> None:
-    if case == "fiscal-proposal":
-        monkeypatch.delitem(
-            build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
-        )
     dispatched = _dispatch_bad_then_good(
         settings, f"crossed-{case}", lambda setup, first: _crossed(case, setup, first)
     )
     _refused_then_identified(dispatched, CROSSED[case])
-
-
-# 22-06a. A stored fiscal proposal: the reopening neither invalidates nor skips it as a
-# pending sibling, and authorization still comes before its kind is disclosed.
-
-
-def test_a_reopening_with_a_pending_fiscal_sibling_attempts_no_write(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delitem(
-        build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
-    )
-    setup, reviewer, decided, cycle = _reopening("fiscal-sibling-no-dml")
-    sibling = stored_row(setup.graph, cycle, RowShape())
-    tenant = cycle.tenant_id
-    before = _state(tenant, sibling)
-    outcome, statements = _attempt(
-        tenant,
-        lambda: execute(reviewer, decided.pk, expected_version=decided.version),
-    )
-    assert isinstance(outcome, ValidationError), outcome
-    assert outcome.code == REFUSAL
-    _no_dml(statements)
-    assert _state(tenant, sibling) == before
-    with tenant_context(tenant):
-        after = ServiceCycle.objects.get(pk=cycle.pk)
-    assert (after.state, after.amendment, after.version) == (
-        cycle.state,
-        cycle.amendment,
-        cycle.version,
-    )
-
-
-def test_the_reopening_keeps_its_own_sibling_check(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A direct domain call past the executor still meets _reopen's own refusal."""
-    monkeypatch.delitem(
-        build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
-    )
-    setup, reviewer, decided, cycle = _reopening("fiscal-sibling-defensive")
-    stored_row(setup.graph, cycle, RowShape())
-    marker(decided)
-    outcome, _statements = _attempt(
-        cycle.tenant_id, _consume(reviewer, "apply", decided)
-    )
-    assert isinstance(outcome, ValidationError), outcome
-    assert outcome.code == REFUSAL
-    with tenant_context(cycle.tenant_id):
-        after = ServiceCycle.objects.get(pk=cycle.pk)
-    assert (after.state, after.amendment) == (cycle.state, cycle.amendment)
 
 
 # The five human commands and an assigned non-reviser, shared with
@@ -1256,20 +1198,19 @@ def test_an_unassigned_actor_cannot_tell_a_stored_row_from_a_missing_one(
 
 
 def test_the_system_path_skips_the_portfolio_check(
-    world: StorageWorld, monkeypatch: pytest.MonkeyPatch
+    settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The trusted dispatcher reads as no one; an unassigned initiator is moot."""
-    monkeypatch.delitem(
-        build.FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
-    )
-    row = fiscal_proposal(world)
+    world = ciencia_world(settings, tmp_path, monkeypatch, received=1)
+    row = world.proposal()
     graph = world.graph
     with tenant_context(world.tenant_id):
         ClientAssignment.objects.filter(client=graph.client, user=graph.staff).delete()
-    outcome, statements = _attempt(world.tenant_id, lambda: revalidate(None, row.pk))
-    assert isinstance(outcome, ValidationError), outcome
-    assert outcome.code == REFUSAL
-    _no_dml(statements)
+    with tenant_context(world.tenant_id):
+        result = outcome(lambda: revalidate(None, row.pk))
+    assert isinstance(result, DecisionResult), result
+    assert (result.proposal.pk, result.proposal.digest) == (row.pk, row.digest)
+    assert world.provider_rows() == (0, 0, 0)
 
 
 def test_a_revision_by_someone_who_may_not_revise_learns_nothing(

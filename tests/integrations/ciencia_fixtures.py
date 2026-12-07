@@ -136,16 +136,11 @@ def manifestation_kind() -> ActionKind:
 
 
 def register_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Register the Focus effect for this one test; monkeypatch restores the registry.
+    """Pin the real Focus effect for this test; monkeypatch restores the registry."""
+    from apps.cycles.effects.build import FISCAL_EFFECTS  # noqa: PLC0415
+    from apps.integrations.focus import ciencia_binding  # noqa: PLC0415
 
-    Production registers it only at 22-14. Resolved at call time, so a parent without
-    the registry registers nothing and its propose refuses on its own contract.
-    """
-    if hasattr(import_module("apps.cycles.effects.build"), "FISCAL_EFFECTS"):
-        from apps.cycles.effects.build import FISCAL_EFFECTS  # noqa: PLC0415
-        from apps.integrations.focus import ciencia_binding  # noqa: PLC0415
-
-        monkeypatch.setitem(FISCAL_EFFECTS, manifestation_kind(), ciencia_binding)
+    monkeypatch.setitem(FISCAL_EFFECTS, manifestation_kind(), ciencia_binding)
 
 
 def install_ciencia(monkeypatch: pytest.MonkeyPatch) -> None:

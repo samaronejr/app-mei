@@ -14,7 +14,7 @@ from apps.accounts.models import User
 from apps.cycles.completion_checks import completion_items, require_open_completion
 from apps.cycles.completion_records import CompletionGeneration, CompletionJustification
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
-from apps.cycles.effects.manifest import ActionKind, kind_unavailable
+from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.effects.markers import MarkerState, proves, with_marker_state
 from apps.cycles.effects.stored import INTEGRITY_MESSAGE, KNOWN_KINDS, stored_input
 from apps.cycles.errors import IllegalTransition, ProposalIntegrityError
@@ -238,15 +238,11 @@ def refuse_unavailable_siblings(cycle: ServiceCycle, *, exclude: UUID) -> None:
     """Read-only: a pending sibling with no registered effect stops the reopening.
 
     An unknown kind has no registered effect, so the reopening may neither invalidate
-    it as a legacy sibling nor skip it: an integrity refusal, before any write. Nor a
-    kind with no effect yet (AXRM-022-SCAFFOLD: fiscal), refused as unavailable first.
+    it as a legacy sibling nor skip it: an integrity refusal, before any write.
     """
     kinds = set(
         _pending(cycle).exclude(pk=exclude).values_list("action_kind", flat=True)
     )
-    if any(kind_unavailable(kind) for kind in kinds):
-        msg = "Há uma ciência da operação pendente; a emenda não pode alterá-la ainda."
-        raise ValidationError(msg, code="fiscal_manifestation_unavailable")
     if not kinds <= KNOWN_KINDS:
         raise ProposalIntegrityError(INTEGRITY_MESSAGE)
 

@@ -47,7 +47,7 @@ from apps.cycles.effects.invalidation import (
 )
 from apps.cycles.effects.manifest import ActionKind, EffectManifestV1
 from apps.cycles.effects.markers import MarkerState, Receipt, marker_state
-from apps.cycles.effects.stored import refuse_unavailable, stored_input
+from apps.cycles.effects.stored import stored_input
 from apps.cycles.errors import IllegalTransition, MarkerConflict, VersionConflict
 from apps.cycles.models import (
     ActionProposal,
@@ -577,7 +577,6 @@ def propose(
 ) -> ActionProposal:
     """Freeze selected effects; revision is a new row under one natural intent."""
     spec = draft.inputs
-    refuse_unavailable(spec.action_kind)
     expires_at, not_before = draft.expires_at, draft.not_before
     spec.validate()
     scope = _lock_scope(actor, _cycle(cycle_id), {actor.pk} | _recipient_users(spec))
@@ -608,8 +607,6 @@ def propose(
             scope.authorities[actor.pk]
         ):
             raise PermissionDenied
-        # Then its kind, before any other diagnostic: such a row is never superseded.
-        refuse_unavailable(previous.action_kind)
         if draft.previous_id != previous.pk or draft.previous_version is None:
             msg = "Revise a proposta existente antes de criar outra versão."
             raise VersionConflict(msg)
