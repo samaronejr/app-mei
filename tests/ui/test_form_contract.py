@@ -25,6 +25,11 @@ It passes on the day it is written, because all five POST forms currently carry 
 That is what a regression guard looks like before the regression; the red in this file
 comes from the three legs above it.
 
+The fifth leg is what the fourth cannot see: a `{% csrf_token %}` that is written but
+renders empty. `{% include ... only %}` starts a fresh context, which drops what the
+context processors put there, `csrf_token` included. A POST form reached through such
+an include passes the scan and is refused with 403 on every click.
+
 Every scan enters through a helper that refuses to hand back an empty set. A glob that
 matches nothing satisfies `assert not offenders` without ever reading a file, which is
 the quietest way for a guard like this to stop working.
@@ -39,7 +44,10 @@ from typing import TYPE_CHECKING, Final
 import pytest
 from allauth.account.models import EmailAddress
 from django.conf import settings
-from django.test import Client
+from django.http import HttpRequest, HttpResponse
+from django.middleware.csrf import CsrfViewMiddleware
+from django.template import engines
+from django.test import Client, RequestFactory
 from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
 
@@ -49,9 +57,9 @@ if TYPE_CHECKING:  # stubs-only: this type does not exist at runtime
 from apps.accounts.models import User
 from apps.audit.models import DataSubjectRelationship, DataSubjectRequestType
 from apps.tenants.models import Invite, Membership, Tenant, TenantRole
-from tests.support import enrol_totp
+from tests.support import enrol_totp, rendered_post_form
 from tests.ui.factories import PASSWORD
-from tests.ui.templates_scan import loaded_templates
+from tests.ui.templates_scan import loaded_templates, template_files
 
 # Only the three behavioural legs need a database. The two source scans are marked
 # individually rather than through a module-level `pytestmark`, so a template guard
@@ -734,3 +742,139 @@ def test_every_post_form_carries_a_csrf_token() -> None:
     # Then each one is armed. This covers templates later waves add, not only the four
     # form pages above, because the next unarmed form is the one nobody is looking at.
     assert not offenders, f"POST forms with no CSRF token: {offenders}"
+
+
+# ------------------------------------------------ (e) tokens inside isolated includes
+
+# The shared table every list page includes with `only`. Its rows are the callers'
+# templates, and several of them are POST forms.
+TABLE: Final = "partials/ui/table.html"
+
+# Partials that re-derive the request's token for what they render, proven by the
+# rendered leg below rather than taken on trust.
+RESTORES_TOKEN: Final = frozenset({TABLE})
+
+INCLUDE: Final = re.compile(r"\{%-?\s*include\s+(.+?)\s*-?%\}", re.DOTALL)
+ARGUMENT: Final = re.compile(r"""(\w+)=("[^"]*"|'[^']*'|\S+)""")
+ISOLATED: Final = re.compile(r"\bonly$")
+
+
+def test_a_post_form_in_an_isolated_table_row_renders_a_token_the_request_accepts(
+    settings: SettingsWrapper,
+) -> None:
+    """The table, included as its callers include it, arms a row's POST form.
+
+    Rendered from a real request, with a row that is a POST form, then the token it
+    rendered is posted back through `CsrfViewMiddleware`. A token that is empty, or
+    one the request did not issue, is the 403 a person meets on the click.
+    """
+    settings.CSRF_FAILURE_VIEW = "django.views.csrf.csrf_failure"
+    engine = engines["django"]
+    page = engine.from_string(
+        '{% include "partials/ui/table.html" with caption="Ações" columns=columns '
+        "rows=rows row_template=row only %}"
+    )
+    row = engine.from_string(
+        '<tr><td><form method="post">{% csrf_token %}'
+        '<button type="submit">Agir</button></form></td></tr>'
+    )
+    factory = RequestFactory()
+    shown = factory.get("/")
+    html = page.render(
+        {"columns": [{"label": "Ação"}], "rows": [1], "row": row}, request=shown
+    )
+
+    token = rendered_post_form(html, "Agir").fields.get("csrfmiddlewaretoken", "")
+    assert token, (
+        f"a POST form in a row of `{TABLE}` included with `only` rendered no token, "
+        f"so every click on it is refused with 403: {html}"
+    )
+    clicked = factory.post("/", {"csrfmiddlewaretoken": token})
+    # The secret the render issued, carried back as the browser's cookie. A token
+    # the request never issued leaves none, and the middleware refuses the click.
+    clicked.COOKIES[settings.CSRF_COOKIE_NAME] = shown.META.get("CSRF_COOKIE", "")
+
+    def view(_request: HttpRequest) -> HttpResponse:
+        return HttpResponse()
+
+    refused = CsrfViewMiddleware(view).process_view(clicked, view, (), {})
+    assert refused is None, (
+        f"the token the row rendered ({token!r}) is refused for the request that "
+        f"rendered it: {refused.status_code if refused else ''}"
+    )
+
+
+def _template_names() -> dict[str, str]:
+    """Every loader-reachable template by the name an include resolves, comments cut.
+
+    A comment is replaced by its own newlines, so a reported line is the file's line.
+    """
+    found: dict[str, str] = {}
+    for path in template_files():
+        parts = path.parts
+        root = len(parts) - 1 - parts[::-1].index("templates")
+        name = "/".join(parts[root + 1 :])
+        text = path.read_text(encoding="utf-8")
+        found.setdefault(
+            name, COMMENTED.sub(lambda cut: "\n" * cut.group(0).count("\n"), text)
+        )
+    assert TABLE in found, f"`{TABLE}` was not discovered, so this scan reads nothing"
+    return found
+
+
+def _may_post(
+    sources: dict[str, str], name: str, bound: dict[str, str], seen: set[str]
+) -> bool:
+    """Whether rendering `name` can reach a POST form.
+
+    An include whose template is a variable the caller did not bind to a literal is a
+    template chosen at run time, so it is counted as one that may post.
+    """
+    if name in seen:
+        return False
+    seen.add(name)
+    text = sources.get(name, "")
+    if POST_FORM.search(text):
+        return True
+    for tag in INCLUDE.finditer(text):
+        target = tag.group(1).split()[0]
+        literal = target[1:-1] if target[0] in "\"'" else bound.get(target)
+        if literal is None or _may_post(sources, literal, {}, seen):
+            return True
+    return False
+
+
+def test_every_isolated_include_reaching_a_post_form_restores_its_token() -> None:
+    """A POST form behind `only` needs the token passed in, or re-derived inside."""
+    sources = _template_names()
+    sites: list[tuple[str, str, dict[str, str]]] = []
+    for name, text in sources.items():
+        for tag in INCLUDE.finditer(text):
+            body = tag.group(1)
+            if not ISOLATED.search(body):
+                continue
+            target = body.split()[0].strip("\"'")
+            arguments = dict(ARGUMENT.findall(body))
+            bound = {
+                key: value[1:-1]
+                for key, value in arguments.items()
+                if value[0] in "\"'"
+            }
+            if _may_post(sources, target, bound, set()):
+                line = text.count("\n", 0, tag.start()) + 1
+                sites.append((f"{name}:{line}", target, arguments))
+
+    assert any(target == TABLE for _, target, _ in sites), (
+        f"no `only` include of `{TABLE}` reaches a POST form, so this scan covers "
+        f"nothing it was written for: {sites}"
+    )
+    offenders = [
+        f"{where} includes {target} with `only`"
+        for where, target, arguments in sites
+        if target not in RESTORES_TOKEN and "csrf_token" not in arguments
+    ]
+    assert not offenders, (
+        f"POST forms reached through `only` with no token in their context: "
+        f"{offenders}; pass `csrf_token=csrf_token`, or re-derive it inside the "
+        f"partial as `{TABLE}` does"
+    )

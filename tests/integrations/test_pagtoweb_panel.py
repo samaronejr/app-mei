@@ -10,11 +10,13 @@ from django.db import connection
 from django.db.migrations.exceptions import IrreversibleError
 from django.db.migrations.executor import MigrationExecutor
 from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
 from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.audit.models import Event
 from apps.clients.models import ClientCompany
+from apps.core.templatetags.ptbr import competencia
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import Exception as CycleException
 from apps.integrations.models import ClientProviderLink, ProviderConnection
@@ -25,6 +27,7 @@ from apps.tenants.models import Tenant
 from tests.cycles.cycle_fixtures import PERIOD
 from tests.integrations.test_migration_rollback import _as_migrator
 from tests.portal.request_fixtures import PortalSetup, portal_setup
+from tests.support import submit_rendered_form
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -260,6 +263,50 @@ def test_a_receipt_click_queues_the_task_for_that_payment(setup: PortalSetup) ->
     delay.assert_called_once_with(
         str(setup.graph.tenant.pk), str(payment.pk), str(setup.graph.actor.pk)
     )
+
+
+def test_the_rendered_receipt_form_is_accepted_with_csrf_enforced(
+    setup: PortalSetup,
+) -> None:
+    """The row form sits inside the table's `only` include: post it as it rendered."""
+    _results(setup)
+    client = setup.graph.client
+    with tenant_context(setup.graph.tenant.pk):
+        payment = FederalPayment.objects.get(tipo="DAS")
+    receipt = reverse("client-federal-payment-receipt", args=[client.pk, payment.pk])
+    with mock.patch(
+        "apps.integrations.serpro.tasks.emit_payment_receipt_task.delay"
+    ) as delay:
+        form, response = submit_rendered_form(
+            setup.firm(enforce_csrf=True),
+            _section_url(setup),
+            "Emitir comprovante",
+            action=receipt,
+        )
+    assert response.status_code == 302, (
+        f"Emitir comprovante answered {response.status_code}; the row rendered "
+        f"csrfmiddlewaretoken={form.fields.get('csrfmiddlewaretoken')!r}"
+    )
+    delay.assert_called_once_with(
+        str(setup.graph.tenant.pk), str(payment.pk), str(setup.graph.actor.pk)
+    )
+
+
+def test_control_the_consult_form_outside_the_table_is_accepted_with_csrf_enforced(
+    setup: PortalSetup,
+) -> None:
+    """The same click through the same session, on the panel's own form."""
+    with mock.patch(
+        "apps.integrations.serpro.tasks.run_payment_query_task.delay"
+    ) as delay:
+        form, response = submit_rendered_form(
+            setup.firm(enforce_csrf=True),
+            _section_url(setup),
+            f"Consultar pagamentos desde {competencia(PERIOD)}",
+        )
+    assert form.fields["csrfmiddlewaretoken"]
+    assert response.status_code == 302
+    delay.assert_called_once()
 
 
 def _foreign_payment(tenant: Tenant, client: ClientCompany) -> FederalPayment:
