@@ -49,7 +49,7 @@ from django.middleware.csrf import CsrfViewMiddleware
 from django.template import engines
 from django.test import Client, RequestFactory
 from django.urls import reverse
-from pytest_django.fixtures import SettingsWrapper
+from pytest_django.fixtures import Settings
 
 if TYPE_CHECKING:  # stubs-only: this type does not exist at runtime
     from django.test.client import _MonkeyPatchedWSGIResponse
@@ -137,7 +137,7 @@ INVITED: Final = "novo@contrato.example"
 
 
 @pytest.fixture(autouse=True)
-def _hosts(settings: SettingsWrapper) -> None:
+def _hosts(settings: Settings) -> None:
     """Serve the platform host, which is where all three posted pages live."""
     settings.ALLOWED_HOSTS = ["testserver"]
 
@@ -760,7 +760,7 @@ ISOLATED: Final = re.compile(r"\bonly$")
 
 
 def test_a_post_form_in_an_isolated_table_row_renders_a_token_the_request_accepts(
-    settings: SettingsWrapper,
+    settings: Settings,
 ) -> None:
     """The table, included as its callers include it, arms a row's POST form.
 
