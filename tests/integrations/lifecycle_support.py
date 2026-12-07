@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Final
 
@@ -102,6 +102,7 @@ class Snapshot:
     owned: frozenset[str]
     referenced: bool
     ticket: Claim | FirmClaim | None = None
+    wire_observed: bool = False
     outcome: tuple[object, ...] = ()
     queued: tuple[Queued, ...] = ()
 
@@ -336,8 +337,36 @@ def _i3(
         )
         if changed and not (released or reopened or resolved or rewound or live_rewind):
             faults.append(f"I3 {where}: finished call {pk} rewrote {sorted(changed)}")
-        if not (resolved or live_rewind) and slots[0] != slots[1]:
+        if (
+            not (resolved or live_rewind)
+            and slots[0] != slots[1]
+            and not (not changed and _live_release(before, old, slots))
+        ):
             faults.append(f"I3 {where}: finished call {pk} changed its slots")
+
+
+def _live_release(before: Snapshot, row: Row, slots: list[list[Row]]) -> bool:
+    """U5 admits just the previously issued attempt's release, not a rewind."""
+    ticket = before.ticket
+    if (
+        before.kind != "u5"
+        or ticket is None
+        or before.wire_observed
+        or (ticket.call_id, ticket.owner, ticket.fence, ticket.execution_epoch)
+        != (row["id"], row["lease_owner"], row["fence"], row["execution_epoch"])
+    ):
+        return False
+    eligible = [
+        slot
+        for slot in slots[0]
+        if slot["attempt_number"] == row["attempts"]
+        and slot["state"] in {"reserved", "uncertain"}
+    ]
+    if len(eligible) != 1:
+        return False
+    [slot] = eligible
+    returned = {**slot, "state": "released", "version": slot["version"] + 1}
+    return slots[1] == [returned if old is slot else old for old in slots[0]]
 
 
 def _live_rewind(
@@ -429,13 +458,17 @@ def assert_call_invariants(  # noqa: PLR0913 - the trace, then one argument per 
     bound = next((snap.target for snap in trace if snap.target is not None), None)
     intents: dict[UUID, Queued] = {}
     sent: list[int] = []
+    wire_tickets = [s.ticket for s in trace if s.kind == "send"]
     for index, snap in enumerate(trace):
         where = f"{snap.kind} {snap.label} #{index}"
         _i2(snap, where, faults)
         _i4(snap, intents, where, faults)
         if index and snap.kind != "backup":
             step = next((s.label for s in trace[index:] if s.kind == "pass"), "")
-            _i3(trace[index - 1], snap, where, faults, step in resolvers)
+            before = trace[index - 1]
+            if before.kind == "u5" and before.ticket in wire_tickets:
+                before = replace(before, wire_observed=True)
+            _i3(before, snap, where, faults, step in resolvers)
         if snap.kind == "send":
             attempt = _i1(snap, where, faults)
             if snap.ticket is not None and snap.ticket.call_id == bound:
