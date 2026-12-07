@@ -105,5 +105,6 @@ class IntegrationsConfig(AppConfig):
             "apps.integrations.focus.qualification",
             "apps.integrations.focus.tasks",
             "apps.integrations.focus.capture_qualification",
+            "apps.integrations.focus.ciencia_qualification",
         ):
             importlib.import_module(module)
