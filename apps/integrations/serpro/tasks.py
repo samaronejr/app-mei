@@ -9,12 +9,14 @@ from django.utils import timezone
 from django.utils.timezone import now as wall_clock
 
 from apps.core.tasks import PhasedTenantTask, PlatformTask
+from apps.core.tenancy import tenant_context
 from apps.integrations.serpro import sweeps
 from apps.integrations.serpro.models import ACTIVE_QUERY_STATES
 from apps.integrations.serpro.pagtoweb import PaymentRange
 from apps.integrations.serpro.payments import (
     emit_payment_receipt,
     purge_kept_pages,
+    recorded_payment_queries,
     run_payment_query,
 )
 
@@ -49,13 +51,17 @@ def run_payment_query_task(tenant_id: str, query_id: str) -> str:
 
 @shared_task(base=PlatformTask, bind=True)
 def purge_payment_pages(self: PlatformTask) -> int:
-    """Daily retention for kept PAGTOWEB pages, one firm at a time.
+    """Recover recorded PAGTOWEB outcomes, then apply daily page retention.
 
     Inactive firms are visited too: retention does not wait for a firm to return.
     """
-    return sum(
-        purge_kept_pages() for _tenant in self.each_tenant(include_inactive=True)
-    )
+    deleted = 0
+    for tenant_id in self.tenant_ids(include_inactive=True):
+        for query_id in recorded_payment_queries(tenant_id):
+            run_payment_query(tenant_id, query_id, recorded_only=True)
+        with tenant_context(tenant_id):
+            deleted += purge_kept_pages()
+    return deleted
 
 
 @shared_task(base=PhasedTenantTask)
