@@ -23,6 +23,7 @@ from apps.integrations.focus import ciencia
 from apps.integrations.focus.adapter import secret_variable
 from apps.integrations.focus.ciencia_work import FOLLOW_UP
 from apps.integrations.focus.qualification import SYNTHETIC_CNPJ
+from apps.integrations.serpro.qualification import SCENARIOS
 from apps.integrations.transport import ORIGINS
 from apps.tenants.models import Tenant
 from tests.fakes.focus import FakeFocus
@@ -309,6 +310,7 @@ def test_homologacao_command_emits_verified_panel_receipt(
         assert (output.getvalue(), _receipt_paths(tmp_path)) == ("", [])
         assert not Tenant.objects.filter(slug__startswith="pq-focus-").exists()
     assert refusal is None, f"homologacao command refused without receipt: {refusal!r}"
+    assert SCENARIOS["focus", "ciencia"].environments == {"fake", "homologacao"}
     target = f"{COLLECTION}/{SELECTED}"
     assert [
         (r.method, urlsplit(r.path).path, parse_qs(urlsplit(r.path).query), r.body)
@@ -381,6 +383,8 @@ def test_homologacao_command_emits_verified_panel_receipt(
         pytest.param("CIENCIA_CHAVE", KEY[:-1], id="short-key"),
         pytest.param("CIENCIA_CHAVE", "é" + KEY[1:], id="nonascii-key"),
         pytest.param("CIENCIA_CHAVE", "-" + KEY[1:], id="punctuated-key"),
+        pytest.param("COMPANY_REF", None, id="unset-company"),
+        pytest.param("CIENCIA_CHAVE", None, id="unset-key"),
     ],
 )
 def test_homologacao_refuses_bad_input_before_world_or_wire(
@@ -392,11 +396,13 @@ def test_homologacao_refuses_bad_input_before_world_or_wire(
 ) -> None:
     panel, peer, _ = homologacao
     code = "evidencia_local_de_status_da_empresa_ausente_ou_invalida"
-    if field.isupper():
-        monkeypatch.setenv(f"FOCUS_QUALIFICATION_{field}", str(value))
+    selection_input = field.isupper()
+    if selection_input:
         code = "nota_exata_de_qualificacao_ausente"
-    elif value is None:
-        monkeypatch.delenv(PANEL)
+    if value is None:
+        monkeypatch.delenv(f"FOCUS_QUALIFICATION_{field}" if selection_input else PANEL)
+    elif selection_input:
+        monkeypatch.setenv(f"FOCUS_QUALIFICATION_{field}", str(value))
     elif field == "raw":
         raw = str(value)
         monkeypatch.setenv(PANEL, raw + json.dumps(panel) if raw.isspace() else raw)
@@ -408,3 +414,12 @@ def test_homologacao_refuses_bad_input_before_world_or_wire(
     assert (peer.requests, Tenant.objects.count()) == ([], tenants)
     assert refusal == ("CommandError", code)
     assert (output.getvalue(), _receipt_paths(tmp_path)) == ("", [])
+
+
+def test_ciencia_scenario_refuses_production_before_creating_a_world(
+    homologacao: tuple[dict[str, str], FakeFocus, Mock],
+) -> None:
+    tenants = Tenant.objects.count()
+    with pytest.raises(ValueError, match=r"^ambiente_de_qualificacao_nao_permitido$"):
+        SCENARIOS["focus", "ciencia"].run("producao")
+    assert (homologacao[1].requests, Tenant.objects.count()) == ([], tenants)
