@@ -1,11 +1,12 @@
-"""Qualify one exact-approved received NF-e on fake loopback only."""
+"""Qualify one exact-approved received NF-e on fake or homologation."""
 
 from __future__ import annotations
 
 import json
+import os
 import threading
-from contextlib import contextmanager
-from datetime import timedelta
+from contextlib import contextmanager, nullcontext
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from time import monotonic
@@ -30,6 +31,7 @@ from apps.clients.models import (
     TaxProfile,
 )
 from apps.core.tenancy import tenant_context
+from apps.cycles.effects.build import NFE_KEY_LENGTH
 from apps.cycles.effects.executors import execute
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
@@ -38,8 +40,10 @@ from apps.cycles.packs import install_system_packs
 from apps.cycles.scanning import FakeScanner
 from apps.cycles.services.approvals import approve, propose
 from apps.cycles.services.cycle import open_cycle
+from apps.integrations.authority import EXPIRY_WINDOW_DAYS
 from apps.integrations.call_models import CallState
 from apps.integrations.ciencia_models import CienciaRecord
+from apps.integrations.focus.adapter import _normalized_cnpj
 from apps.integrations.focus.capture import ensure_stream, synchronize
 from apps.integrations.focus.ciencia import process_batch
 from apps.integrations.focus.ciencia_work import FOLLOW_UP
@@ -60,6 +64,7 @@ if TYPE_CHECKING:
 
 SYNTHETIC_KEY = "33" + "0" * 42
 COLLECTION = "/v2/nfes_recebidas"
+PANEL_INPUT_LIMIT, PANEL_REFERENCE_LIMIT, PANEL_FIELD_COUNT = 4096, 128, 5
 
 
 def _fake_handler(cnpj: str) -> type[BaseHTTPRequestHandler]:
@@ -139,7 +144,36 @@ def _fake_origin(cnpj: str) -> Iterator[str]:
             thread.join()
 
 
-def _setup(tenant: Tenant, link: ClientProviderLink) -> tuple[User, User]:
+def _panel_status(cnpj: str) -> tuple[tuple[date, date], str, str]:
+    message = "evidencia_local_de_status_da_empresa_ausente_ou_invalida"
+    raw = os.environ.get("FOCUS_QUALIFICATION_COMPANY_STATUS", "")
+    if len(raw) > PANEL_INPUT_LIMIT:
+        raise CommandError(message)
+    try:
+        status = json.loads(raw)
+        start = date.fromisoformat(status["valid_from"])
+        end = date.fromisoformat(status["valid_to"])
+        observed = datetime.fromisoformat(status["observed_at"])
+        reported, reference = status["certificate_cnpj"], status["source_ref"]
+        source = reference.encode()
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+        raise CommandError(message) from None
+    if (
+        len(status) != PANEL_FIELD_COUNT
+        or reported != cnpj
+        or not start <= timezone.localdate() <= end
+        or timezone.is_naive(observed)
+        or observed > timezone.now()
+        or not reference.strip()
+        or len(reference) > PANEL_REFERENCE_LIMIT
+    ):
+        raise CommandError(message)
+    return (start, end), observed.isoformat(), sha256(source).hexdigest()
+
+
+def _setup(
+    tenant: Tenant, link: ClientProviderLink, dates: tuple[date, date] | None
+) -> tuple[User, User]:
     owner = (
         # PLATFORM_QUERY_OK: the one fresh synthetic firm's qualification owner.
         Membership.objects.select_related("user")
@@ -156,12 +190,14 @@ def _setup(tenant: Tenant, link: ClientProviderLink) -> tuple[User, User]:
         client = link.client
         ClientCompany.objects.filter(pk=client.pk).update(status=ClientStatus.ACTIVE)
         ClientAssignment.objects.create(tenant=tenant, client=client, user=initiator)
-        link.status = link.credential_state = "ativa"
+        start, end = dates or (today, today + timedelta(days=365))
+        link.status = "ativa"
+        expiring = (end - today).days <= EXPIRY_WINDOW_DAYS
+        link.credential_state = "vencendo" if expiring else "ativa"
         link.streams = ["nfe_recebidas"]
         link.capture_start_month = today.replace(day=1)
-        link.certificate_cnpj = SYNTHETIC_CNPJ
-        link.certificate_valid_from = today
-        link.certificate_valid_to = today + timedelta(days=365)
+        link.certificate_cnpj = client.cnpj
+        link.certificate_valid_from, link.certificate_valid_to = start, end
         link.save()
         raw = b"%PDF-1.4\n% Synthetic qualification only; no legal effect\n%%EOF\n"
         key = default_storage.save(
@@ -305,31 +341,38 @@ def _receipt(
     )
 
 
-def _case(origin: str) -> QualificationEvidence:
-    # Keep the fake's capture lock and quota distinct from other qualification runs.
-    world = _synthetic_world("fake", str(uuid4().int % 10**14), SYNTHETIC_CNPJ)
+def _case(
+    origin: str,
+    company: str,
+    cnpj: str,
+    chave: str,
+    dates: tuple[date, date] | None = None,
+) -> QualificationEvidence:
+    environment: Environment = "fake" if origin else "homologacao"
+    world = _synthetic_world(environment, company, cnpj)
     started = monotonic()
     try:
         with override_settings(
             PROVIDERS_PAUSED=False,
             FOCUS_PAUSED=False,
-            FOCUS_ENVIRONMENT="fake",
+            FOCUS_ENVIRONMENT=environment,
             FOCUS_FAKE_ORIGIN=origin,
-            CLAMAV_ENABLED=True,
+            **({"CLAMAV_ENABLED": True} if origin else {}),
         ):
-            owner, initiator = _setup(world.tenant, world.link)
-            with patch(
+            owner, initiator = _setup(world.tenant, world.link, dates)
+            fake_scan = patch(
                 "apps.obligations.fiscal_ingest.scanner_from_settings",
                 return_value=FakeScanner(),
-            ):
+            )
+            with fake_scan if origin else nullcontext():
                 stream = ensure_stream(world.link, "nfe_recebidas")
                 synchronize(world.tenant.pk, stream.pk)
             with tenant_context(world.tenant.pk):
                 document = FiscalDocument.objects.get(
                     client_id=world.link.client_id,
-                    environment="fake",
+                    environment=environment,
                     family="nfe",
-                    document_key=SYNTHETIC_KEY,
+                    document_key=chave,
                     summary_only=True,
                 )
             proposal = _approved_batch(
@@ -344,12 +387,28 @@ def _case(origin: str) -> QualificationEvidence:
 
 
 def qualify_ciencia(environment: Environment) -> QualificationEvidence:
-    """Register and verify one received NF-e through the fake only."""
-    if environment != "fake":
+    """Register and verify the exact received NF-e; never use production."""
+    if environment == "fake":
+        with _fake_origin(SYNTHETIC_CNPJ) as origin:
+            company = str(uuid4().int % 10**14)
+            return _case(origin, company, SYNTHETIC_CNPJ, SYNTHETIC_KEY)
+    if environment != "homologacao":
         message = "ambiente_de_qualificacao_nao_permitido"
         raise ValueError(message)
-    with _fake_origin(SYNTHETIC_CNPJ) as origin:
-        return _case(origin)
+    company = os.environ.get("FOCUS_QUALIFICATION_COMPANY_REF", "").strip()
+    cnpj = _normalized_cnpj(os.environ.get("FOCUS_QUALIFICATION_CNPJ", ""))
+    chave = os.environ.get("FOCUS_QUALIFICATION_CIENCIA_CHAVE", "")
+    exact_key = len(chave) == NFE_KEY_LENGTH and chave.isascii() and chave.isalnum()
+    if not (company and cnpj and exact_key):
+        message = "nota_exata_de_qualificacao_ausente"
+        raise CommandError(message)
+    dates, observed, source_digest = _panel_status(cnpj)
+    receipt = _case("", company, cnpj, chave, dates)
+    receipt.parsed_fields["company_status_observed_at"] = observed
+    receipt.parsed_fields["company_status_source_ref_sha256"] = source_digest
+    return receipt
 
 
-register_scenario(Scenario("focus", "ciencia", frozenset({"fake"}), qualify_ciencia))
+register_scenario(
+    Scenario("focus", "ciencia", frozenset({"fake", "homologacao"}), qualify_ciencia)
+)

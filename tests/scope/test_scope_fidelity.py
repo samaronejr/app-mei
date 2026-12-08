@@ -220,12 +220,12 @@ FOCUS_RECEIVED_NFE_LINES = Counter(
         ): 1,
         (
             _CIENCIA_QUALIFICATION,
-            '"""Qualify one exact-approved received NF-e on fake loopback only."""',
+            '"""Qualify one exact-approved received NF-e on fake or homologation."""',
         ): 1,
         (_CIENCIA_QUALIFICATION, 'family="nfe",'): 1,
         (
             _CIENCIA_QUALIFICATION,
-            '"""Register and verify one received NF-e through the fake only."""',
+            '"""Register and verify the exact received NF-e; never use production."""',
         ): 1,
         (
             "apps/integrations/focus/ciencia_wire.py",
