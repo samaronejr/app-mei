@@ -803,6 +803,31 @@ def _corrupt(
         default_storage.save(path, ContentFile(change))
 
 
+def test_missing_recovery_refuses_replay_without_sending(
+    world: CienciaWorld, settings: SettingsWrapper
+) -> None:
+    world.registered({1: 16})
+    (call,) = world.calls()
+    (read,) = world.calls(operation="FC-CIE-R")
+    record = _record(world)
+    assert (call.state, read.state) == (CallState.SUCCESS, CallState.SUCCESS)
+    assert record.read_call_id == read.pk
+    assert record.verified_at == read.finalized_at is not None
+    (path,) = _objects(call)
+    assert default_storage.exists(path)
+    with tenant_context(world.tenant_id):
+        barrier = ProviderEffectBarrier.objects.get(call=call)
+    default_storage.delete(path)
+    with FakeFocus(()) as fake, override_settings(PROVIDERS_PAUSED=True):
+        settings.FOCUS_FAKE_ORIGIN = fake.origin
+        refused = _replay()
+        assert (type(refused), str(refused)) == (CommandError, INCOMPLETE)
+        assert tasks.dispatch_ciencia() == 0
+    assert fake.requests == []
+    with tenant_context(world.tenant_id):
+        assert ProviderEffectBarrier.objects.get(call=call).pk == barrier.pk
+
+
 @pytest.mark.parametrize("corruption", list(CORRUPTIONS))
 def test_a_replay_refuses_evidence_no_longer_exact_and_confirms_nothing(
     world: CienciaWorld,

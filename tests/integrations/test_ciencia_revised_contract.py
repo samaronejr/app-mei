@@ -34,8 +34,10 @@ from apps.audit.models import Event as AuditEvent
 from apps.clients.models import Engagement
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.build import BuildError
+from apps.cycles.effects.executors import execute
 from apps.cycles.errors import IllegalTransition, VersionConflict
 from apps.cycles.models import (
+    ActionExecution,
     ActionProposal,
     CycleEvent,
     ExceptionInternal,
@@ -397,8 +399,26 @@ def test_approval_rechecks_the_legal_window_before_accepting_the_batch(
         decision = approve(
             world.graph.actor, proposal.pk, expected_version=proposal.version
         )
+    assert decision.proposal.state == "invalidada"
     assert decision.proposal.invalidation_reasons == ["proposal_expired"]
     assert not decision.executable
+    assert world.calls() == []
+
+
+def test_execution_refuses_the_legal_window_before_creating_any_intent(
+    world: CienciaWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(timezone, "now", lambda: NEAR_END)
+    proposal = world.approved()
+    assert proposal.expires_at == ADMISSION_END
+    monkeypatch.setattr(timezone, "now", lambda: ADMISSION_END)
+    with tenant_context(world.tenant_id):
+        result = execute(
+            world.graph.staff, proposal.pk, expected_version=proposal.version
+        )
+        assert not ActionExecution.objects.filter(proposal=proposal).exists()
+    assert result.proposal.state == "invalidada"
+    assert not result.executed
     assert world.calls() == []
 
 
