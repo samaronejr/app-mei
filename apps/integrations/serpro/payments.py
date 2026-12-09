@@ -1383,6 +1383,27 @@ def queue_payment_receipt(actor: User, client_id: UUID, payment_id: UUID) -> Non
     transaction.on_commit(lambda: emit_payment_receipt_task.delay(*args))
 
 
+def _decided_receipt(tenant_id: UUID, payment: FederalPayment) -> ProviderCall | None:
+    """Decide and return the payment's existing receipt call; nothing is sent.
+
+    Access was lost, so `dispose` only recovers or owns a lapsed grant, from its
+    locked facts and before any consumer lock, and leaves a live or held one
+    alone. A request key is unique per client, not per tenant or operation, so
+    only this client's SP-COMP call is the payment's. Without one the refusal
+    writes nothing (AXRM-045).
+    """
+    calls = ProviderCall.objects.filter(
+        client_id=payment.client_id,
+        operation=RECEIPT_OPERATION,
+        request_key=receipt_request_key(payment.pk),
+    )
+    call_id = calls.values_list("pk", flat=True).first()
+    if call_id is None:
+        return None
+    dispose(tenant_id, call_id)
+    return ProviderCall.objects.get(pk=call_id)
+
+
 def emit_payment_receipt(
     tenant_id: UUID, payment_id: UUID, actor_id: UUID
 ) -> ProviderCall | None:
@@ -1398,12 +1419,12 @@ def emit_payment_receipt(
         try:
             client = load_visible_client(actor, payment.client_id)
             _require(actor, client)
-        except Exception:  # noqa: BLE001 - a lost permission refuses with no rows
-            return None
+        except Exception:  # noqa: BLE001 - a lost permission sends nothing
+            return _decided_receipt(tenant_id, payment)
         link = serpro_link(client)
         parties = termo_parties(link.connection_id, client.cnpj) if link else None
         if link is None or parties is None:
-            return None
+            return _decided_receipt(tenant_id, payment)
         environment = link.connection.environment
     data: JSONValue = {"numeroDocumento": payment.numero_documento}
     digest = hashlib.sha256(
