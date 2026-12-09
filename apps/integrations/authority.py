@@ -64,7 +64,7 @@ from apps.integrations.services import (
     LinkMachine,
 )
 from apps.obligations.models import AcquisitionOrigin, Document
-from apps.tenants.models import Tenant
+from apps.tenants.models import Membership, Tenant
 
 MANAGE_CAPABILITY: Final = "fiscal.authority.manage"
 WARNING_DAYS: Final = (30, 7, 1)
@@ -305,8 +305,8 @@ def lock_client(client_id: UUID, *, share: bool = False) -> ClientCompany:
     return ClientCompany.objects.select_for_update(no_key=True).get(pk=client_id)
 
 
-def client_owner(client: ClientCompany) -> User | None:
-    """Return the engagement's responsible, else the firm fallback owner (or None)."""
+def client_owner(client: ClientCompany, *, seated: bool = False) -> User | None:
+    """Return the engagement's (`seated`: seated) responsible, else the fallback."""
     engagement = (
         Engagement.objects.filter(client_id=client.pk, responsible__isnull=False)
         .select_related("responsible")
@@ -314,7 +314,13 @@ def client_owner(client: ClientCompany) -> User | None:
         .first()
     )
     if engagement is not None and engagement.responsible is not None:
-        return engagement.responsible
+        responsible = engagement.responsible
+        # PLATFORM_QUERY_OK: this firm's own seat for the selected responsible.
+        firm = Membership.objects.filter(
+            tenant_id=client.tenant_id, user=responsible, client__isnull=True
+        )
+        if not seated or firm.exists():
+            return responsible
     return fallback_owner(client.tenant_id)
 
 
@@ -328,6 +334,8 @@ class Problem:
     service: str = ""
     link: ClientProviderLink | None = None
     due_on: dt.date | None = None
+    # Refs the work binds besides its subject, each once (AXRM-045).
+    bound: tuple[UUID, ...] = ()
 
 
 def raise_problem(client: ClientCompany, problem: Problem) -> None:
@@ -336,6 +344,7 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
     Every open cycle of the client gets the registered exception (same convergence
     rule as the R1 openers). A client without an open cycle gets one active
     `IntegrationIssue` per (reason, service); an existing one is left untouched.
+    A `bound` problem first adds its refs to that one, once, owner or not.
     The client is shared first, before its cycles (:2145 condition 2).
     """
     lock_client(client.pk, share=True)
@@ -345,6 +354,9 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
         .select_related("engagement__responsible")
         .order_by("pk")
     )
+    receipt = problem.reason == IssueReason.COMPROVANTE_NAO_EMITIDO
+    if receipt and cycles.exists():
+        return  # E-3a2b owns the open-cycle route; until then no work (:6076)
     opened = False
     for cycle in cycles:
         owner = owner_for(cycle)
@@ -361,7 +373,13 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
         opened = True
     if opened:
         return
-    owner = client_owner(client)
+    refs = [str(ref) for ref in (problem.subject_ref, *problem.bound)]
+    scope = {"client": client, "reason": problem.reason, "service": problem.service}
+    active = IntegrationIssue.objects.filter(**scope, state__in=ACTIVE_ISSUE_STATES)
+    if problem.bound and (issue := active.first()) is not None:
+        _bind(issue, refs)  # existing work binds even with no new owner to pick
+        return
+    owner = client_owner(client, seated=receipt)
     if owner is None:
         return
     issue, created = IntegrationIssue.objects.get_or_create(
@@ -375,7 +393,7 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
             "owner": owner,
             "review_on": problem.review_on,
             "due_on": problem.due_on,
-            "evidence_refs": [str(problem.subject_ref)],
+            "evidence_refs": refs,
         },
     )
     if not created:
@@ -386,6 +404,17 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
         obj=ObjectRef("IntegrationIssue", str(issue.pk)),
         metadata={"reason": problem.reason, "service": problem.service},
     )
+
+
+def _bind(issue: IntegrationIssue, refs: list[str]) -> None:
+    """Add the refs the locked issue lacks; its owner, state and dates stay."""
+    issue = IntegrationIssue.objects.select_for_update().get(pk=issue.pk)
+    missing = [ref for ref in refs if ref not in issue.evidence_refs]
+    if missing:
+        issue.evidence_refs = [*issue.evidence_refs, *missing]
+        issue.version += 1
+        issue.updated_at = timezone.now()
+        issue.save(update_fields=["evidence_refs", "version", "updated_at"])
 
 
 def _resolve_issues(

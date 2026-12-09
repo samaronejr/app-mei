@@ -180,6 +180,7 @@ RUNNER_LOCK: Final = "SELECT pg_advisory_lock(hashtextextended(%s, 0))"
 RUNNER_UNLOCK: Final = "SELECT pg_advisory_unlock(hashtextextended(%s, 0))"
 UNUSED_PAGE: Final = "consulta_encerrada"
 FAILED_REASON: Final = IssueReason.CONSULTA_PAGAMENTOS_FALHOU
+UNISSUED_REASON: Final = IssueReason.COMPROVANTE_NAO_EMITIDO
 REASONS: Final = {
     FAILED_REASON: ExceptionReason(
         "Confira a consulta de pagamentos na Receita: ela terminou incompleta, com "
@@ -1402,6 +1403,29 @@ def _decided_receipt(tenant_id: UUID, payment: FederalPayment) -> ProviderCall |
         return None
     dispose(tenant_id, call_id)
     return ProviderCall.objects.get(pk=call_id)
+
+
+def own_unissued_receipt(call: ProviderCall) -> None:
+    """Assign the receipt the pre-dispatch bound ended to its payment and call.
+
+    Runs in that ending's transaction, before the budget (review :4464). Only the
+    call's own client's payment owns it; an intent with none ends unowned here.
+    """
+    paid = FederalPayment.objects.filter(client_id=call.client_id)
+    keys = {receipt_request_key(pk): pk for pk in paid.values_list("pk", flat=True)}
+    payment = keys.get(call.request_key)
+    if payment is None:
+        return
+    raise_problem(
+        call.client,
+        Problem(
+            UNISSUED_REASON,
+            call.pk,
+            review_on=timezone.localdate(),
+            service=RECEIPT_OPERATION,
+            bound=(payment,),
+        ),
+    )
 
 
 def emit_payment_receipt(
