@@ -12,6 +12,7 @@ from typing import Any, Final
 
 import pytest
 from django.conf import settings
+from django.template import engines
 from django.template.loader import render_to_string
 
 from tests.ui.test_pure_partials import CAPABILITY_LIBRARY
@@ -186,6 +187,25 @@ def test_an_empty_table_renders_the_empty_state_across_every_column() -> None:
     assert 'colspan="3"' in html
     assert 'data-ui-state="empty"' in html
     assert "Nenhum ciclo." in html
+
+
+def test_a_table_rendered_outside_a_request_gives_a_row_form_no_token() -> None:
+    """No request, no token: the row renders as `{% csrf_token %}` does outside one."""
+    row = engines["django"].from_string(
+        '<tr><td><form method="post">{% csrf_token %}<button>Agir</button></form>'
+        "</td></tr>"
+    )
+    html = _render(
+        "table.html",
+        {
+            "caption": "Ações",
+            "columns": [{"label": "Ação"}],
+            "rows": [1],
+            "row_template": row,
+        },
+    )
+
+    assert '<form method="post"><button>Agir</button></form>' in html
 
 
 def test_an_error_state_interrupts_and_offers_a_plain_retry() -> None:
