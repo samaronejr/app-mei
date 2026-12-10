@@ -100,6 +100,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.django_db(transaction=True)
 
 DATES_MODULE = "apps.obligations.fiscal_dates"
+FIRST_KEY_GET = f"/v2/nfes_recebidas/{key(1)}?cnpj={CLIENT}&completa=1"
 
 
 def fiscal_dates() -> ModuleType:
@@ -251,6 +252,7 @@ def test_registered_keys_own_one_follow_up_and_a_replay_adds_nothing(
         alone = outcome(lambda: api.process_registration(world.tenant_id, third.pk))
         _batch(api, world, proposal)
         followup, entries = _entries(world)
+        _batch(api, world, proposal)
         # Every key again, under a later clock: nothing is sent or materialized.
         monkeypatch.setattr(timezone, "now", lambda: START + timedelta(days=1))
         _batch(api, world, proposal)
@@ -311,6 +313,7 @@ def test_registered_keys_own_one_follow_up_and_a_replay_adds_nothing(
             CallState.SUCCESS,
         ]
         assert (call.state, call.attempts) == (CallState.SUCCESS, 1)
+        assert _dispatch_pair_state(call, journal) == CallState.SUCCESS
         assert (record.confirmed_at, record.verified_at) == (
             call.finalized_at,
             reads[str(record.read_call_id)],
@@ -439,9 +442,7 @@ def test_missing_authorization_date_uses_the_conservative_issue_date_and_owned_r
     assert "Base conservadora: emissão em 2026-09-15. O prazo será atualizado" in html
 
 
-def test_professional_annex_ii_note_shortens_the_unconditional_followup(
-    world: CienciaWorld,
-) -> None:
+def _professional_annex_ii(world: CienciaWorld) -> None:
     with tenant_context(world.tenant_id):
         world.authority = AuthorityRecord.objects.create(
             tenant_id=world.tenant_id,
@@ -460,6 +461,12 @@ def test_professional_annex_ii_note_shortens_the_unconditional_followup(
                 "Nota OG-R6 sintetica: cliente com operacoes do Anexo II."
             ),
         )
+
+
+def test_professional_annex_ii_note_shortens_the_unconditional_followup(
+    world: CienciaWorld,
+) -> None:
+    _professional_annex_ii(world)
     world.documents = world.documents[:1]
     proposal = world.registered()
     followup, entries = _entries(world)
@@ -652,23 +659,46 @@ def test_an_uncertain_write_is_read_back_by_its_exact_get_only(
     assert isinstance(world.reconcile(read), ProviderCall.DoesNotExist)
 
 
-@pytest.mark.parametrize("reading", ["absent", "different_key", "different_client"])
+READBACK_MISMATCHES = ("absent", "different_key", "different_client")
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [*READBACK_MISMATCHES, *(f"reset-{n}" for n in READBACK_MISMATCHES)],
+)
 def test_get_without_attributable_ciencia_never_certifies_or_reposts(
     world: CienciaWorld,
     settings: SettingsWrapper,
     monkeypatch: pytest.MonkeyPatch,
     reading: str,
 ) -> None:
-    call = _uncertain(world, monkeypatch)
+    reset = reading.startswith("reset-")
+    if reset:
+        api, proposal = _single(world)
+        (call,) = world.calls()
+    else:
+        call = _uncertain(world, monkeypatch)
     observed = {
         "absent": provider_state(manifestation=None),
         "different_key": provider_state(index=2),
         "different_client": provider_state(recipient="11444777000161"),
-    }[reading]
-    with FakeFocus((observed,)) as fake:
+    }[reading.removeprefix("reset-")]
+    with FakeFocus((Reply(reset=True), observed) if reset else (observed,)) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
+        if reset:
+            _batch(api, world, proposal)
         assert world.reconcile(call) is False
-    assert [request.method for request in fake.requests] == ["GET"]
+        if reset:
+            _batch(api, world, proposal)
+    assert [request.method for request in fake.requests] == (
+        ["POST", "GET"] if reset else ["GET"]
+    )
+    if reset:
+        assert fake.requests[-1].path == FIRST_KEY_GET
+        (persisted,) = world.calls()
+        assert (persisted.pk, persisted.attempts) == (call.pk, 1)
+        record = _record(persisted)
+        assert record.verified_at is record.cycle_exception_id is None
     (read,) = world.calls(operation="FC-CIE-R")
     assert (read.state, read.provider_code) == (
         CallState.FAILED,
@@ -678,6 +708,16 @@ def test_get_without_attributable_ciencia_never_certifies_or_reposts(
     with tenant_context(world.tenant_id):
         assert not CycleEvent.objects.filter(type="ciencia_registrada").exists()
         assert not CycleException.objects.filter(reason_code=FOLLOW_UP).exists()
+
+
+def _dispatch_pair_state(call: ProviderCall, journal: list[JournalRecord]) -> str:
+    rows = [r for r in journal if r.call_id == call.pk]
+    start, end = sorted(rows, key=lambda row: row.result is not None)
+    assert start.result is None
+    assert end.result is not None
+    assert call.dispatch_started_at == start.occurred_at
+    assert start.attempt_id == end.attempt_id
+    return end.result.state
 
 
 def _moved_link(call: ProviderCall) -> None:
@@ -926,17 +966,23 @@ SETTLED = ("provider_code", "billed", "response_digest", "settled_microbrl")
 
 
 def test_reset_after_post_stays_uncertain_without_retry_then_get_reconciles(
-    world: CienciaWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+    world: CienciaWorld, settings: SettingsWrapper
 ) -> None:
-    call = _posted(world, monkeypatch)
+    api, proposal = _single(world)
+    (call,) = world.calls()
     with FakeFocus((Reply(reset=True), provider_state())) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
         assert _registration(world, call) is None
         uncertain, before = world.calls()[0], _record(call)
         assert uncertain.state == CallState.UNCERTAIN
+        _batch(api, world, proposal)
+        assert [row.method for row in fake.requests] == ["POST"]
         assert world.reconcile(call) is True
         assert world.reconcile(call) is True  # reconciled: no second GET, no POST
     assert [request.method for request in fake.requests] == ["POST", "GET"]
+    assert fake.requests[-1].path == FIRST_KEY_GET
+    journal = provider_journal.read(world.tenant_id)
+    assert _dispatch_pair_state(uncertain, journal) == CallState.UNCERTAIN
     (read,) = world.calls(operation="FC-CIE-R")
     original, record = world.calls()[0], _record(call)
     assert (original.state, original.provider_code, original.attempts) == (

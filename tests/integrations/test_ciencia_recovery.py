@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from itertools import count
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,8 +17,10 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import DatabaseError, IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
 from django.utils import timezone
 
 from apps.clients.models import ClientCompany, Engagement
@@ -70,6 +73,7 @@ from tests.integrations.ciencia_fixtures import (
 from tests.integrations.ciencia_restore_support import snapshot
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from django.core.files.base import File
@@ -887,7 +891,18 @@ def _revoke(world: CienciaWorld, owner: str) -> None:
         )
 
 
-@pytest.mark.parametrize("owner", OWNERS)
+def _barrier_identity(world: CienciaWorld, call: ProviderCall) -> str:
+    with tenant_context(world.tenant_id):
+        return ProviderEffectBarrier.objects.get(call=call).first_start_receipt
+
+
+SUCCESSOR_OWNERS = ("inactive-seat", "inactive-user", "absent-seat")
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [*OWNERS, *(f"verified-{owner}" for owner in SUCCESSOR_OWNERS)],
+)
 def test_a_restored_record_is_recreated_from_its_objects_for_its_current_owner(
     world: CienciaWorld,
     settings: SettingsWrapper,
@@ -897,9 +912,21 @@ def test_a_restored_record_is_recreated_from_its_objects_for_its_current_owner(
     """A clone before the proposal keeps enrollment, but none of the key's rows."""
     with tenant_context(world.tenant_id):  # the write names the staff as its owner
         Engagement.objects.update(responsible=world.graph.staff)
+    verified = owner.startswith("verified-")
+    owner = owner.removeprefix("verified-")
     with snapshot() as restore:
-        _call, read = _read_unconfirmed(world, settings, monkeypatch)
+        if verified:
+            world.registered({1: 16})
+            (call,) = world.calls()
+            (read,) = world.calls(operation="FC-CIE-R")
+            assert call.state == read.state == CallState.SUCCESS
+        else:
+            call, read = _read_unconfirmed(world, settings, monkeypatch)
         before = _record(world)
+        barrier = _barrier_identity(world, call)
+        if verified:
+            assert before.owner_id == world.graph.staff.pk
+            assert before.read_call_id == read.pk
         restore()
     with tenant_context(world.tenant_id):
         assert not CienciaRecord.objects.exists()
@@ -908,6 +935,9 @@ def test_a_restored_record_is_recreated_from_its_objects_for_its_current_owner(
     with FakeFocus(()) as fake:
         settings.FOCUS_FAKE_ORIGIN = fake.origin
         result = _replay()
+        if verified:
+            with override_settings(PROVIDERS_PAUSED=True):
+                assert tasks.dispatch_ciencia() == 0
     assert fake.requests == []
     if owner == "no-owner":
         assert (type(result), str(result)) == (CommandError, INCOMPLETE)
@@ -916,6 +946,9 @@ def test_a_restored_record_is_recreated_from_its_objects_for_its_current_owner(
         return
     assert result is None, result
     record = _record(world)
+    assert _barrier_identity(world, call) == barrier
+    if verified:
+        assert record.verified_at == read.finalized_at is not None
     expected = world.graph.staff if owner == "named-seated" else world.graph.actor
     kept = (
         *("pk", "call_id", "proposal_ref", "cycle_ref", "fiscal_revision_ref"),
@@ -930,16 +963,17 @@ def test_a_restored_record_is_recreated_from_its_objects_for_its_current_owner(
         read.pk,
     )
     assert (record.read_sequence, record.confirmed_at, record.authorized_on) == (
-        3,
-        START + timedelta(hours=3),
+        1 if verified else 3,
+        before.confirmed_at if verified else START + timedelta(hours=3),
         date(2026, 9, 16),
     )
     with tenant_context(world.tenant_id):
         duty = CycleException.objects.get(reason_code=FOLLOW_UP)
     assert (duty.owner_id, world.calls()[0].state) == (
         expected.pk,
-        CallState.RECONCILED,
+        CallState.SUCCESS if verified else CallState.RECONCILED,
     )
+    assert duty.pk == record.cycle_exception_id
 
 
 @pytest.mark.parametrize(
@@ -1060,7 +1094,7 @@ def _queue_on(world: CienciaWorld, cycle: ServiceCycle) -> ActionProposal:
 
 def _check_owned_resolution(
     world: CienciaWorld, cycle: ServiceCycle, proposal: ActionProposal, pre_cycle: bool
-) -> None:
+) -> dict[str, str]:
     record, owner = _record(world), world.graph.actor.pk
     with tenant_context(world.tenant_id):
         barrier = ProviderEffectBarrier.objects.get(call=record.call)
@@ -1103,17 +1137,52 @@ def _check_owned_resolution(
         else:
             assert problems.get().due_on is None
         assert not ActionProposal.objects.filter(pk=proposal.pk).exists()
+    return evidence
+
+
+def _check_owner_http(world: CienciaWorld, evidence: dict[str, str]) -> None:
+    record = _record(world)
+    browser = world.capture.setup.firm()
+    owner, client_id = world.graph.actor, world.graph.client.pk
+    detail = reverse("ciencia-record-detail", args=[record.pk])
+    with CaptureQueriesContext(connection) as queries:
+        page = browser.get(reverse("client-detail", args=[client_id]))
+    assert page.status_code == 200
+    assert len(queries) <= 25, queries.captured_queries
+    assert f'href="{detail}"'.encode() in page.content
+    assert record.document_key.encode() in page.content
+    assert str(owner).encode() in page.content
+    (shown,) = page.context["recovered_ciencias"]
+    assert (shown.pk, shown.owner_id) == (record.pk, owner.pk)
+    assert (shown.tenant_id, shown.client_id) == (world.tenant_id, client_id)
+    page = browser.get(detail)
+    assert page.status_code == 200
+    assert key(1).encode() in page.content
+    assert b"Registrar" in page.content
+    resolve = reverse("ciencia-record-resolution", args=[record.pk])
+    form = dict(evidence, expected_version=record.version)
+    saved = browser.post(resolve, form)
+    assert saved.status_code == 302
+    kept = _record(world)
+    assert (kept.pk, kept.version) == (record.pk, record.version + 1)
+    assert (kept.resolution, kept.resolved_by_id) == (evidence, owner.pk)
 
 
 def _check_paused_rounds(
     world: CienciaWorld,
-    original: CienciaRecord,
+    baseline: tuple[CienciaRecord, str],
     known: bool,
     fake: FakeFocus,
+    restore: Callable[[], None],
 ) -> None:
+    original, barrier = baseline
     sent = len(fake.requests)
     with override_settings(PROVIDERS_PAUSED=True):
-        for _ in range(2):
+        for replay in range(2):
+            if replay:
+                restore()
+            with tenant_context(world.tenant_id):
+                assert not CienciaRecord.objects.exists()
             _completed_replay()
             record = _record(world)
             assert (record.pk, record.owner_id, record.recovered) == (
@@ -1133,7 +1202,9 @@ def _check_paused_rounds(
                     record.issue_id,
                     record.cycle_exception_id,
                 ) == (None, None, None, None)
-            assert tasks.dispatch_ciencia() == 0
+            with patch.object(tasks, "reconcile_ciencia", side_effect=AssertionError):
+                assert tasks.dispatch_ciencia() == 0
+            assert _barrier_identity(world, restored) == barrier
             assert len(fake.requests) == sent
 
 
@@ -1189,6 +1260,7 @@ def test_snapshot_recovers_owned_work_without_approval(
         assert ran is None if known else isinstance(ran, JournalError)
         (call,) = world.calls()
         old_record = _record(world)
+        barrier = _barrier_identity(world, call)
         restore()
         with tenant_context(world.tenant_id):
             assert not ActionProposal.objects.filter(pk=proposal.pk).exists()
@@ -1197,7 +1269,7 @@ def test_snapshot_recovers_owned_work_without_approval(
             assert ServiceCycle.objects.filter(pk=cycle.pk).exists() is not pre_cycle
             assert ServiceCycle.objects.filter(pk=seed.pk).exists()
         seen = _reserve_at_recovery(world, call, monkeypatch)
-        _check_paused_rounds(world, old_record, known, fake)
+        _check_paused_rounds(world, (old_record, barrier), known, fake, restore)
         assert seen == [CallState.SUCCESS if known else CallState.UNCERTAIN] * 2
         if not known:
             assert tasks.dispatch_ciencia() == 1, "A restored key needs its exact GET."
@@ -1226,7 +1298,11 @@ def test_snapshot_recovers_owned_work_without_approval(
             record.authorized_on,
             record.verified_at,
         ) == (read.pk, date(2026, 9, 16), read.finalized_at)
-        _check_owned_resolution(world, cycle, proposal, pre_cycle)
+        # Keep the direct service witness without consuming the HTTP version.
+        with transaction.atomic():
+            evidence = _check_owned_resolution(world, cycle, proposal, pre_cycle)
+            transaction.set_rollback(True)
+        _check_owner_http(world, evidence)
         assert [row.method for row in fake.requests] == ["POST", "GET"]
 
 

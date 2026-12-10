@@ -212,6 +212,11 @@ def test_failure_changed_revision_posts_nothing_and_reset_reconciles_without_ret
         assert api.reconcile_ciencia(world.tenant_id, call.pk) is True
         _wire(fake, [1])
     duties = _verified_duties(proposal, {key(1)}, state=CallState.RECONCILED)
+    with tenant_context(world.tenant_id):
+        followups = CycleException.objects.filter(
+            reason_code=FOLLOW_UP, subject_ref=proposal.pk
+        )
+        assert followups.count() == 1
     _receipt(
         "failure",
         changed_revision_execution="invalidada",

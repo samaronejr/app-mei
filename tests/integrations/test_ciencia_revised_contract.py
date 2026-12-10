@@ -83,7 +83,7 @@ from tests.integrations.ciencia_fixtures import (
     worker,
 )
 from tests.integrations.ciencia_restore_support import snapshot
-from tests.integrations.test_ciencia import fiscal_dates
+from tests.integrations.test_ciencia import _professional_annex_ii, fiscal_dates
 from tests.obligations.fiscal_fixtures import COUNTERPART
 
 if TYPE_CHECKING:
@@ -119,6 +119,10 @@ def test_expired_summary_has_a_working_private_xml_import_instead_of_late_cienci
     cycle = world.capture.setup.cycle
     path = f"/ciclos/{cycle.pk}/ciencia/{key(1)}/importar-xml/"
     client = world.capture.setup.firm()
+    chooser = reverse("proposal-create", args=[cycle.pk]) + "?acao=fiscal_manifestation"
+    linked = client.get(chooser)
+    assert linked.status_code == 200
+    assert f'href="{path}"'.encode() in linked.content
     response = client.get(path)
     assert response.status_code == 200
     with patch(
@@ -527,6 +531,27 @@ def test_annex_ii_note_uses_the_shortest_deadline_and_displays_the_general_date(
     html = world.card(proposal)
     assert "prazo mais curto possivel (Anexo II)" in html
     assert "Prazo geral de 90 dias: 2026-12-14." in html
+
+
+@pytest.mark.parametrize("owner_form", [False, True], ids=["seeded", "owner-form"])
+def test_verified_annex_ii_dates(world: CienciaWorld, owner_form: bool) -> None:
+    if owner_form:
+        _assessment(world, annex_ii=True, legacy_required=True)
+    else:
+        _professional_annex_ii(world)
+    world.documents = world.documents[:1]
+    proposal = world.registered({1: 16})
+    problem, (entry,) = _problem(world)
+    assert problem.subject_ref == proposal.pk
+    assert problem.due_on == date(2026, 9, 26)
+    assert entry["authorized_on"] == "2026-09-16"
+    assert entry["deadline"] == "2026-09-26"
+    assert entry["general_deadline"] == "2026-12-15"
+    assert entry["deadline_rule"] == "annex_ii_minimum"
+    html = world.card(proposal)
+    assert "Autorização: 2026-09-16 · prazo: 2026-09-26." in html
+    assert "prazo mais curto possivel (Anexo II)" in html
+    assert "Prazo geral de 90 dias: 2026-12-15." in html
 
 
 def test_absent_authorization_date_uses_the_earlier_issue_date_with_a_clear_label(
