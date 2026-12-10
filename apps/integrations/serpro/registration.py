@@ -115,6 +115,13 @@ def emission_wire_guard(dispatch: "Dispatch") -> "AbstractContextManager[None]":
     return wire_guard(dispatch)
 
 
+def receipt_unsent_owner(call: ProviderCall) -> None:
+    """Assign the receipt the pre-dispatch bound ended, before its budget."""
+    from apps.integrations.serpro.payments import own_unissued_receipt  # noqa: PLC0415
+
+    own_unissued_receipt(call)
+
+
 def register_serpro_operations() -> None:
     """Register no declarations and no permissive generic provider operation."""
     for code, kind, billing in CATALOG:
@@ -129,6 +136,7 @@ def register_serpro_operations() -> None:
                 billing,
                 BudgetPolicy(client_authority),
                 wire_guard=emission_wire_guard if code == "SP-SIT-R" else None,
+                unsent_owner=receipt_unsent_owner if code == "SP-COMP" else None,
             )
         )
     register_firm_operation(

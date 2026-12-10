@@ -1,8 +1,10 @@
 """A separate test worker dies after the recovery UPDATE and before commit."""
 
+import json
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Never
 from uuid import UUID
 
@@ -31,11 +33,25 @@ def after_recovery_write(stop: Callable[[], Never]) -> Iterator[None]:
         yield
 
 
-def _die() -> Never:
-    os._exit(CRASH_AFTER_WRITE)
+def terminal_facts(call: UUID) -> dict[str, object]:
+    """What the writing backend holds at its terminal UPDATE, before any commit."""
+    from apps.integrations.budget_models import ProviderReservation  # noqa: PLC0415
+    from apps.integrations.call_models import ProviderCall  # noqa: PLC0415
+    from apps.integrations.models import IntegrationIssue  # noqa: PLC0415
+
+    row = ProviderCall.objects.get(pk=call)
+    slots = ProviderReservation.objects.filter(call_id=call).order_by("attempt_number")
+    work = IntegrationIssue.objects.filter(
+        client_id=row.client_id, reason="comprovante_nao_emitido"
+    )
+    return {
+        "state": row.state,
+        "slots": list(slots.values_list("state", flat=True)),
+        "work": list(work.values_list("evidence_refs", flat=True)),
+    }
 
 
-def crash_worker(database: str, tenant: UUID, call: UUID) -> None:
+def crash_worker(database: str, tenant: UUID, call: UUID, report: str) -> None:
     assert database.startswith("test_"), database
     django.setup()
     from apps.integrations.call_protocol import claim  # noqa: PLC0415
@@ -43,7 +59,12 @@ def crash_worker(database: str, tenant: UUID, call: UUID) -> None:
     connection.settings_dict["NAME"] = database
     with connection.cursor() as cursor:
         cursor.execute("SET ROLE app_runtime")
-    with after_recovery_write(_die):
+
+    def die() -> Never:
+        Path(report).write_text(json.dumps(terminal_facts(call)))
+        os._exit(CRASH_AFTER_WRITE)
+
+    with after_recovery_write(die):
         claim(tenant, call)
     message = "worker did not reach the in-transaction recovery UPDATE"
     raise AssertionError(message)

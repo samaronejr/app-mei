@@ -14,6 +14,8 @@ sent uncertainty, resolves it on a newer acceptance, and records the daily
 task opening the termo's firm work (C6, :3438, :3801). The owner-approved
 addition keeps an encoding-refused 401 from replacing the accepted termo (:3923).
 E-3a1 (:5960): a refused receipt decides its payment's own existing SP-COMP call.
+E-3a2a (:6076): with no open cycle, the bound's failed receipt is assigned to its
+payment and call in the ending's transaction, before the budget.
 """
 
 from __future__ import annotations
@@ -22,7 +24,8 @@ import base64
 import hashlib
 import inspect
 import json
-from contextlib import suppress
+import re
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
 from multiprocessing import get_context
@@ -30,17 +33,28 @@ from typing import TYPE_CHECKING, Any, Final, Never
 from uuid import UUID, uuid4
 
 import pytest
+from django.contrib import admin
 from django.db import connection
 from django.db.models import F
-from django.test import override_settings
+from django.test import RequestFactory, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from apps.audit.models import Event
+from apps.clients.models import Engagement
 from apps.core.tenancy import tenant_context
+from apps.cycles.models import Exception as CycleException
+from apps.cycles.models import ServiceCycle
 from apps.cycles.tasks import open_exceptions_for_tenant
-from apps.integrations import call_dispatch, call_protocol, firm_calls, provider_replay
+from apps.integrations import (
+    call_dispatch,
+    call_protocol,
+    call_state,
+    firm_calls,
+    provider_replay,
+)
 from apps.integrations.authority import head_record, revoke_authority
+from apps.integrations.budget import BUDGET_LOCK
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.call_contracts import CallRequest, StaleClaimError
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
@@ -73,7 +87,8 @@ from apps.integrations.serpro.models import (
 from apps.integrations.serpro.termo_state import termo_head, termo_in_force
 from apps.integrations.serpro.work import PROC_MISSING, UNCERTAIN, firm_block
 from apps.obligations.models import Document, FederalPayment, FiscalSituationReport
-from apps.tenants.models import Tenant, TenantRole
+from apps.tenants.admin import MembershipAdmin
+from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
 from tests.integrations import pagtoweb_support, pgmei_support, sitfis_support
@@ -84,6 +99,7 @@ from tests.integrations.abandoned_lease_worker import (
     CRASH_AFTER_WRITE,
     after_recovery_write,
     crash_worker,
+    terminal_facts,
 )
 from tests.integrations.lifecycle_support import (
     LIVE_REWIND,
@@ -103,15 +119,16 @@ from tests.integrations.lock_order_support import (
     race,
 )
 from tests.integrations.pagtoweb_support import World, world
-from tests.integrations.pgmei_support import GuideWorld, guide_world
+from tests.integrations.pgmei_support import GuideWorld, _member, guide_world
 from tests.integrations.sitfis_support import World as ReportWorld
-from tests.integrations.sitfis_support import clock
+from tests.integrations.sitfis_support import _open_cycle, clock
 from tests.integrations.sitfis_support import world as report_world
 from tests.integrations.test_pagtoweb_ownership import access
 from tests.integrations.test_serpro_denials import _second_client
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
 
     from pytest_django.fixtures import SettingsWrapper
 
@@ -207,13 +224,16 @@ def _page(
 
 
 def _receipt(
-    world: World, monkeypatch: pytest.MonkeyPatch, reply: Reply | None = None
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: Reply | None = None,
+    number: str = "DAS000000000045",
 ) -> tuple[Recorder, Any]:
     """One found payment's receipt, recorded from before its first claim."""
-    world.script(pagtoweb_support.page([pagtoweb_support.item("DAS000000000045")]))
-    world.consult()
+    world.script(pagtoweb_support.page([pagtoweb_support.item(number)]))
+    world.consult(nonce=number)
     with tenant_context(world.termo.tenant.pk):
-        das = FederalPayment.objects.get()
+        das = FederalPayment.objects.get(numero_documento=number)
     key = _sha(f"pagtoweb-comprovante\x1f{das.pk}")
     tenant, actor = world.termo.tenant.pk, world.termo.actor.pk
     recorder = Recorder(
@@ -734,23 +754,30 @@ class _RollbackError(RuntimeError):
     pass
 
 
-def _rollback() -> Never:
-    raise _RollbackError
-
-
 @pytest.mark.parametrize("stop", ["rollback", "abrupt-worker-exit"])
 def test_an_uncommitted_third_lapse_can_be_delivered_again(
-    world: World, monkeypatch: pytest.MonkeyPatch, stop: str
+    world: World, monkeypatch: pytest.MonkeyPatch, stop: str, tmp_path: Path
 ) -> None:
     recorder, ticket = _third_receipt_grant(world, monkeypatch)
     before, held, budget = _receipt_call(ticket), _slot(ticket), world.budget()
+    report = tmp_path / "terminal.json"
     if stop == "rollback":
+
+        def _rollback() -> Never:
+            report.write_text(json.dumps(terminal_facts(ticket.call_id)))
+            raise _RollbackError
+
         with pytest.raises(_RollbackError), after_recovery_write(_rollback):
             _present_lapse(ticket, "claim")
     else:
         child = get_context("spawn").Process(
             target=crash_worker,
-            args=(connection.settings_dict["NAME"], ticket.tenant_id, ticket.call_id),
+            args=(
+                connection.settings_dict["NAME"],
+                ticket.tenant_id,
+                ticket.call_id,
+                str(report),
+            ),
         )
         child.start()
         child.join(30)
@@ -776,7 +803,15 @@ def test_an_uncommitted_third_lapse_can_be_delivered_again(
         held.version,
         budget.reserved,
     )
+    # At its terminal UPDATE the writer held ending, slot release and work; all undone.
+    seen = json.loads(report.read_text())
+    assert (seen["state"], seen["slots"]) == (CallState.FAILED, ["released"])
+    pair = [str(ticket.call_id), str(_payment(world, "DAS000000000045"))]
+    assert seen["work"] == [pair]
+    assert _receipt_work(world) == []
     _present_lapse(ticket, "claim")
+    assert [row[3] for row in _receipt_work(world)] == [pair]
+    work = _receipt_work(world)
     ended, released = _receipt_call(ticket), _slot(ticket)
     assert (ended.state, ended.abandoned_leases, released.state) == (
         CallState.FAILED,
@@ -789,6 +824,7 @@ def test_an_uncommitted_third_lapse_can_be_delivered_again(
         ended.version,
         released.version,
     )
+    assert _receipt_work(world) == work
     _assert_receipt_recovery(
         recorder, passes=[("raised", "SystemExit", "")] * 3, sends=0
     )
@@ -2153,6 +2189,143 @@ def test_the_real_daily_opens_termo_work_in_lock_order(
         )
 
 
+# The published reason string: these witnesses collect before its registry entry.
+UNISSUED: Final = "comprovante_nao_emitido"
+RECEIPT_WORK: Final = f"issue:{UNISSUED}:aberta"
+WORK: Final = ("pk", "state", "service", "evidence_refs", "owner_id", "review_on")
+
+
+def _payment(world: World, number: str) -> UUID:
+    with tenant_context(world.termo.tenant.pk):
+        payments_of = FederalPayment.objects.filter(client=world.termo.client)
+        return payments_of.get(numero_documento=number).pk
+
+
+def _receipt_work(world: World) -> list[tuple[Any, ...]]:
+    with tenant_context(world.termo.tenant.pk):
+        rows = IntegrationIssue.objects.filter(
+            client=world.termo.client, reason=UNISSUED
+        )
+        fields = (*WORK, "version", "updated_at")
+        return list(rows.order_by("created_at", "pk").values_list(*fields))
+
+
+def _lapses(
+    world: World, monkeypatch: pytest.MonkeyPatch, number: str, count: int
+) -> tuple[Recorder, Callable[[], object]]:
+    recorder, emit = _receipt(world, monkeypatch, number=number)
+    for _ in range(count):
+        lapsed = _receipt_grant(recorder, emit, monkeypatch)
+        _expire_grant(lapsed)
+        _present_lapse(lapsed, "claim")
+    return recorder, emit
+
+
+def _budget_modes() -> list[str]:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT mode FROM pg_locks WHERE pid = pg_backend_pid() AND granted"
+            " AND locktype = 'advisory' AND classid = 0 AND objid = %s",
+            [BUDGET_LOCK],
+        )
+        return [mode for (mode,) in cursor.fetchall()]
+
+
+@contextmanager
+def _budget_at_work() -> Iterator[list[list[str]]]:
+    """The budget lock this backend holds as it locks or writes receipt work."""
+    held: list[list[str]] = []
+    table = re.escape(IntegrationIssue._meta.db_table)
+    work = rf'^((INSERT INTO|UPDATE) "{table}"|SELECT .* FROM "{table}" .*FOR UP)'  # noqa: S608
+
+    def spy(execute: Callable[..., object], sql: str, *rest: Any) -> object:  # noqa: ANN401
+        if re.match(work, sql):
+            held.append(_budget_modes())
+        return execute(sql, *rest)
+
+    with connection.execute_wrapper(spy):
+        yield held
+
+
+def _lapse_in_admission(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    held: list[list[str]] = []
+    admit, now = call_state.admit, timezone.now
+
+    def admitted(*args: Any) -> None:  # noqa: ANN401
+        admit(*args)
+        held.append(_budget_modes())
+        monkeypatch.setattr(timezone, "now", lambda: now() + timedelta(minutes=3))
+
+    monkeypatch.setattr(call_state, "admit", admitted)
+    return held
+
+
+def _first_item(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> tuple[tuple[Any, ...], UUID]:
+    _lapses(world, monkeypatch, "DAS000000000046", 3)
+    payment = _payment(world, "DAS000000000046")
+    key = payments.receipt_request_key(payment)
+    other = _member(world.termo, "revisora@example.test", "staff_accountant")
+    with tenant_context(world.termo.tenant.pk):
+        call = ProviderCall.objects.get(client=world.termo.client, request_key=key)
+        pair = [str(call.pk), str(payment)]
+        # P1's real item, or on a parent without the owner its exact stored pair.
+        item, _ = IntegrationIssue.objects.get_or_create(
+            client=world.termo.client,
+            reason=UNISSUED,
+            service="SP-COMP",
+            state__in=("aberta", "em_tratamento"),
+            defaults={
+                "tenant": world.termo.tenant,
+                "owner": world.termo.actor,
+                "review_on": timezone.localdate(),
+                "evidence_refs": pair,
+            },
+        )
+        review = timezone.localdate() + timedelta(days=9)
+        IntegrationIssue.objects.filter(pk=item.pk).update(
+            owner=other, state="em_tratamento", review_on=review
+        )
+    first = _receipt_work(world)
+    assert (call.state, [row[3] for row in first]) == (CallState.FAILED, [pair])
+    return first[0], call.pk
+
+
+def _remove_seats(**where: Any) -> None:  # noqa: ANN401
+    # PLATFORM_QUERY_OK: the platform admin deletes these synthetic firm seats.
+    seats = MembershipAdmin(Membership, admin.site)
+    for seat in Membership.objects.filter(client__isnull=True, **where):
+        seats.delete_model(RequestFactory().post("/"), seat)
+
+
+def _responsible(world: World, *, seated: bool) -> Any:  # noqa: ANN401
+    t, c = world.termo.tenant, world.termo.client
+    who = _member(world.termo, f"r{int(seated)}@example.test", "staff_accountant")
+    with tenant_context(t.pk):
+        Engagement.objects.create(
+            tenant=t,
+            client=c,
+            service_kind="mei_mensal",
+            starts_on=timezone.localdate().replace(day=1),
+            responsible=who,
+            provenance="staff_entry",
+        )
+    # PLATFORM_QUERY_OK: a portal seat in this firm is not a firm seat.
+    Membership.objects.create(tenant=t, user=who, role="client_collaborator", client=c)
+    if not seated:
+        _remove_seats(user=who)
+    return who
+
+
+def _outcome(action: Callable[[], object]) -> str:
+    try:
+        action()
+    except Exception as error:  # noqa: BLE001 - asserted after the stored state
+        return type(error).__name__
+    return "returned"
+
+
 GRANT_DIED: Final = ("raised", "SystemExit", "")
 # What a refused delivery leaves of the payment's receipt call (review :5960, C2):
 # its state, attempts, lapses, its slot and the owned work.
@@ -2161,6 +2334,7 @@ DENIED_RECEIPT: Final = {
     "started": (CallState.UNCERTAIN, 1, 0, "uncertain", frozenset({CLIENT_UNCERTAIN})),
     "live": (CallState.CLAIMED, 0, 0, "reserved", frozenset[str]()),
     "held": (CallState.CLAIMED, 0, 0, "reserved", frozenset[str]()),
+    "third": (CallState.FAILED, 0, 3, "released", frozenset({RECEIPT_WORK})),
 }
 
 
@@ -2203,6 +2377,7 @@ def _lose_receipt_access(
         ("termo", "started"),
         ("actor", "live"),
         ("link", "held"),
+        ("termo", "third"),
     ],
 )
 def test_a_refused_receipt_decides_its_payments_existing_call(
@@ -2211,6 +2386,11 @@ def test_a_refused_receipt_decides_its_payments_existing_call(
     # Given the payment's receipt call with a dead, live or held grant (with no
     # call a refusal writes nothing: test_a_receipt_for_an_unassigned_accountant_...).
     recorder, emit = _receipt(world, monkeypatch, _issued())
+    died = 3 if grant == "third" else 1
+    for _ in range(died - 1):
+        lapsed = _receipt_grant(recorder, emit, monkeypatch)
+        _expire_grant(lapsed)
+        _present_lapse(lapsed, "claim")
     ticket = _receipt_grant(recorder, emit, monkeypatch)
     if grant == "started":
         call_protocol.begin_io(ticket)  # the dispatch start commits; no reply comes
@@ -2245,7 +2425,12 @@ def test_a_refused_receipt_decides_its_payments_existing_call(
     revoked = (ticket.fence + 1, None, None, None)
     kept = (ticket.fence, ticket.owner, before.lease_until, before.dispatch_started_at)
     lease = (call.fence, call.lease_owner, call.lease_until, call.dispatch_started_at)
-    assert lease == (revoked if grant == "claimed" else kept)
+    assert lease == (revoked if grant in {"claimed", "third"} else kept)
+    if grant == "third":
+        # The bound's ending is assigned work bound to this payment and call (B).
+        pair = [str(call.pk), str(_payment(world, "DAS000000000045"))]
+        new = ("aberta", "SP-COMP", pair, world.termo.actor.pk, timezone.localdate(), 1)
+        assert [row[1:7] for row in _receipt_work(world)] == [new]
     assert [fault for phase in transactions for fault in conform(phase)] == []
     if grant == "held":
         assert (skipped.fired, ends) == (
@@ -2268,7 +2453,7 @@ def test_a_refused_receipt_decides_its_payments_existing_call(
     recorder.settle()
     assert_call_invariants(
         recorder.trace,
-        passes=[GRANT_DIED, *restored],
+        passes=[*[GRANT_DIED] * died, *restored],
         sends=len(restored),
         owned=owned,
     )
@@ -2337,6 +2522,144 @@ def test_a_receipt_the_scanner_refused_is_neither_resent_nor_charged_again(
     )
 
 
+@pytest.mark.parametrize(
+    "site",
+    ["claim", "dispatch", "admission", "joined", "joined-lone", "seatless-responsible"],
+)
+def test_the_bound_assigns_its_failed_receipt_before_the_budget(
+    world: World, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    # Given a receipt whose first two grants lapsed unsent, owning nothing, and no
+    # cycle; when `joined`, P1's real item is already in another's review; the
+    # engagement's responsible owns it unless only its portal seat is left.
+    joined, first = _first_item(world, monkeypatch) if "joined" in site else ((), None)
+    p1 = _kept(world.termo.tenant.pk, first)
+    owner = world.termo.actor
+    if site in {"claim", "seatless-responsible"}:
+        responsible = _responsible(world, seated=site == "claim")
+        owner = responsible if site == "claim" else owner
+    recorder, emit = _lapses(world, monkeypatch, "DAS000000000045", 2)
+    assert _receipt_work(world) == ([joined] if joined else [])
+    third = _receipt_grant(recorder, emit, monkeypatch)
+    if site == "joined-lone":  # no firm seat is left to own new work
+        _remove_seats(tenant=world.termo.tenant)
+    held = _slot(third)
+    admitted = _lapse_in_admission(monkeypatch) if site == "admission" else []
+    if site != "admission":
+        _expire_grant(third)
+    # When its third lease lapses before the claim, the dispatch start or in admission.
+    with _budget_at_work() as at_work, LockRecorder().transactions() as transactions:
+        _present_lapse(
+            third, "dispatch" if site in {"dispatch", "admission"} else "claim"
+        )
+    # Then it ends and releases its exact slot, and is bound before the budget.
+    ended, payment = _receipt_call(third), _payment(world, "DAS000000000045")
+    assert (ended.state, ended.provider_code, ended.abandoned_leases) == (
+        CallState.FAILED,
+        "limite_pre_despacho",
+        3,
+    )
+    assert (_slot(third).pk, _slot(third).state, world.budget().reserved) == (
+        held.pk,
+        "released",
+        0,
+    )
+    assert _kept(world.termo.tenant.pk, first) == p1
+    work = _receipt_work(world)
+    if joined:
+        # The same item keeps its owner, state and review date; each ref once.
+        pair = [str(ended.pk), str(payment)]
+        bound = (*joined[:3], [*joined[3], *pair], *joined[4:6], joined[6] + 1)
+        assert ([row[:7] for row in work], work[0][7] > joined[7]) == ([bound], True)
+    else:
+        pair, today = [str(ended.pk), str(payment)], timezone.localdate()
+        new = ("aberta", "SP-COMP", pair, owner.pk, today, 1)
+        assert [row[1:7] for row in work] == [new]
+    locked = [["ExclusiveLock"]] * (site == "admission")
+    assert (at_work, admitted) == ([[]] * (1 + bool(joined)), locked)
+    assert [fault for phase in transactions for fault in conform(phase)] == []
+    taken = {(lock.table, lock.mode) for phase in transactions for lock in phase}
+    assert ((IntegrationIssue._meta.db_table, "UPDATE") in taken) == bool(joined)
+    # And a later delivery neither sends nor assigns it again.
+    recorder.run("redelivered", emit)
+    assert _receipt_work(world) == work
+    recorder.settle()
+    assert _observed(recorder.trace[-1]) == []
+    assert_call_invariants(
+        recorder.trace,
+        passes=[*[GRANT_DIED] * 3, ("returned", ended.pk, CallState.FAILED)],
+        sends=0,
+        owned=frozenset({f"issue:{UNISSUED}:{work[0][1]}"}),
+    )
+
+
+@pytest.mark.parametrize("other", ["client", "operation", "cycle", "cycle-seatless"])
+def test_the_bound_owns_only_its_own_clients_receipt(world: World, other: str) -> None:
+    # Given A's payment key K held by client B's SP-COMP intent with no payment of
+    # B's (client), A's own page operation (operation), or A's receipt while A has
+    # an open cycle whose assignee may have lost the seat (cycle: E-3a2b's, :6076).
+    tenant, client = world.termo.tenant.pk, world.termo.client
+    world.script(pagtoweb_support.page([pagtoweb_support.item("DAS000000000045")]))
+    world.consult()
+    key = payments.receipt_request_key(_payment(world, "DAS000000000045"))
+    link, own = world.link, None
+    if other == "client":
+        own = call_protocol.reserve(
+            tenant, link.pk, CallRequest("SP-COMP", key, key, key)
+        ).pk
+        with tenant_context(tenant):
+            link = ClientProviderLink.objects.get(client=_second_client(world))
+    if other.startswith("cycle"):
+        cycle = _open_cycle(world.termo, world.termo.actor)
+        assignee = _member(world.termo, "ciclo@example.test", "staff_accountant")
+        with tenant_context(tenant):
+            ServiceCycle.objects.filter(pk=cycle.pk).update(owner=assignee)
+        if other == "cycle-seatless":
+            _remove_seats(user=assignee)
+    operation = "SP-PAG" if other == "operation" else "SP-COMP"
+    kept = _kept(tenant, own)
+    row = call_protocol.reserve(tenant, link.pk, CallRequest(operation, key, key, key))
+    # When that intent's third grant lapses unsent.
+    for _ in range(2):
+        lapsed = call_protocol.claim(tenant, row.pk)
+        assert lapsed is not None
+        _expire_grant(lapsed)
+        _present_lapse(lapsed, "claim")
+    ticket = call_protocol.claim(tenant, row.pk)
+    assert ticket is not None
+    _expire_grant(ticket)
+    outcome = _outcome(lambda: _present_lapse(ticket, "claim"))
+    # Then it still ends and releases its slot; no receipt work, and A's is kept.
+    ended, slot = _receipt_call(ticket), _slot(ticket)
+    assert (ended.client_id, ended.state, ended.abandoned_leases, slot.state) == (
+        link.client_id,
+        CallState.FAILED,
+        3,
+        "released",
+    )
+    assert _kept(tenant, own) == kept
+    with tenant_context(tenant):
+        issues = IntegrationIssue.objects.filter(reason=UNISSUED)
+        exceptions = CycleException.objects.filter(reason_code=UNISSUED)
+        assert (issues.exists(), exceptions.exists()) == (False, False)
+    assert (outcome, world.sent("/Emitir"), client.pk != link.client_id) == (
+        "returned",
+        [],
+        other == "client",
+    )
+
+
+def _kept(tenant: UUID, call_id: UUID | None) -> list[dict[str, object]]:
+    if call_id is None:
+        return []
+    with tenant_context(tenant):
+        rows: list[ProviderCall | ProviderReservation] = [
+            *ProviderCall.objects.filter(pk=call_id),
+            *ProviderReservation.objects.filter(call_id=call_id).order_by("pk"),
+        ]
+        return [_stored(row) for row in rows]
+
+
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
@@ -2364,7 +2687,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-3a2", "E-3b", "E-3c", "F", "G"})
+LATER: Final = frozenset({"E-3a2b", "E-3b", "E-3c", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -2383,8 +2706,8 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
     ("lease-expiry", "termo"): test_an_unopened_termo_lease_cannot_own_uncertainty,
-    # The core bounds SITFIS and the receipt; E-3a2 owns the receipt's work.
-    ("lease-expiry", "receipt"): "E-3a2",
+    # The core bounds the receipt; E-3a2b owns its open-cycle work and late 401.
+    ("lease-expiry", "receipt"): "E-3a2b",
     **{
         (cut, "receipt"): test_a_refused_receipt_decides_its_payments_existing_call
         for cut in ("busy", "link-lost", "termo-lost", "actor-lost")
@@ -2440,7 +2763,7 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
-    assert frozenset({"E-3a2", "E-3b", "E-3c", "F", "G"}) == LATER  # review :5960
+    assert frozenset({"E-3a2b", "E-3b", "E-3c", "F", "G"}) == LATER  # review :6076
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
     assert set(CELLS) <= grid

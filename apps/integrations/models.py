@@ -590,6 +590,11 @@ class IssueReason(models.TextChoices):
         "situacao_fiscal_nao_obtida",
         "Relatório de situação fiscal não obtido",
     )
+    # AXRM-045: a payment's receipt the pre-dispatch bound ended, never issued.
+    COMPROVANTE_NAO_EMITIDO = (
+        "comprovante_nao_emitido",
+        "Comprovante de pagamento não emitido",
+    )
 
 
 class ProviderOperationCode(models.TextChoices):

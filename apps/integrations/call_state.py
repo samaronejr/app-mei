@@ -182,8 +182,11 @@ def _lease_disposition(call: ProviderCall, ticket: Claim | None) -> Disposition:
 def _recover_unsent(call: ProviderCall) -> Disposition:
     """Count and revoke the locked grant without consuming a transmission."""
     call.abandoned_leases += 1
-    release(call)
     settled = call.abandoned_leases >= MAX_ATTEMPTS
+    owner = operation_for(call.operation).unsent_owner
+    if settled and owner is not None:
+        owner(call)  # its work rows before the budget (review :2145, :5830)
+    release(call)
     now = timezone.now()
     if settled:
         call.state = CallState.FAILED
@@ -202,6 +205,7 @@ def _recover_unsent(call: ProviderCall) -> Disposition:
 def _admit_disposition(call: ProviderCall, tenant: Tenant, site: str) -> Disposed:
     operation = operation_for(call.operation)
     claim = site == CLAIM_SITE
+    admission = None if claim else transaction.savepoint()
     try:
         admit(call, tenant, operation)
         if (
@@ -231,7 +235,11 @@ def _admit_disposition(call: ProviderCall, tenant: Tenant, site: str) -> Dispose
             Disposition.HELD if permanent else Disposition.DEFERRED, call, error
         )
     # Policy/authority locks may have blocked past the dispatch lease deadline.
-    if not claim and (call.lease_until is None or call.lease_until <= timezone.now()):
+    # Undo them, the budget's too, before the bound's owner (review :5830).
+    if admission is not None and (
+        call.lease_until is None or call.lease_until <= timezone.now()
+    ):
+        transaction.savepoint_rollback(admission)
         return Disposed(_recover_unsent(call), call)
     return Disposed(Disposition.READY, call)
 

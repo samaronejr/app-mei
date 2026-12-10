@@ -205,6 +205,8 @@ class Operation:
     billing_class: Literal["consulta", "emissao", "incluido_no_plano", "nao_faturada"]
     policy: AdmissionPolicy
     wire_guard: Callable[[Dispatch], AbstractContextManager[None]] | None = None
+    # Owns a call the pre-dispatch bound ends, before its slot's release (:2145).
+    unsent_owner: Callable[[ProviderCall], None] | None = None
 
     @property
     def journaled(self) -> bool:
