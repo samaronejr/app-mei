@@ -91,11 +91,29 @@ def fallback_owner(tenant_id: UUID) -> User | None:
     return _fallback_owner(tenant_id)
 
 
-def owner_for(cycle: ServiceCycle) -> User | None:
-    """Return the R1 owner chain: cycle owner, engagement responsible, firm fallback."""
+def owner_for(cycle: ServiceCycle, *, seated: bool = False) -> User | None:
+    """Return the R1 owner chain: cycle owner, engagement responsible, firm fallback.
+
+    A bound receipt (`seated`, review :6076) passes over a link without a firm seat.
+    """
+    if seated:
+        links = (cycle.owner, cycle.engagement.responsible)
+        found = (
+            user for user in links if user and has_firm_seat(cycle.tenant_id, user)
+        )
+        return next(found, None) or _fallback_owner(cycle.tenant_id)
     return (
         cycle.owner or cycle.engagement.responsible or _fallback_owner(cycle.tenant_id)
     )
+
+
+def has_firm_seat(tenant_id: UUID, user: User) -> bool:
+    """Whether `user` holds this firm's own seat; a portal seat is not one."""
+    # PLATFORM_QUERY_OK: tenants_membership is a tenancy root; this firm only.
+    seats = Membership.objects.filter(
+        tenant_id=tenant_id, user=user, client__isnull=True
+    )
+    return seats.exists()
 
 
 def open_once(  # noqa: PLR0913 - the opener contract: reason, scope, subject, owner, dates
@@ -106,9 +124,20 @@ def open_once(  # noqa: PLR0913 - the opener contract: reason, scope, subject, o
     *,
     due_on: date | None = None,
     review_on: date | None = None,
-) -> None:
-    """Open one problem under the same convergence rule as the cycle openers."""
-    _open(reason_code, cycle, subject_ref, owner, due_on=due_on, review_on=review_on)
+    refs: tuple[UUID, ...] = (),
+    open_only: bool = False,
+) -> bool:
+    """Open or converge once; a closed cycle is a miss when `open_only`."""
+    return _open(
+        reason_code,
+        cycle,
+        subject_ref,
+        owner,
+        due_on=due_on,
+        review_on=review_on,
+        refs=refs,
+        open_only=open_only,
+    )
 
 
 def _fallback_owner(tenant_id: UUID) -> User | None:
@@ -132,15 +161,19 @@ def _open(  # noqa: PLR0913 - the opener contract: reason, scope, subject, owner
     *,
     due_on: date | None = None,
     review_on: date | None = None,
-) -> None:
+    refs: tuple[UUID, ...] = (),
+    open_only: bool = False,
+) -> bool:
     with transaction.atomic():
         current = ServiceCycle.objects.select_for_update().get(pk=cycle.pk)
+        if open_only and current.state in CLOSED_STATES:
+            return False
         # A daily sweep must not undo a recorded resolution or accepted risk.
         # The cycle lock serializes this check with every exception command.
         if CycleException.objects.filter(
             cycle=current, reason_code=reason_code, subject_ref=subject_ref
         ).exists():
-            return
+            return True
         open_exception(
             reason_code,
             subject_ref,
@@ -150,8 +183,9 @@ def _open(  # noqa: PLR0913 - the opener contract: reason, scope, subject, owner
             owner=owner,
             due_on=due_on,
             review_on=review_on,
-            evidence_refs=(subject_ref,),
+            evidence_refs=(subject_ref, *refs),
         )
+        return True
 
 
 def evaluate_cycle(cycle: ServiceCycle, today: date) -> bool:

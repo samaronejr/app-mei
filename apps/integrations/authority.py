@@ -37,7 +37,13 @@ from apps.authz.services import can
 from apps.clients.models import ClientCompany, Engagement
 from apps.core.flags import tenant_has
 from apps.cycles.models import ServiceCycle
-from apps.cycles.openers import CLOSED_STATES, fallback_owner, open_once, owner_for
+from apps.cycles.openers import (
+    CLOSED_STATES,
+    fallback_owner,
+    has_firm_seat,
+    open_once,
+    owner_for,
+)
 from apps.cycles.services.exceptions import ExceptionReason
 from apps.integrations.models import (
     ACTIVE_ISSUE_STATES,
@@ -64,7 +70,7 @@ from apps.integrations.services import (
     LinkMachine,
 )
 from apps.obligations.models import AcquisitionOrigin, Document
-from apps.tenants.models import Membership, Tenant
+from apps.tenants.models import Tenant
 
 MANAGE_CAPABILITY: Final = "fiscal.authority.manage"
 WARNING_DAYS: Final = (30, 7, 1)
@@ -315,11 +321,7 @@ def client_owner(client: ClientCompany, *, seated: bool = False) -> User | None:
     )
     if engagement is not None and engagement.responsible is not None:
         responsible = engagement.responsible
-        # PLATFORM_QUERY_OK: this firm's own seat for the selected responsible.
-        firm = Membership.objects.filter(
-            tenant_id=client.tenant_id, user=responsible, client__isnull=True
-        )
-        if not seated or firm.exists():
+        if not seated or has_firm_seat(client.tenant_id, responsible):
             return responsible
     return fallback_owner(client.tenant_id)
 
@@ -342,7 +344,8 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
     """Open the problem once: as cycle exceptions, or as an integration issue.
 
     Every open cycle of the client gets the registered exception (same convergence
-    rule as the R1 openers). A client without an open cycle gets one active
+    rule as the R1 openers; a receipt's owner holds a firm seat and its exception
+    keeps the bound refs). If no cycle handles it, the client gets one active
     `IntegrationIssue` per (reason, service); an existing one is left untouched.
     A `bound` problem first adds its refs to that one, once, owner or not.
     The client is shared first, before its cycles (:2145 condition 2).
@@ -355,22 +358,21 @@ def raise_problem(client: ClientCompany, problem: Problem) -> None:
         .order_by("pk")
     )
     receipt = problem.reason == IssueReason.COMPROVANTE_NAO_EMITIDO
-    if receipt and cycles.exists():
-        return  # E-3a2b owns the open-cycle route; until then no work (:6076)
     opened = False
     for cycle in cycles:
-        owner = owner_for(cycle)
+        owner = owner_for(cycle, seated=receipt)
         if owner is None:
             continue
-        open_once(
+        opened |= open_once(
             problem.reason,
             cycle,
             problem.subject_ref,
             owner,
             due_on=problem.due_on,
             review_on=problem.review_on,
+            refs=problem.bound if receipt else (),
+            open_only=receipt,
         )
-        opened = True
     if opened:
         return
     refs = [str(ref) for ref in (problem.subject_ref, *problem.bound)]
