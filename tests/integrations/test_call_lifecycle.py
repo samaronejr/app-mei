@@ -90,6 +90,7 @@ from apps.integrations.serpro.termo_state import termo_head, termo_in_force
 from apps.integrations.serpro.work import PROC_MISSING, UNCERTAIN, firm_block
 from apps.obligations.models import Document, FederalPayment, FiscalSituationReport
 from apps.tenants.admin import MembershipAdmin
+from apps.tenants.billing_models import UsageRecord
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
@@ -967,6 +968,87 @@ def test_replay_still_applies_what_the_database_lacks(
         owned_at={0: frozenset({CLIENT_UNCERTAIN})}
         if ending == CallState.UNCERTAIN
         else None,
+        resolvers={"replay"},
+    )
+
+
+def _attempt_ids(snap: Snapshot) -> dict[tuple[int, str], UUID]:
+    """The bound target's attempt IDs by attempt number and observation."""
+    seen = snap.observations.items()
+    return {(r["attempt_number"], k[2]): k[1] for k, r in seen if k[0] == snap.target}
+
+
+def _durable(world: World, snap: Snapshot) -> tuple[object, ...]:
+    """All that L compares at a boundary but the restore epoch (:6272, :6307)."""
+    with tenant_context(world.termo.tenant.pk):
+        usage = list(UsageRecord.objects.order_by("pk").values())
+    stored = (snap.calls, snap.observations, snap.slots, snap.budgets, usage)
+    return (*stored, _issues(world), len(world.sent("/Emitir")))
+
+
+def test_a_late_second_401_is_owned_once_by_replay(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a receipt's two complete 401s on the fake wire, its lease lapsing only
+    # after the retry's 401 is journaled (L, review :6307).
+    recorder, emit = _receipt(world, monkeypatch)
+    world.script(Reply(status=401))
+    real: Callable[..., None] = call_protocol.record_result
+    records: list[object] = []
+
+    def record(dispatch: call_protocol.Dispatch, result: object) -> None:
+        records.append(result)
+        (_lapse(real) if len(records) == 2 else real)(dispatch, result)
+
+    monkeypatch.setattr(call_protocol, "record_result", record)
+    recorder.run("emit", emit)
+    # Then, live, the retry's 401 is late: one bound uncertainty and no auth work.
+    live = recorder.trace[-1]
+    ids, target, uncertain = _attempt_ids(live), live.target, _issues(world)
+    late, refs = (2, "late", CallState.FAILED, 401, "serpro_401"), [str(target)]
+    assert (_observed(live), sorted(ids), live.owned, len(world.sent("/Emitir"))) == (
+        [FIRST_401, late],
+        [(1, "result"), (2, "late")],
+        frozenset({CLIENT_UNCERTAIN}),
+        2,
+    )
+    assert [(i[1], i[2], i[4]) for i in uncertain] == [(UNCERTAIN, "aberta", refs)]
+    # When the journal is replayed, it adds the retry's result under the same
+    # attempt ID, resolves that same uncertainty and opens one SP-COMP auth issue.
+    assert recorder.run("replay", _replay) == 1
+    resolved, issues = recorder.trace[-1], _issues(world)
+    assert (_observed(resolved), _attempt_ids(resolved)) == (
+        [FIRST_401, late, (2, "result", *late[2:])],
+        {**ids, (2, "result"): ids[2, "late"]},
+    )
+    assert ([i[1:5] for i in issues], issues[0][0]) == (
+        [
+            (UNCERTAIN, "resolvida", *uncertain[0][3:5]),
+            ("autenticacao_serpro_recusada", "aberta", "SP-COMP", refs),
+        ],
+        uncertain[0][0],
+    )
+    # Then neither a second replay nor a real redelivery changes what it stored.
+    durable = _durable(world, resolved)
+    for label, action, ended in (
+        ("replay again", _replay, ("returned", 0)),
+        ("redelivered", emit, ("returned", target, CallState.FAILED)),
+    ):
+        recorder.run(label, action)
+        after = recorder.trace[-1]
+        assert (after.outcome, _durable(world, after)) == (ended, durable), label
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[
+            ("returned", target, CallState.UNCERTAIN),
+            ("returned", 1),
+            ("returned", 0),
+            ("returned", target, CallState.FAILED),
+        ],
+        sends=2,
+        owned=frozenset({CLIENT_RESOLVED, "issue:autenticacao_serpro_recusada:aberta"}),
+        owned_at={0: frozenset({CLIENT_UNCERTAIN})},
         resolvers={"replay"},
     )
 
