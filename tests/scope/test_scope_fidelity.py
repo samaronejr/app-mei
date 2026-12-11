@@ -95,6 +95,7 @@ _REGISTRATION = "apps/integrations/focus/registration.py"
 _CAPTURE = "apps/integrations/focus/capture.py"
 _CAPTURE_WIRE = "apps/integrations/focus/capture_wire.py"
 _CAPTURE_QUALIFICATION = "apps/integrations/focus/capture_qualification.py"
+_CIENCIA_QUALIFICATION = "apps/integrations/focus/ciencia_qualification.py"
 _STREAMS_MESSAGE = (
     'message = "Fluxos inválidos: use nfe_recebidas e/ou nfsen_recebidas."'
 )
@@ -216,6 +217,15 @@ FOCUS_RECEIVED_NFE_LINES = Counter(
         (
             _CAPTURE_QUALIFICATION,
             '"""Read the received NF-e stream; never register any manifestation."""',
+        ): 1,
+        (
+            _CIENCIA_QUALIFICATION,
+            '"""Qualify one exact-approved received NF-e on fake loopback only."""',
+        ): 1,
+        (_CIENCIA_QUALIFICATION, 'family="nfe",'): 1,
+        (
+            _CIENCIA_QUALIFICATION,
+            '"""Register and verify one received NF-e through the fake only."""',
         ): 1,
         (
             "apps/integrations/focus/ciencia_wire.py",
