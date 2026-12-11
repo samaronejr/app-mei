@@ -188,6 +188,12 @@ REASONS: Final = {
         "nova consulta é uma decisão da equipe.",
         label="consulta de pagamentos na Receita com falha",
     ),
+    UNISSUED_REASON: ExceptionReason(
+        "Confira o comprovante deste pagamento: a Receita não o emitiu. A última "
+        "autorização de envio expirou sem ser usada; tentativas anteriores ficam "
+        "no histórico da chamada. Este pedido não será repetido automaticamente.",
+        label="comprovante de pagamento não emitido",
+    ),
 }
 _RECEIPT_OUTCOME: Final[dict[str, str]] = {
     PaymentQueryState.SEM_PROCURACAO: FederalConsultationOutcome.SEM_PROCURACAO,

@@ -35,6 +35,7 @@ def after_recovery_write(stop: Callable[[], Never]) -> Iterator[None]:
 
 def terminal_facts(call: UUID) -> dict[str, object]:
     """What the writing backend holds at its terminal UPDATE, before any commit."""
+    from apps.cycles.models import ExceptionInternal  # noqa: PLC0415
     from apps.integrations.budget_models import ProviderReservation  # noqa: PLC0415
     from apps.integrations.call_models import ProviderCall  # noqa: PLC0415
     from apps.integrations.models import IntegrationIssue  # noqa: PLC0415
@@ -44,10 +45,14 @@ def terminal_facts(call: UUID) -> dict[str, object]:
     work = IntegrationIssue.objects.filter(
         client_id=row.client_id, reason="comprovante_nao_emitido"
     )
+    cycle = ExceptionInternal.objects.filter(
+        client_id=row.client_id, exception__reason_code="comprovante_nao_emitido"
+    )
     return {
         "state": row.state,
         "slots": list(slots.values_list("state", flat=True)),
         "work": list(work.values_list("evidence_refs", flat=True)),
+        "cycle_work": list(cycle.values_list("evidence_refs", flat=True)),
     }
 
 
