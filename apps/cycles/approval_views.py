@@ -34,7 +34,7 @@ from apps.cycles.approval_forms import (
 from apps.cycles.display_reads import operation_label
 from apps.cycles.effects.build import FISCAL_EFFECTS, BuildError, initiation_capability
 from apps.cycles.effects.executors import ExecutionResult, execute
-from apps.cycles.effects.manifest import ActionKind, kind_unavailable
+from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.effects.markers import MarkerState, marker_state
 from apps.cycles.effects.stored import known_kind, stored_input
 from apps.cycles.errors import (
@@ -307,11 +307,8 @@ def _card(
         for row in frozen["recipients"]
     ]
     marker, execution = marker_state(proposal)
-    # AXRM-022: a stored kind with no effect yet, or a conflicting marker, is read-only
-    # history: no decision, execution, cancellation or revision control.
-    unavailable = kind_unavailable(proposal.action_kind)
     conflict = marker is MarkerState.CONFLICT
-    live = not (unavailable or conflict)
+    live = not conflict
     action_label, _contradicts = operation_label(proposal)
     fiscal = proposal.action_kind == ActionKind.FISCAL_MANIFESTATION
     effect = (
@@ -361,7 +358,6 @@ def _card(
             "proposal": proposal,
             "action_label": action_label,
             "execution": execution,
-            "effect_unavailable": unavailable,
             "marker_conflict": conflict,
             # Ruling 1: another revision's marker holds this intent; the decisions stay
             # available, but this proposal is never executed.
@@ -377,8 +373,7 @@ def _card(
                 fiscal and controls.propose and not in_support_mode()
             ),
             "may_execute": (
-                not unavailable
-                and controls.propose
+                controls.propose
                 and proposal.state == ProposalState.APPROVED
                 and marker is MarkerState.ABSENT
                 and expires_at > now

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import pytest
-from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils import timezone
 
@@ -377,9 +376,6 @@ def test_unregistered_effect_hides_and_refuses_the_forged_fiscal_draft(
         browser.post(_url(closed), _posted(closed, *closed.documents)).status_code
         == 422
     )
-    refusal = closed.attempt()
-    assert isinstance(refusal, ValidationError), refusal
-    assert refusal.code == "fiscal_manifestation_unavailable"
     with tenant_context(closed.tenant_id):
         assert not ActionProposal.objects.exists()
     assert closed.provider_rows() == (0, 0, 0)

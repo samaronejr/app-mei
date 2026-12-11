@@ -27,7 +27,7 @@
     {% for row in rows %}
     <section class="ui-panel min-w-0 p-4" aria-labelledby="item-{{ forloop.counter }}" data-snapshot-item>
       <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="min-w-0"><h3 id="item-{{ forloop.counter }}" class="font-semibold break-words">{{ row.snapshot.label }}</h3><p class="mt-1 text-sm text-ink-600">Competência {{ row.snapshot.effect.period|slice:"5:7" }}/{{ row.snapshot.effect.period|slice:":4" }} · revisão {{ row.snapshot.expected_version }}</p></div>
+        <div class="min-w-0"><h3 id="item-{{ forloop.counter }}" class="font-semibold break-words">{{ row.snapshot.label }} · item {{ forloop.counter }} de {{ total_count }}</h3><p class="mt-1 text-sm text-ink-600">Competência {{ row.snapshot.effect.period|slice:"5:7" }}/{{ row.snapshot.effect.period|slice:":4" }} · revisão {{ row.snapshot.expected_version }}</p></div>
         {% if row.snapshot.eligible %}<span class="status-badge status-pending">Elegível</span>{% else %}<span class="status-badge status-blocked">Não elegível</span>{% endif %}
       </div>
       {% if row.reason %}<p class="mt-3 text-sm">{{ row.reason }}</p>{% endif %}

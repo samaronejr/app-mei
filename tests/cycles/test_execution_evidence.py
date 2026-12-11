@@ -45,7 +45,7 @@ from apps.cycles.completion_sources import source_subjects
 from apps.cycles.display_completion import display_completion_items
 from apps.cycles.display_reads import load_cycle_detail
 from apps.cycles.effects import delivery as approved_delivery
-from apps.cycles.effects.build import FISCAL_EFFECTS, initiation_capability
+from apps.cycles.effects.build import initiation_capability
 from apps.cycles.effects.executors import execute
 from apps.cycles.effects.guards import effects_started
 from apps.cycles.effects.inputs import MoneyBinding, ProposalDraft, ProposalInput
@@ -1738,22 +1738,14 @@ TAXONOMY = {
     "negative-scale": "proposal_integrity",
     # The commands' eager marker conflict must not change the outbox's code.
     "conflict-plus-corrupt": "proposal_integrity",
-    # 22-06a: a stored kind with no effect yet is refused first: before a conflict, and
-    # before its input is decoded.
-    "fiscal": "effect_unavailable",
-    "fiscal-plus-conflict": "effect_unavailable",
-    "fiscal-undecodable": "effect_unavailable",
     "crossed-plus-conflict": "effect_kind_mismatch",
+    "crossed-plus-occupied": "effect_kind_mismatch",
     "occupied": "execution_conflict",
     "publication-as-email": "effect_kind_mismatch",
     "email-as-publication": "effect_kind_mismatch",
 }
 R2_MARKERS: dict[str, tuple[dict[str, object], ...]] = {
     "conflict-plus-corrupt": ({"business_intent_key": OTHER_INTENT},),
-    # A storable contradictory LEGACY attachment: no fiscal marker exists before 22-07.
-    "fiscal-plus-conflict": (
-        {"business_intent_key": OTHER_INTENT, "action_kind": ActionKind.REQUEST_WAIVER},
-    ),
     "crossed-plus-conflict": ({}, {"business_intent_key": OTHER_INTENT}),
     "negative-scale": ({},),
     "publication-as-email": ({},),
@@ -1789,11 +1781,6 @@ def _r2_row(case: str, setup: ApprovalGraph) -> ActionProposal:
         ),
         "publication-as-email": publication,
         "crossed-plus-conflict": publication,
-        "fiscal": RowShape(),
-        "fiscal-plus-conflict": RowShape(),
-        "fiscal-undecodable": RowShape(
-            blob={"action_kind": ActionKind.FISCAL_MANIFESTATION, "step_key": "ciencia"}
-        ),
     }
     unknown = case == "unknown-kind"
     row = stored_row(
@@ -1816,24 +1803,23 @@ def _target(
         return {"proposal_id": None}, None
     if case == "email-as-publication":
         return {"kind": "approved_publication_notice"}, first
-    if case == "occupied":
+    if case in {"occupied", "crossed-plus-occupied"}:
         # The superseded revision: no marker of its own; the executed one holds its key.
         assert first.previous_id is not None
         with tenant_context(first.tenant_id):
             superseded = ActionProposal.objects.get(pk=first.previous_id)
-        return {"proposal_id": superseded.pk}, superseded
+        target: dict[str, object] = {"proposal_id": superseded.pk}
+        if case == "crossed-plus-occupied":
+            target["kind"] = "approved_publication_notice"
+        return target, superseded
     row = _r2_row(case, setup)
     return {"proposal_id": row.pk}, row
 
 
 @pytest.mark.parametrize("case", list(TAXONOMY))
 def test_r2_each_known_refusal_has_its_own_pre_start_code(
-    settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch, case: str
+    settings: SettingsWrapper, case: str
 ) -> None:
-    if case.startswith("fiscal"):
-        monkeypatch.delitem(
-            FISCAL_EFFECTS, ActionKind.FISCAL_MANIFESTATION, raising=False
-        )
     dispatched = _dispatch_bad_then_good(
         settings, f"r2-{case}", lambda setup, first: _target(case, setup, first)
     )

@@ -8,9 +8,14 @@ from pytest_django.fixtures import SettingsWrapper
 from pytest_django.live_server_helper import LiveServer
 
 from apps.accounts.models import User
+from apps.clients.models import ClientAssignment
 from apps.core.tenancy import tenant_context
 from apps.cycles.bulk import BulkItem, BulkKind, BulkOperation
+from apps.cycles.bulk_contracts import Selection
 from apps.cycles.models import ServiceCycle
+from apps.cycles.services.bulk import preview_bulk
+from apps.cycles.services.proposed_transitions import propose_waiver
+from apps.cycles.services.requests import RequestFields, create_request
 from apps.cycles.tasks import run_bulk_operation
 from tests.browser.harness import BrowserPage, LiveFirm, assert_policed_roles, axe_check
 from tests.cycles.bulk_fixtures import (
@@ -19,6 +24,7 @@ from tests.cycles.bulk_fixtures import (
     notice_preview_with_reservations,
     reserve_today,
 )
+from tests.portal.request_fixtures import portal_setup
 from tests.support import enrol_totp
 from tests.ui.factories import Firm, make_firm
 
@@ -163,3 +169,37 @@ def test_notice_preview_shows_the_remaining_daily_quota_of_the_queue(
     opened.goto(live.url("/comunicacao/"))
     expect(page.get_by_text("Reservas disponíveis hoje: 0.")).to_be_visible()
     opened.assert_clean_console()
+
+
+def test_same_client_frozen_approvals_have_distinct_regions(
+    browser_server: LiveServer, open_page: OpenPage
+) -> None:
+    setup = portal_setup("bulk-same-client")
+    graph, cycle = setup.graph, setup.cycle
+    graph.tenant.features.append("bulk_r1")
+    graph.tenant.save(update_fields=["features"])
+    tenant, actor, staff, client = graph.tenant, graph.actor, graph.staff, graph.client
+    with tenant_context(tenant.pk):
+        ClientAssignment.objects.create(tenant=tenant, client=client, user=staff)
+        fields = RequestFields("Extrato")
+        second = create_request(actor, cycle.pk, fields, expected_version=cycle.version)
+        proposals = tuple(
+            propose_waiver(staff, r.pk, reason="Aceito", expected_version=r.version).pk
+            for r in (setup.request, second)
+        )
+        preview = preview_bulk(actor, BulkKind.APPROVE_ITEMS, Selection(proposals))
+    live = LiveFirm(Firm(tenant, actor, staff, [client]), browser_server.thread.port)
+    opened = open_page(live, actor)
+    opened.goto(live.url(f"/ciclos/lotes/{preview.pk}/"))
+    page = opened.page
+    expect(page.locator("[data-snapshot-item]")).to_have_count(2)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    opened.assert_clean_console()
+    opened.screenshot("two-frozen-legacy-approvals")
+    assert not [rule for rule in axe_check(page) if rule["id"] == "landmark-unique"]
+    for i, proposal in enumerate(proposals, 1):
+        name = page.locator(f"#item-{i}").inner_text()
+        region = page.get_by_role("region", name=name, exact=True)
+        expect(region).to_have_attribute("aria-labelledby", f"item-{i}")
+        link = region.get_by_role("link")
+        expect(link).to_have_attribute("href", f"/acoes/{proposal}/")
