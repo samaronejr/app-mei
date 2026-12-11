@@ -698,7 +698,7 @@ def test_get_without_attributable_ciencia_never_certifies_or_reposts(
         (persisted,) = world.calls()
         assert (persisted.pk, persisted.attempts) == (call.pk, 1)
         record = _record(persisted)
-        assert record.verified_at is record.cycle_exception_id is None
+        assert (record.verified_at, record.cycle_exception_id) == (None, None)
     (read,) = world.calls(operation="FC-CIE-R")
     assert (read.state, read.provider_code) == (
         CallState.FAILED,
