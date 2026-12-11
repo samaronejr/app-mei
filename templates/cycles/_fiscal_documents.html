@@ -4,7 +4,7 @@
   <p class="text-sm text-ink-600">NF-e pelo mês de emissão; NFS-e pela competência. Resumos aguardam o XML completo e não são evidência revisada.</p>
   {% if may_operate and ciencia_enabled %}<p class="mt-3"><a class="ui-btn ui-btn-quiet" href="{% url 'proposal-create' cycle.pk %}?acao=fiscal_manifestation">Registrar ciencia (lote)</a></p>{% endif %}
   <ul class="mt-3 grid gap-3">
-    {% for document in fiscal_documents %}<li class="border-t pt-3" data-fiscal-document="{{ document.pk }}">
+    {% for document in fiscal_documents %}<li class="border-t pt-3" data-fiscal-document="{{ document.pk }}" data-review-decision="{{ document.review_decision|default_if_none:'' }}">
       <a class="ui-link break-all" href="{% url 'document-review' document.pk %}?ciclo={{ cycle.pk }}">{{ document.document_key }}</a>
       <p class="text-sm">{{ document.family }} · {{ document.counterpart_name }} · {{ document.fiscal_state }} · versão {{ document.provider_version }}</p>
       <p class="text-sm text-ink-600"><span data-current-origin="{{ document.current_origin }}">{{ document.current_origin_label }}</span>{% if document.current_provider %} · <span data-current-provider="{{ document.current_provider }}">{{ document.current_provider }}</span>{% endif %} · {{ document.environment }} · {{ document.observed_at|data_hora }}</p>

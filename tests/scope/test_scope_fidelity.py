@@ -283,6 +283,24 @@ PROVIDER_RECOVERY_FILES = frozenset(
     }
 )
 
+# Pin request-history lines and their counts, never whole migration files.
+_REPAIR = "apps/cycles/migrations/_request_cutover.py"
+REQUEST_HISTORY_RECONCILIATION = Counter(
+    {
+        (
+            "apps/cycles/migrations/0025_portal_internal_request_boundary.py",
+            "# unreconciled formerly-internal row. The migration transaction holds",
+        ): 1,
+        (
+            _REPAIR,
+            "# 0025 may already be recorded as the lookup-only preparation. Reconcile,",
+        ): 1,
+        (_REPAIR, 'RECONCILED = "AXRM-049 supported request history reconciled v1"'): 1,
+        (_REPAIR, "if installed == (RECONCILED,):"): 1,
+        (_REPAIR, "[RECONCILED],"): 1,
+    }
+)
+
 # Row 10. The single `esocial` occurrence is a COMMENT above `has_employee`, saying why
 # the field is a boolean rather than a payroll model. Pinned by location so that a
 # future *field* named `esocial_*` cannot slip in under the same allowance.
@@ -385,28 +403,17 @@ FISCAL_RECEIPT_SCOPE_LINES: tuple[tuple[str, str, int, str], ...] = (
         + FISCAL_RECEIPT_ONLY,
     ),
     (
-        "apps/cycles/fiscal_queries.py",
-        'family="nfe",',
+        "apps/cycles/fiscal_material.py",
+        'When(family="nfe", then=F("issue_date")),',
         1,
-        "Projects received NF-e by emission month." + FISCAL_RECEIPT_ONLY,
+        "Uses the recorded issue date to scope and fingerprint received NF-e reviews."
+        + FISCAL_RECEIPT_ONLY,
     ),
     (
-        "apps/cycles/fiscal_queries.py",
-        'family__in=("nfse_nacional", "nfse_municipal"),',
+        "apps/cycles/fiscal_material.py",
+        '"""Use issue date for NF-e and competence for NFS-e."""',
         1,
-        "Projects received/imported service XML by competence." + FISCAL_RECEIPT_ONLY,
-    ),
-    (
-        "apps/cycles/fiscal_views.py",
-        'period = fiscal.issue_date if fiscal.family == "nfe" else fiscal.competence',
-        1,
-        "Selects existing cycles for a received document review." + FISCAL_RECEIPT_ONLY,
-    ),
-    (
-        "apps/cycles/services/fiscal_review.py",
-        'period = fiscal.issue_date if fiscal.family == "nfe" else fiscal.competence',
-        1,
-        "Refuses reviewing received documents outside their fiscal period."
+        "Documents which recorded date scopes and fingerprints received reviews."
         + FISCAL_RECEIPT_ONLY,
     ),
     (
@@ -704,6 +711,34 @@ FISCAL_RECEIPT_SCOPE_LINES: tuple[tuple[str, str, int, str], ...] = (
         "Stores family labels for received/imported register identities."
         + FISCAL_RECEIPT_ONLY,
     ),
+    # AXRM-046 records the reported ISS retention party as a municipal fact.
+    (
+        "apps/obligations/models/fiscal.py",
+        '"""Party reported by the NFS-e; unknown is not a negative assertion."""',
+        1,
+        "Documents the ISS retention party in the fiscal register."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/obligations/iss_retention_v1.py",
+        '_NFSE: Final = "{http://www.sped.fazenda.gov.br/nfse}"',
+        1,
+        "Identifies the namespace of the retained ISS source." + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/obligations/iss_retention_v1.py",
+        '_NFSE + element for element in f"infNFSe/{ISS_SOURCE_SPAN}".split("/")',
+        1,
+        "Locates the reported retention party in the retained original."
+        + FISCAL_RECEIPT_ONLY,
+    ),
+    (
+        "apps/obligations/iss_retention_v1.py",
+        'if root.tag != f"{_NFSE}NFSe" or root.get("versao") not in ("1.00", "1.01"):',
+        1,
+        "Rejects unsupported retained layouts as evidence of the ISS fact."
+        + FISCAL_RECEIPT_ONLY,
+    ),
     (
         "apps/obligations/migrations/0029_fiscal_register.py",
         '(v, v) for v in ("nfe", "nfse_nacional", "nfse_municipal")',
@@ -951,9 +986,12 @@ def test_row_6_no_bank_import() -> None:
     # Then bank import stays excluded. The regional plan's provider recovery is
     # registered by exact file, never by app-wide or banking-vocabulary exemption.
     assert bank_hits == [], _report("bank-import reference", bank_hits)
-    strays = _outside(hits, PROVIDER_RECOVERY_FILES)
+    other, migration_hits = _pinned(hits, "apps/cycles/migrations/")
+    drift = _pin_difference(migration_hits, REQUEST_HISTORY_RECONCILIATION)
+    assert not drift, _report("request-history references changed", drift)
+    strays = _outside(other, PROVIDER_RECOVERY_FILES)
     assert strays == [], _report("reconciliation outside provider recovery", strays)
-    assert {hit.split(":", 1)[0] for hit in hits} == PROVIDER_RECOVERY_FILES
+    assert {hit.split(":", 1)[0] for hit in other} == PROVIDER_RECOVERY_FILES
 
 
 def test_row_7_no_reports_v1_and_no_audit_ui() -> None:

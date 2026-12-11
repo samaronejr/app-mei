@@ -31,7 +31,7 @@ from apps.cycles.display_requests import display_requests
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.effects.markers import marker_state_expression
 from apps.cycles.errors import ProposalIntegrityError
-from apps.cycles.fiscal_queries import PeriodDocumentRow, period_document_rows
+from apps.cycles.fiscal_queries import PeriodDocumentRow, projected_period_document_rows
 from apps.cycles.models import (
     ActionProposal,
     CycleState,
@@ -156,7 +156,7 @@ def _cycle(
             display_has_exceptions=Exists(
                 CycleException.objects.filter(cycle_id=OuterRef("pk"))
             ),
-            display_fiscal_documents=period_document_rows(
+            display_fiscal_documents=projected_period_document_rows(
                 enabled=tenant_has(tenant, "document_capture")
             ),
         )
