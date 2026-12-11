@@ -43,8 +43,10 @@ from django.utils import timezone
 from apps.audit.models import Event
 from apps.clients.models import Engagement
 from apps.core.tenancy import tenant_context
+from apps.cycles.models import CycleState, ExceptionInternal, ServiceCycle
 from apps.cycles.models import Exception as CycleException
-from apps.cycles.models import ServiceCycle
+from apps.cycles.openers import fallback_owner
+from apps.cycles.services.cycle import transition_cycle
 from apps.cycles.tasks import open_exceptions_for_tenant
 from apps.integrations import (
     call_dispatch,
@@ -132,6 +134,7 @@ if TYPE_CHECKING:
 
     from pytest_django.fixtures import SettingsWrapper
 
+    from apps.accounts.models import User
     from apps.integrations.call_contracts import CallResult, Claim
     from apps.integrations.call_dispatch import Adapter, Dispatch
     from apps.integrations.firm_calls import FirmClaim, FirmDispatch
@@ -754,14 +757,20 @@ class _RollbackError(RuntimeError):
     pass
 
 
-@pytest.mark.parametrize("stop", ["rollback", "abrupt-worker-exit"])
+@pytest.mark.parametrize(
+    "stop",
+    ["rollback", "abrupt-worker-exit", "cycle-rollback", "cycle-abrupt-worker-exit"],
+)
 def test_an_uncommitted_third_lapse_can_be_delivered_again(
     world: World, monkeypatch: pytest.MonkeyPatch, stop: str, tmp_path: Path
 ) -> None:
+    cycle = stop.startswith("cycle-")  # its work is the cycle's (review :6076)
+    if cycle:
+        _assigned_cycle(world)
     recorder, ticket = _third_receipt_grant(world, monkeypatch)
     before, held, budget = _receipt_call(ticket), _slot(ticket), world.budget()
     report = tmp_path / "terminal.json"
-    if stop == "rollback":
+    if stop.endswith("rollback"):
 
         def _rollback() -> Never:
             report.write_text(json.dumps(terminal_facts(ticket.call_id)))
@@ -807,11 +816,13 @@ def test_an_uncommitted_third_lapse_can_be_delivered_again(
     seen = json.loads(report.read_text())
     assert (seen["state"], seen["slots"]) == (CallState.FAILED, ["released"])
     pair = [str(ticket.call_id), str(_payment(world, "DAS000000000045"))]
-    assert seen["work"] == [pair]
-    assert _receipt_work(world) == []
+    none: list[list[str]] = []
+    routed = (none, [pair]) if cycle else ([pair], none)
+    assert (seen["work"], seen["cycle_work"]) == routed
+    assert (_receipt_work(world), _receipt_exceptions(world)) == ([], [])
     _present_lapse(ticket, "claim")
-    assert [row[3] for row in _receipt_work(world)] == [pair]
-    work = _receipt_work(world)
+    work = (_receipt_work(world), _receipt_exceptions(world))
+    assert ([row[3] for row in work[0]], [row[8] for row in work[1]]) == routed
     ended, released = _receipt_call(ticket), _slot(ticket)
     assert (ended.state, ended.abandoned_leases, released.state) == (
         CallState.FAILED,
@@ -824,7 +835,7 @@ def test_an_uncommitted_third_lapse_can_be_delivered_again(
         ended.version,
         released.version,
     )
-    assert _receipt_work(world) == work
+    assert (_receipt_work(world), _receipt_exceptions(world)) == work
     _assert_receipt_recovery(
         recorder, passes=[("raised", "SystemExit", "")] * 3, sends=0
     )
@@ -2193,6 +2204,8 @@ def test_the_real_daily_opens_termo_work_in_lock_order(
 UNISSUED: Final = "comprovante_nao_emitido"
 RECEIPT_WORK: Final = f"issue:{UNISSUED}:aberta"
 WORK: Final = ("pk", "state", "service", "evidence_refs", "owner_id", "review_on")
+RECEIPT_EXCEPTION: Final = f"exception:{UNISSUED}:aberta"
+EXCEPTION: Final = ("pk", "cycle_id", "subject_ref", "owner_id", "review_on", "state")
 
 
 def _payment(world: World, number: str) -> UUID:
@@ -2232,15 +2245,16 @@ def _budget_modes() -> list[str]:
 
 
 @contextmanager
-def _budget_at_work() -> Iterator[list[list[str]]]:
-    """The budget lock this backend holds as it locks or writes receipt work."""
-    held: list[list[str]] = []
-    table = re.escape(IntegrationIssue._meta.db_table)
-    work = rf'^((INSERT INTO|UPDATE) "{table}"|SELECT .* FROM "{table}" .*FOR UP)'  # noqa: S608
+def _budget_at_work() -> Iterator[list[tuple[str, list[str]]]]:
+    """Budget modes on the writer immediately before locking or writing work."""
+    held: list[tuple[str, list[str]]] = []
+    tables = (IntegrationIssue, ServiceCycle, CycleException, ExceptionInternal)
+    table = "|".join(re.escape(model._meta.db_table) for model in tables)
+    work = rf'^((INSERT INTO|UPDATE) "({table})"|SELECT .* FROM "({table})" .*FOR UP)'  # noqa: S608
 
     def spy(execute: Callable[..., object], sql: str, *rest: Any) -> object:  # noqa: ANN401
-        if re.match(work, sql):
-            held.append(_budget_modes())
+        if matched := re.match(work, sql):
+            held.append((matched[3] or matched[4], _budget_modes()))
         return execute(sql, *rest)
 
     with connection.execute_wrapper(spy):
@@ -2316,6 +2330,108 @@ def _responsible(world: World, *, seated: bool) -> Any:  # noqa: ANN401
     if not seated:
         _remove_seats(user=who)
     return who
+
+
+def _receipt_exceptions(world: World) -> list[tuple[Any, ...]]:
+    """The client's receipt exceptions: version, internal row, refs and action."""
+    with tenant_context(world.termo.tenant.pk):
+        rows = ExceptionInternal.objects.filter(
+            exception__client=world.termo.client, exception__reason_code=UNISSUED
+        ).order_by("exception__created_at", "pk")
+        fields = [f"exception__{f}" for f in (*EXCEPTION, "version")]
+        return list(rows.values_list(*fields, "pk", "evidence_refs", "next_action"))
+
+
+def _issues(world: World) -> list[tuple[Any, ...]]:
+    """The client's issues: scope, refs and revision."""
+    with tenant_context(world.termo.tenant.pk):
+        rows = IntegrationIssue.objects.filter(client=world.termo.client)
+        fields = ("pk", "reason", "state", "service", "evidence_refs", "version")
+        return list(
+            rows.order_by("created_at", "pk").values_list(*fields, "updated_at")
+        )
+
+
+def _assigned_cycle(
+    world: World, responsible: User | None = None
+) -> tuple[ServiceCycle, User]:
+    """An open cycle assigned to its own accountant, not to its responsible."""
+    cycle = _open_cycle(world.termo, responsible or world.termo.actor)
+    assignee = _member(world.termo, "ciclo@example.test", "staff_accountant")
+    with tenant_context(world.termo.tenant.pk):
+        ServiceCycle.objects.filter(pk=cycle.pk).update(owner=assignee)
+    return cycle, assignee
+
+
+SEATS: Final = ("kept", "deactivated", "assignee-removed", "both-removed")
+
+
+def _seat_history(world: World, seat: str) -> tuple[ServiceCycle, User, User]:
+    """An assigned cycle, its distinct responsible and fallback, and `seat`'s owner.
+
+    The assignee also holds a portal seat here and another firm's seat; the platform
+    admin removes firm seats before any grant (review :6053, :6076).
+    """
+    tenant, client = world.termo.tenant, world.termo.client
+    responsible = _member(world.termo, "responsavel@example.test", "staff_accountant")
+    cycle, assignee = _assigned_cycle(world, responsible)
+    with tenant_context(tenant.pk):
+        fallback = fallback_owner(tenant.pk)
+    assert fallback is not None
+    assert fallback.pk not in {assignee.pk, responsible.pk}
+    other = Tenant.objects.create(name="Outra firma", slug="outra-firma")
+    # PLATFORM_QUERY_OK: neither a portal seat here nor another firm's seat counts.
+    Membership.objects.create(
+        tenant=tenant, user=assignee, role="client_collaborator", client=client
+    )
+    Membership.objects.create(tenant=other, user=assignee, role="staff_accountant")
+    if seat == "deactivated":
+        # PLATFORM_QUERY_OK: a deactivated firm seat is kept; the system opener's.
+        firm = Membership.objects.filter(tenant=tenant, user=assignee, client=None)
+        firm.update(is_active=False)
+    if seat.endswith("removed"):
+        _remove_seats(tenant=tenant, user=assignee)
+    if seat == "both-removed":
+        _remove_seats(tenant=tenant, user=responsible)
+    owners = {"assignee-removed": responsible, "both-removed": fallback}
+    return cycle, assignee, owners.get(seat, assignee)
+
+
+def _first_exception(
+    world: World, monkeypatch: pytest.MonkeyPatch, cycle: ServiceCycle, owner: User
+) -> list[tuple[Any, ...]]:
+    """P1's real cycle work, or on a parent without that route its exact pair."""
+    recorder, emit = _lapses(world, monkeypatch, "DAS000000000046", 2)
+    third = _receipt_grant(recorder, emit, monkeypatch)
+    _expire_grant(third)
+    outcome = _outcome(lambda: _present_lapse(third, "claim"))
+    payment = _payment(world, "DAS000000000046")
+    key = payments.receipt_request_key(payment)
+    tenant, client = world.termo.tenant, world.termo.client
+    with tenant_context(tenant.pk):
+        call = ProviderCall.objects.get(client=client, request_key=key)
+        assert (outcome, call.state) == ("returned", CallState.FAILED)  # P1 ended first
+        pair = [str(call.pk), str(payment)]
+        if not CycleException.objects.filter(subject_ref=call.pk).exists():
+            seeded = CycleException.objects.create(
+                tenant=tenant,
+                client=client,
+                cycle=cycle,
+                reason_code=UNISSUED,
+                subject_ref=call.pk,
+                owner=owner,
+                review_on=timezone.localdate(),
+            )
+            ExceptionInternal.objects.create(
+                tenant=tenant,
+                client=client,
+                exception=seeded,
+                next_action="P1",
+                evidence_refs=pair,
+            )
+    first = _receipt_exceptions(world)
+    assert [(row[2], row[3], row[8]) for row in first] == [(call.pk, owner.pk, pair)]
+    return first
 
 
 def _outcome(action: Callable[[], object]) -> str:
@@ -2576,7 +2692,10 @@ def test_the_bound_assigns_its_failed_receipt_before_the_budget(
         new = ("aberta", "SP-COMP", pair, owner.pk, today, 1)
         assert [row[1:7] for row in work] == [new]
     locked = [["ExclusiveLock"]] * (site == "admission")
-    assert (at_work, admitted) == ([[]] * (1 + bool(joined)), locked)
+    assert ([modes for _, modes in at_work], admitted) == (
+        [[]] * (1 + bool(joined)),
+        locked,
+    )
     assert [fault for phase in transactions for fault in conform(phase)] == []
     taken = {(lock.table, lock.mode) for phase in transactions for lock in phase}
     assert ((IntegrationIssue._meta.db_table, "UPDATE") in taken) == bool(joined)
@@ -2593,11 +2712,242 @@ def test_the_bound_assigns_its_failed_receipt_before_the_budget(
     )
 
 
+@pytest.mark.parametrize("seat", SEATS)
+def test_a_first_401_on_an_assigned_cycle_is_owned_by_its_seated_link(
+    world: World, monkeypatch: pytest.MonkeyPatch, seat: str
+) -> None:
+    # Given an open cycle whose assignee, responsible and fallback are three people,
+    # the `seat` history, and P1's receipt that already failed at the bound with
+    # its cycle work (review :6053 findings 1 and 3, :6076).
+    cycle, assignee, owner = _seat_history(world, seat)
+    first, issues = _first_exception(world, monkeypatch, cycle, owner), _issues(world)
+    recorder, emit = _receipt(world, monkeypatch)
+    lapsed = _receipt_grant(recorder, emit, monkeypatch)
+    _expire_grant(lapsed)
+    _present_lapse(lapsed, "claim")
+    retry = _receipt_grant(recorder, emit, monkeypatch, send_first=True)
+    paid_history, before = _slot(retry), _receipt_call(retry)
+    assert (before.abandoned_leases, _observed(recorder.trace[-1])) == (1, [FIRST_401])
+    _expire_grant(retry)
+    _present_lapse(retry, "dispatch")
+    last = _receipt_grant(recorder, emit, monkeypatch)
+    held = _slot(last, 2)
+    _expire_grant(last)
+    # When its last grant lapses unsent.
+    with _budget_at_work() as at_work:
+        outcome = _outcome(lambda: _present_lapse(last, "claim"))
+    # Then the same call ends, its paid first 401 kept, and only the last slot goes.
+    ended = _receipt_call(last)
+    assert (outcome, ended.pk, ended.state, ended.attempts) == (
+        "returned",
+        before.pk,
+        CallState.FAILED,
+        1,
+    )
+    assert (ended.abandoned_leases, ended.provider_code) == (3, "limite_pre_despacho")
+    assert (ended.billed, ended.settled_microbrl, ended.http_status) == (
+        before.billed,
+        before.settled_microbrl,
+        before.http_status,
+    )
+    assert (_slot(last).version, _slot(last, 2).pk, _slot(last, 2).state) == (
+        paid_history.version,
+        held.pk,
+        "released",
+    )
+    # And its seated link owns P2's pair on the cycle before the budget, told only
+    # that the last grant expired unsent; P1's work, the issues and the cycle stay.
+    payment = str(_payment(world, "DAS000000000045"))
+    opened = _receipt_exceptions(world)
+    new = (cycle.pk, ended.pk, owner.pk, timezone.localdate(), "aberta", 1)
+    assert (opened[:1], [(row[1:7], row[8]) for row in opened[1:]]) == (
+        first,
+        [(new, [str(ended.pk), payment])],
+    )
+    told = ("expirou sem ser usada", "nada foi cobrado", "chegou a ser enviado")
+    assert [phrase in opened[-1][9] for phrase in told] == [True, False, False]
+    with tenant_context(world.termo.tenant.pk):
+        assigned = ServiceCycle.objects.get(pk=cycle.pk).owner_id
+    assert all(not modes for _, modes in at_work)
+    sampled = (ServiceCycle, CycleException, ExceptionInternal)
+    assert {table for table, _ in at_work} == {m._meta.db_table for m in sampled}
+    assert (_issues(world), assigned) == (issues, assignee.pk)
+    # And a later delivery neither sends nor assigns it again.
+    recorder.run("redelivered", emit)
+    assert _receipt_exceptions(world) == opened
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[*[GRANT_DIED] * 3, ("returned", ended.pk, CallState.FAILED)],
+        sends=1,
+        owned=frozenset({RECEIPT_EXCEPTION}),
+    )
+    assert _observed(recorder.trace[-1]) == [FIRST_401]
+
+
+@pytest.mark.parametrize("site", ["claim", "admission"])
+def test_the_bound_opens_its_cycle_work_before_the_budget(
+    world: World, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    # Given an open cycle assigned to its own accountant and a receipt whose first
+    # two grants lapsed unsent (review :6076: the cycle route).
+    cycle, assignee = _assigned_cycle(world)
+    recorder, emit = _lapses(world, monkeypatch, "DAS000000000045", 2)
+    third = _receipt_grant(recorder, emit, monkeypatch)
+    held = _slot(third)
+    admitted = _lapse_in_admission(monkeypatch) if site == "admission" else []
+    if site == "claim":
+        _expire_grant(third)
+    # When its third lease lapses before the claim, or once admission holds the budget.
+    with _budget_at_work() as at_work, LockRecorder().transactions() as transactions:
+        site_ = "dispatch" if site == "admission" else "claim"
+        outcome = _outcome(lambda: _present_lapse(third, site_))
+    # Then it ends and releases its exact slot.
+    ended, payment = _receipt_call(third), _payment(world, "DAS000000000045")
+    assert (ended.state, ended.provider_code, ended.abandoned_leases) == (
+        CallState.FAILED,
+        "limite_pre_despacho",
+        3,
+    )
+    assert (_slot(third).pk, _slot(third).state, world.budget().reserved) == (
+        held.pk,
+        "released",
+        0,
+    )
+    # And the assignee's exception binds call and payment in the ending's own
+    # transaction, written before it takes the budget lock.
+    pair = [str(ended.pk), str(payment)]
+    new = (cycle.pk, ended.pk, assignee.pk, timezone.localdate(), "aberta", 1)
+    opened = _receipt_exceptions(world)
+    assert [(row[1:7], row[8]) for row in opened] == [(new, pair)]
+    locked = [["ExclusiveLock"]] * (site == "admission")
+    assert (outcome, admitted) == ("returned", locked)
+    assert at_work[:1] == [(ServiceCycle._meta.db_table, [])]
+    work = (CycleException._meta.db_table, ExceptionInternal._meta.db_table)
+    assert [(table, modes) for table, modes in at_work if table in work] == [
+        (table, []) for table in work
+    ]
+    order = [
+        [
+            lock.table
+            for lock in phase
+            if (lock.table in work and lock.mode == "INSERT") or lock.table == "240110"
+        ]
+        for phase in transactions
+        if any(lock.table in work for lock in phase)
+    ]
+    assert [(tables[:2], "240110" in tables[2:]) for tables in order] == [
+        (list(work), True)
+    ]
+    assert [fault for phase in transactions for fault in conform(phase)] == []
+    assert _receipt_work(world) == []
+    # And a later delivery neither sends nor opens it again.
+    recorder.run("redelivered", emit)
+    assert _receipt_exceptions(world) == opened
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[*[GRANT_DIED] * 3, ("returned", ended.pk, CallState.FAILED)],
+        sends=0,
+        owned=frozenset({RECEIPT_EXCEPTION}),
+    )
+    if site == "claim":
+        with tenant_context(third.tenant_id):
+            payments.own_unissued_receipt(ended)
+        assert (_receipt_exceptions(world), _receipt_work(world)) == (opened, [])
+
+
+@pytest.mark.parametrize("fallback", ["new", "joined"])
+def test_cancellation_winning_the_cycle_lock_routes_receipt_to_an_issue(
+    world: World, monkeypatch: pytest.MonkeyPatch, fallback: str
+) -> None:
+    prior = _first_item(world, monkeypatch)[0] if fallback == "joined" else None
+    cycle, assignee = _assigned_cycle(world)
+    recorder, ticket = _third_receipt_grant(world, monkeypatch)
+    before, held = _receipt_call(ticket), _slot(ticket)
+    tenant, actor = world.termo.tenant.pk, world.termo.actor
+    version = cycle.version
+
+    def cancel() -> None:
+        with tenant_context(tenant):
+            transition_cycle(
+                actor, cycle.pk, CycleState.CANCELLED, expected_version=version
+            )
+
+    locked = Gate("cancel", {"locked": ("after", lock_on(ServiceCycle))}, pause=True)
+    select = r'FROM "cycles_servicecycle" .*"cycles_servicecycle"\."client_id" = %s'
+    listed = Gate("receipt", {"listed": ("after", select)})
+    acquired = Gate("receipt", {"acquired": ("after", lock_on(ServiceCycle))})
+    # Let discovery read the open row while cancellation holds the lock. The
+    # receipt cannot acquire that lock until the cancellation transaction commits.
+    receipt = Session(
+        "receipt", lambda: _present_lapse(ticket, "claim"), listed, acquired
+    )
+    ends = race((Session("cancel", cancel, locked), locked), (receipt, listed))
+    assert (locked.fired, listed.fired, ends) == (
+        "locked",
+        "listed",
+        {"cancel": RETURNED, "receipt": RETURNED},
+    )
+    ended, released = _receipt_call(ticket), _slot(ticket)
+    assert (ended.pk, ended.state, ended.abandoned_leases, ended.provider_code) == (
+        before.pk,
+        CallState.FAILED,
+        3,
+        "limite_pre_despacho",
+    )
+    assert (ended.fence, ended.lease_owner, ended.lease_until) == (
+        ticket.fence + 1,
+        None,
+        None,
+    )
+    assert (released.pk, released.state, released.version, world.budget().reserved) == (
+        held.pk,
+        "released",
+        held.version + 1,
+        0,
+    )
+    with tenant_context(tenant):
+        cycle.refresh_from_db()
+        assert (cycle.state, cycle.version, cycle.owner_id) == (
+            CycleState.CANCELLED,
+            version + 1,
+            assignee.pk,
+        )
+        assert not CycleException.objects.filter(cycle=cycle).exists()
+    assert _receipt_exceptions(world) == []
+    payment = _payment(world, "DAS000000000045")
+    pair, work = [str(ended.pk), str(payment)], _receipt_work(world)
+    if prior is None:
+        assert [row[1:7] for row in work] == [
+            ("aberta", "SP-COMP", pair, actor.pk, timezone.localdate(), 1)
+        ]
+    else:
+        assert [row[:7] for row in work] == [
+            (*prior[:3], [*prior[3], *pair], *prior[4:6], prior[6] + 1)
+        ]
+        assert work[0][7] > prior[7]
+    assert acquired.fired == "acquired"
+    stored = _kept(tenant, ended.pk)
+    recorder.run(
+        "redelivered",
+        lambda: payments.emit_payment_receipt(tenant, payment, actor.pk),
+    )
+    assert _kept(tenant, ended.pk) == stored
+    assert (_receipt_work(world), _receipt_exceptions(world)) == (work, [])
+    assert world.sent("/Emitir") == []
+    _assert_receipt_recovery(
+        recorder,
+        passes=[*[GRANT_DIED] * 3, ("returned", ended.pk, CallState.FAILED)],
+        sends=0,
+    )
+
+
 @pytest.mark.parametrize("other", ["client", "operation", "cycle", "cycle-seatless"])
 def test_the_bound_owns_only_its_own_clients_receipt(world: World, other: str) -> None:
     # Given A's payment key K held by client B's SP-COMP intent with no payment of
     # B's (client), A's own page operation (operation), or A's receipt while A has
-    # an open cycle whose assignee may have lost the seat (cycle: E-3a2b's, :6076).
+    # an open cycle whose assignee may have lost the seat (cycle: the cycle's work).
     tenant, client = world.termo.tenant.pk, world.termo.client
     world.script(pagtoweb_support.page([pagtoweb_support.item("DAS000000000045")]))
     world.consult()
@@ -2629,7 +2979,8 @@ def test_the_bound_owns_only_its_own_clients_receipt(world: World, other: str) -
     assert ticket is not None
     _expire_grant(ticket)
     outcome = _outcome(lambda: _present_lapse(ticket, "claim"))
-    # Then it still ends and releases its slot; no receipt work, and A's is kept.
+    # Then it still ends and releases its slot; only A's open cycle gets receipt work
+    # (its seated link's, :6076), and A's call is kept.
     ended, slot = _receipt_call(ticket), _slot(ticket)
     assert (ended.client_id, ended.state, ended.abandoned_leases, slot.state) == (
         link.client_id,
@@ -2641,7 +2992,8 @@ def test_the_bound_owns_only_its_own_clients_receipt(world: World, other: str) -
     with tenant_context(tenant):
         issues = IntegrationIssue.objects.filter(reason=UNISSUED)
         exceptions = CycleException.objects.filter(reason_code=UNISSUED)
-        assert (issues.exists(), exceptions.exists()) == (False, False)
+        opened = (issues.exists(), exceptions.count())
+        assert opened == (False, other.startswith("cycle"))
     assert (outcome, world.sent("/Emitir"), client.pk != link.client_id) == (
         "returned",
         [],
@@ -2687,7 +3039,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-3a2b", "E-3b", "E-3c", "F", "G"})
+LATER: Final = frozenset({"E-3b", "E-3c", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
@@ -2706,8 +3058,7 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     **modes.CELLS,  # D-i: the modes (K1), the finalizers (K2, K3), the page's claim
     **order.CELLS,  # D-ii: the guide's client (K6), SITFIS's reports (K7), K8, K9
     ("lease-expiry", "termo"): test_an_unopened_termo_lease_cannot_own_uncertainty,
-    # The core bounds the receipt; E-3a2b owns its open-cycle work and late 401.
-    ("lease-expiry", "receipt"): "E-3a2b",
+    ("lease-expiry", "receipt"): test_the_bound_opens_its_cycle_work_before_the_budget,
     **{
         (cut, "receipt"): test_a_refused_receipt_decides_its_payments_existing_call
         for cut in ("busy", "link-lost", "termo-lost", "actor-lost")
@@ -2763,7 +3114,7 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
-    assert frozenset({"E-3a2b", "E-3b", "E-3c", "F", "G"}) == LATER  # review :6076
+    assert frozenset({"E-3b", "E-3c", "F", "G"}) == LATER  # review :6076
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
     assert set(CELLS) <= grid
