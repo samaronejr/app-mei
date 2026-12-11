@@ -13,6 +13,7 @@ import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models.signals import pre_save
+from django.urls import reverse
 from django.utils import timezone
 
 from apps.authz.approvals import APPROVE, lock_authorities
@@ -283,6 +284,7 @@ def test_batch_approval_freezes_exact_keys_revision_digests_authority_and_cost(
     assert proposal.input_spec["provider_link_id"] == str(world.capture.link.pk)
     assert frozen["approval_rule"]["separation_of_duties"] is True
     assert frozen["destination"]["account_id"] == str(world.capture.link.connection_id)
+    assert frozen["payload"]["event_type"] == "ciencia"
     assert frozen["payload"]["environment"] == "fake"
     assert frozen["payload"]["maximum_cost_microbrl"] == 0
     assert frozen["authorization"]["client_authority"]["id"] == str(world.authority.pk)
@@ -442,6 +444,23 @@ def test_execution_invalidates_changed_approved_inputs_before_queuing(
     assert world.calls() == []
 
 
+@pytest.mark.django_db(transaction=True)
+def test_owner_revalidates_the_changed_focus_company_ref(world: CienciaWorld) -> None:
+    proposal = world.approved()
+    link = world.capture.link
+    with tenant_context(world.tenant_id):
+        links = ClientProviderLink.objects.filter(pk=link.pk)
+        links.update(provider_company_ref=str(int(link.provider_company_ref) + 1))
+        result = revalidate(
+            world.graph.actor, proposal.pk, expected_version=proposal.version
+        )
+        assert not ActionExecution.objects.filter(proposal=proposal).exists()
+    assert result.proposal.state == "invalidada"
+    assert not result.executable
+    assert [reason.code for reason in result.reasons] == ["payload_changed"]
+    assert world.calls() == []
+
+
 # 22-07a: an approved batch is only queued, inside the execution transaction.
 
 REGISTRATION = b'{"tipo":"ciencia"}'
@@ -460,8 +479,17 @@ def test_executor_queues_one_unsent_registration_per_key(world: CienciaWorld) ->
         ClientProviderLink.objects.filter(pk=link.pk).update(
             version=5, credential_generation=7
         )
+    setup = world.capture.setup
+    owner = setup.firm()
+    cycle_page = owner.get(reverse("cycle-detail", args=[setup.cycle.pk]))
+    action = reverse("proposal-create", args=[setup.cycle.pk])
+    assert cycle_page.status_code == 200
+    html = cycle_page.content.decode()
+    label = "Registrar ciencia (lote)"
+    assert f'href="{action}?acao=fiscal_manifestation">{label}</a>' in html
     proposal = world.queued()
     calls = world.calls()
+    assert len(calls) == 3
     with tenant_context(world.tenant_id):
         marker = ActionExecution.objects.get(proposal=proposal)
         events = CycleEvent.objects.filter(aggregate_id=proposal.pk)
@@ -515,6 +543,11 @@ def test_executor_queues_one_unsent_registration_per_key(world: CienciaWorld) ->
         )
         for row in world.documents
     }
+    card = owner.get(reverse("approval-card", args=[proposal.pk]))
+    assert card.status_code == 200
+    html = card.content.decode()
+    assert "Na fila" in html
+    assert "ciencia_registrada" not in html
     with tenant_context(world.tenant_id):
         replay = execute(
             world.graph.staff, proposal.pk, expected_version=proposal.version
@@ -633,6 +666,23 @@ def test_a_batch_is_refused_unless_every_bound_fact_qualifies(
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("defect", ["revoked-without-evidence", "period"])
+def test_original_masked_fiscal_inputs_remain_refused(
+    world: CienciaWorld,
+    defect: str,
+) -> None:
+    documents = world.documents
+    expected: tuple[type[Exception], ...] = (BuildError, PermissionDenied)
+    if defect == "revoked-without-evidence":
+        _supersede_authority(world, "revogada", evidence=False)
+    else:
+        documents, expected = _break(world, "period")[:1], (BuildError,)
+    result = world.attempt(documents=documents)
+    assert isinstance(result, expected), result
+    assert world.calls() == []
+
+
+@pytest.mark.django_db(transaction=True)
 def test_a_valid_alphanumeric_nfe_key_can_be_frozen_in_the_approval(
     world: CienciaWorld,
 ) -> None:
@@ -647,6 +697,9 @@ def test_a_valid_alphanumeric_nfe_key_can_be_frozen_in_the_approval(
     proposal = world.proposal(documents=(document,))
     frozen = json.loads(bytes(proposal.manifest_bytes))
     assert [row["chave"] for row in frozen["documents"]] == [chave]
+    assert document.current_revision_id is not None
+    (entry,) = frozen["documents"]
+    assert entry["fiscal_revision_id"] == str(document.current_revision_id)
 
 
 @pytest.mark.django_db(transaction=True)

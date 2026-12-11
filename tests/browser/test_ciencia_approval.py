@@ -80,11 +80,23 @@ def test_second_member_reads_approves_and_queues_the_exact_batch(
     expect(
         initiator.page.get_by_role("button", name="Aprovar estes efeitos")
     ).to_have_count(0)
+    expect(
+        initiator.page.get_by_text(
+            "Outra pessoa autorizada precisa aprovar esta versão.", exact=True
+        )
+    ).to_be_visible()
     _snapshot(initiator, "AXRM-022-approval-card-initiator")
 
     opened = open_page(live, world.graph.actor)
     opened.goto(path)
     page = opened.page
+    expect(page.locator("[data-approval-card]")).to_be_visible()
+    expect(
+        page.get_by_role("heading", name="Registrar ciencia (lote)", exact=True)
+    ).to_be_visible()
+    expect(
+        page.get_by_text("Quem propôs não pode aprovar esta versão.")
+    ).to_be_visible()
     rows = page.locator("[data-frozen-fiscal-document]")
     expect(rows).to_have_count(3)
     for document in world.documents:
@@ -148,6 +160,7 @@ def test_mixed_batch_keeps_conclusive_evidence_with_its_key(
         follow_up.get_by_label("Data do registro oficial").fill("2026-09-20")
         follow_up.get_by_label("Protocolo oficial").fill("891170005150285")
         follow_up.get_by_role("button", name="Registrar evidência desta chave").click()
+        expect(follow_up.locator("[data-conclusive-resolved]")).to_be_visible()
         expect(follow_up.locator("[data-conclusive-resolved]")).to_contain_text(
             "Evento oficial: Confirmação da operação"
         )

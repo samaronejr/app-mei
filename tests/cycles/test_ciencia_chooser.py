@@ -122,6 +122,25 @@ def _summary_in(
     return row
 
 
+def test_proposal_form_defaults_to_72_hours_and_lists_exact_summary_details(
+    world: CienciaWorld,
+) -> None:
+    response = world.capture.setup.firm().get(_url(world))
+    assert response.status_code == 200
+    assert response.context is not None
+    form = response.context["form"]
+    assert form.initial["action_kind"] == "fiscal_manifestation"
+    assert form.initial["expires_at"] == "2026-09-23T09:00"
+    html = response.content.decode()
+    for document in world.documents:
+        assert document.document_key in html
+    assert "Synthetic issuer" in html
+    assert "1500.25" in html or "1.500,25" in html
+    assert "15/09/2026" in html
+    assert "ciencia" in html.lower()
+    assert "Registrar ciencia (lote)" in html
+
+
 def test_chooser_offers_only_current_exact_received_summaries(
     world: CienciaWorld,
 ) -> None:

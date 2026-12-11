@@ -14,6 +14,7 @@ import pytest
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.executors import execute
 from apps.cycles.models import ActionExecution, ExceptionInternal
+from apps.cycles.models import Exception as CycleException
 from apps.cycles.scanning import FakeScanner
 from apps.integrations.call_models import CallState, ProviderEffectBarrier
 from apps.integrations.ciencia_models import CienciaRecord
@@ -163,6 +164,10 @@ def test_happy_three_exact_approved_summaries_register_then_next_sync_keeps_xml(
         expected_originals = [(key(i), sha256(xml(i)).hexdigest()) for i in indexes]
         assert sorted(retained) == sorted(expected_originals)
         retained_count = len(retained)
+        followups = CycleException.objects.filter(
+            reason_code=FOLLOW_UP, subject_ref=proposal.pk
+        )
+        assert followups.count() == 1
     duties = _verified_duties(proposal, expected, state=CallState.SUCCESS)
     _receipt(
         "happy",
@@ -178,16 +183,20 @@ def test_happy_three_exact_approved_summaries_register_then_next_sync_keeps_xml(
 def test_failure_changed_revision_posts_nothing_and_reset_reconciles_without_retry(
     settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    world = ciencia_world(settings, tmp_path, monkeypatch, received=1)
+    world = ciencia_world(settings, tmp_path, monkeypatch, received=3)
     api = ciencia_api()
     invalidated = world.approved()
+    frozen = json.loads(bytes(invalidated.manifest_bytes))["documents"]
+    assert [row["chave"] for row in frozen] == [key(1), key(2), key(3)]
     changed = world.ingest_summary(total="1750.25")
+    assert changed.current_revision_id != world.documents[0].current_revision_id
     with FakeFocus(()) as untouched, tenant_context(world.tenant_id):
         settings.FOCUS_FAKE_ORIGIN = untouched.origin
         result = execute(
             world.graph.staff, invalidated.pk, expected_version=invalidated.version
         )
         assert (result.executed, result.proposal.state) == (False, "invalidada")
+        assert not ActionExecution.objects.filter(proposal=invalidated).exists()
         assert (untouched.requests, world.provider_rows()) == ([], (0, 0, 0))
 
     world.documents = (changed,)
@@ -203,6 +212,11 @@ def test_failure_changed_revision_posts_nothing_and_reset_reconciles_without_ret
         assert api.reconcile_ciencia(world.tenant_id, call.pk) is True
         _wire(fake, [1])
     duties = _verified_duties(proposal, {key(1)}, state=CallState.RECONCILED)
+    with tenant_context(world.tenant_id):
+        followups = CycleException.objects.filter(
+            reason_code=FOLLOW_UP, subject_ref=proposal.pk
+        )
+        assert followups.count() == 1
     _receipt(
         "failure",
         changed_revision_execution="invalidada",

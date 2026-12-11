@@ -1,7 +1,7 @@
 """Select and independently approve a received batch at both browser widths."""
 
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -105,6 +105,23 @@ def test_initiator_freezes_exact_choices_and_a_second_member_approves(
         assert bytes(proposal.manifest_bytes) == frozen
     assert world.provider_rows() == (0, 0, 0)
     _snapshot(approver, "AXRM-022-exact-chooser-approved")
+
+
+def test_expired_legal_window_is_unselectable_at_both_widths(
+    open_page: Callable[[LiveFirm, User | None], BrowserPage],
+    desk: tuple[CienciaWorld, LiveFirm],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, live = desk
+    cutoff = datetime(2026, 9, 26, 3, tzinfo=UTC)
+    monkeypatch.setattr(timezone, "now", lambda: cutoff)
+    owner = open_page(live, world.graph.actor)
+    _open_chooser(owner, live, world)
+    expect(
+        owner.page.get_by_role("heading", name="Prazo de Ciência encerrado")
+    ).to_be_visible()
+    expect(owner.page.locator('input[name="fiscal_documents"]')).to_have_count(0)
+    _snapshot(owner, "AXRM-022-approval-card-expired-chooser")
 
 
 def test_expired_choices_have_the_private_xml_alternative(
