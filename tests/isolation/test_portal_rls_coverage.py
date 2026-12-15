@@ -88,7 +88,7 @@ RUNTIME_ROLE = "app_runtime"
 # AXRM-021 adds three capture records and one exact-revision review.
 # AXRM-022 adds the client-paired, independently portal-denied recovery identity.
 # AXRM-022 22-05 i(b) adds the portal-denied review case and its members: 95 + 2.
-EXPECTED_TENANT_TABLE_COUNT = 97
+EXPECTED_TENANT_TABLE_COUNT = 98
 EXACT_EFFECT_PRIVATE_TABLES: Final = frozenset(
     {
         "cycles_actionproposal",
@@ -131,6 +131,7 @@ EXACT_EFFECT_PRIVATE_TABLES: Final = frozenset(
         "obligations_revisionartifact",
         "obligations_fiscalauthorizationhold",
         "obligations_fiscalholdmember",
+        "obligations_fiscaleffectivechange",
         "cycles_fiscaldocumentreview",
         "integrations_syncstream",
         "integrations_syncrun",
@@ -664,6 +665,7 @@ STATIC_ONLY_TABLES: Final[frozenset[str]] = frozenset(
         "obligations_revisionartifact",
         "obligations_fiscalauthorizationhold",
         "obligations_fiscalholdmember",
+        "obligations_fiscaleffectivechange",
         # AXRM-021: capture records and exact-revision reviews are portal NONE.
         "integrations_syncstream",
         "integrations_syncrun",
