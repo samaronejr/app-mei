@@ -33,23 +33,23 @@ jobs:
     # 38537217704). Both pytest steps therefore use every runner CPU (pytest-xdist, one test
     # database per worker, whole files per worker) instead of a longer ceiling.
     # AXRM-003: this job then used 65m51s of the 75 (run 38638197711), so the default suite
-    # is split by directory between this job (tests/cycles, tests/delivery,
-    # tests/integrations) and `test-rest` (everything else), which run in parallel. The
-    # two selections are exact complements: the paths listed here are the --ignore list
-    # there (tests/ops/test_ci_workflow_shape.py). The job id and name stay as they are
-    # because branch protection requires this check.
+    # was split by directory between this job and `test-rest`. The job id and name
+    # stay as they are because branch protection requires this check.
     # AXRM-022 22-06: this job then took 92 minutes on pull request #170 (run 46950597537),
     # so the isolation suite and the CNPJ pack moved out to `test-isolation` (ruling of
     # the AXRM-022 gate review: split the job rather than raise the ceiling). The ceiling
     # stays at 100; the name keeps "isolation" only because the required check is
     # matched by name.
+    # AXRM-024 D-014: after #219 hit 100 minutes, keep cycles and delivery here
+    # and run integrations in parallel. `test-rest` excludes all three suites
+    # and the isolation/CNPJ pack (tests/ops/test_ci_workflow_shape.py).
     timeout-minutes: 100
 
     # Every credential below is a workflow-local literal for a container that is
     # destroyed when the job ends. Nothing here exists outside this runner, and no
     # real credential may ever be added to this file — production secrets live in
     # the deployment environment (T-022), not in CI.
-    services:
+    services: &test-services
       postgres:
         image: postgres:16
         env:
@@ -73,7 +73,7 @@ jobs:
           --health-timeout 5s
           --health-retries 20
 
-    env:
+    env: &test-env
       # config.settings.base reads a dotenv file when one exists. The runner has no
       # .env, but pointing this at a path that cannot exist makes that explicit
       # rather than incidental — the job is configured by these variables alone.
@@ -98,14 +98,16 @@ jobs:
       CSRF_TRUSTED_ORIGINS: http://localhost:8000,http://127.0.0.1:8000
 
     steps:
-      - name: Checkout
+      - &test-checkout
+        name: Checkout
         uses: actions/checkout@v7
         with:
           # Stacked PRs validate their exact head; main PRs keep merge-ref testing.
           ref: ${{ startsWith(github.base_ref, 'axr1/') && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - name: Assert checked-out source identity
+      - &test-source
+        name: Assert checked-out source identity
         env:
           EXPECTED_SOURCE_SHA: ${{ startsWith(github.base_ref, 'axr1/') && github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -115,14 +117,16 @@ jobs:
             "$source_sha" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA" "$GITHUB_WORKFLOW_REF"
           test "$source_sha" = "$EXPECTED_SOURCE_SHA"
 
-      - name: Install uv
+      - &test-uv
+        name: Install uv
         uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.10.6"
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Install dependencies
+      - &test-dependencies
+        name: Install dependencies
         run: uv sync --frozen
 
       # GitHub Actions starts service containers BEFORE the repository is checked
@@ -133,7 +137,8 @@ jobs:
       # ops/sql/roles.sql is written idempotent: it now runs two different ways.
       #
       # This step must stay ahead of the first step that touches the database.
-      - name: Bootstrap database roles
+      - &test-bootstrap
+        name: Bootstrap database roles
         run: |
           psql "$SUPERUSER_DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/sql/roles.sql
           # pytest-django clones each test database from template1, so extensions
@@ -204,23 +209,15 @@ jobs:
           uv run python manage.py makemigrations --check --dry-run \
             --settings=config.settings.test
 
-      # The wall-clock budget is deselected here and runs in the next step instead:
-      # under coverage tracing and xdist load it measured the runner, not the scan.
       - name: Tests with coverage
         run: |
-          uv run pytest tests/cycles tests/delivery tests/integrations \
+          uv run pytest tests/cycles tests/delivery \
             -n auto --dist loadfile \
             --durations=50 \
             --durations-min=1.0 \
             --cov=apps --cov=config \
             --cov-report=term-missing --cov-report=xml \
             --deselect tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second
-
-      # The 256 KiB redaction budget stays at 1.0 s; it runs alone, without coverage.
-      # PR #113 measured 1.07 s for it inside the covered xdist run above, where the
-      # same scan takes about 0.16 s on its own (AXRM-011 review 14).
-      - name: Timing budgets without coverage
-        run: uv run pytest tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second -v
 
       # Asserted in the job, independently of the suite, because a roles.sql that
       # loses `GRANT app_runtime TO app_test` or drops NOBYPASSRLS makes every
@@ -230,7 +227,8 @@ jobs:
       # connects as app_test, which holds CREATEDB and BYPASSRLS by design, so
       # asserting against session_user would fail correctly-configured infrastructure.
       # What governs policy evaluation is the EFFECTIVE role after SET ROLE.
-      - name: Assert effective role cannot bypass RLS
+      - &test-rls
+        name: Assert effective role cannot bypass RLS
         run: |
           psql "postgres://app_test:${APP_TEST_PASSWORD}@localhost:5432/app_mei" \
             -v ON_ERROR_STOP=1 <<'SQL'
@@ -283,10 +281,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  test-integrations:
+    name: Integration tests with coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    services: *test-services
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-source
+      - *test-uv
+      - *test-dependencies
+      - *test-bootstrap
+
+      - name: Tests with coverage
+        run: |
+          uv run pytest tests/integrations \
+            -n 4 --dist loadfile \
+            --durations=50 \
+            --durations-min=1.0 \
+            --cov=apps --cov=config \
+            --cov-report=term-missing --cov-report=xml \
+            --deselect tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second
+
+      # The 256 KiB redaction budget stays at 1.0 s; it runs alone, without coverage.
+      # PR #113 measured 1.07 s for it inside the covered xdist run above, where the
+      # same scan takes about 0.16 s on its own (AXRM-011 review 14).
+      - name: Timing budgets without coverage
+        run: uv run pytest tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second -v
+
+      - *test-rls
+
+      - name: Upload coverage
+        if: always() && hashFiles('coverage.xml') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-test-integrations-${{ github.run_id }}
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 7
+
   test-rest:
     name: Tests outside cycles, delivery and integrations
     runs-on: ubuntu-24.04
-    # The second half of the default suite (see the `test` job). Same ceiling, never more.
+    # The remainder of the default suite (see the `test` job). Same ceiling, never more.
     timeout-minutes: 100
 
     # The service containers, the env block and the guard steps (source identity, role
@@ -385,8 +423,8 @@ jobs:
           psql "${SUPERUSER_DATABASE_URL%/*}/template1" -v ON_ERROR_STOP=1 \
             -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm;'
 
-      # Every directory the `test` job selects is ignored here, and so is everything
-      # `test-isolation` selects; nothing else is. The flags, the timing-budget deselect
+      # Ignore exactly the selections of `test`, `test-integrations` and
+      # `test-isolation`. The flags, the timing-budget deselect
       # included, match the `test` job's exactly.
       - name: Tests with coverage
         run: |
@@ -829,7 +867,7 @@ jobs:
   deploy-pilot:
     name: Deploy to the pilot host (main only, after the gates above)
     runs-on: ubuntu-24.04
-    needs: [test, test-rest, test-isolation, container-smoke, browser]
+    needs: [test, test-rest, test-integrations, test-isolation, container-smoke, browser]
     # Both halves are load-bearing. `push` excludes pull_request runs, whose head is a
     # synthetic merge commit that exists on no branch and therefore cannot be checked
     # out on the box. The ref check excludes any branch a future trigger might add.
