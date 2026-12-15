@@ -1,0 +1,1071 @@
+"""Physical changes observed independently through the review reader."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date
+from hashlib import sha256
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from django.apps import apps
+from django.core.files.storage import default_storage
+from django.db import connection
+
+from apps.core.tenancy import tenant_context
+from apps.cycles.evidence import DocumentIntake
+from apps.cycles.fiscal_material import snapshot_rows
+from apps.cycles.records import Exception as CycleException
+from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.focus.capture_wire import response_key
+from apps.integrations.sync_models import SyncRun
+from apps.obligations.models import Document, FiscalDocument, FiscalRevision
+from tests.integrations.capture_fixtures import key
+from tests.integrations.test_capture_sync import world
+from tests.obligations.fiscal_fixtures import KEY, nfe, nfse, summary
+from tests.obligations.test_fiscal_documents import _staff, ingest, revision_of
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from uuid import UUID
+
+    from apps.integrations.sync_models import SyncStream
+    from tests.integrations.capture_fixtures import CaptureWorld
+
+__all__ = ["world"]
+pytestmark = pytest.mark.django_db(transaction=True)
+HEAD, INCIDENT, TERMINAL, ARTIFACT = "head", "incident", "terminal", "artifact"
+
+
+@dataclass
+class Cut:
+    fiscal: FiscalDocument
+    material: str
+    history: list[Any]
+
+    @property
+    def day(self) -> date | None:
+        row = self.fiscal
+        return row.issue_date if row.family == "nfe" else row.competence
+
+
+def cut(fiscal: FiscalDocument) -> Cut:
+    row = snapshot_rows(FiscalDocument.objects.filter(pk=fiscal.pk)).get()
+    changes = apps.get_model("obligations", "FiscalEffectiveChange")
+    history = list(changes.objects.filter(document=row).order_by("sequence"))
+    return Cut(row, row.review_material, history)
+
+
+def one_change(
+    before: Cut, after: Cut, cause: str, revision: UUID | None
+) -> tuple[UUID, int]:
+    assert before.fiscal.pk == after.fiscal.pk
+    assert before.material != after.material
+    assert len(after.history) == len(before.history) + 1
+    assert after.history[:-1] == before.history
+    change = after.history[-1]
+    assert change.sequence == len(after.history)
+    assert (change.document_id, change.client_id, change.tenant_id) == (
+        before.fiscal.pk,
+        before.fiscal.client_id,
+        before.fiscal.tenant_id,
+    )
+    assert (change.cause, change.revision_id) == (cause, revision)
+    assert (change.old_material, change.new_material) == (
+        before.material,
+        after.material,
+    )
+    assert (change.old_working_date, change.new_working_date) == (before.day, after.day)
+    return change.pk, change.sequence
+
+
+def artifacts(revision: FiscalRevision) -> set[tuple[str, str]]:
+    return set(revision.artifacts.values_list("role", "document__sha256"))
+
+
+def accounting(stream: SyncStream) -> tuple[str, int, int, str, int, int]:
+    stream.refresh_from_db()
+    run = SyncRun.objects.get(stream=stream)
+    return (
+        stream.committed_cursor,
+        stream.cursor_version,
+        stream.version,
+        run.end_cursor,
+        run.pages_committed,
+        run.documents_accounted,
+    )
+
+
+@contextmanager
+def refuse_cursor(stream: SyncStream, observe: Callable[[], None]) -> Iterator[None]:
+    checkpoints: list[tuple[str, int, int, str, int, int]] = []
+
+    def refuse(
+        execute: Callable[..., object],
+        sql: str,
+        params: object,
+        many: bool,
+        context: dict[str, Any],
+    ) -> object:
+        if sql.startswith('UPDATE "integrations_syncstream"'):
+            if '"cursor_version"' in sql.partition(" WHERE ")[2]:
+                assert connection.in_atomic_block
+                observe()
+                checkpoints.append(accounting(stream))
+                stream.cursor_version += 1
+                stream.save(update_fields=["cursor_version"])
+                result = execute(sql, params, many, context)
+                assert context["cursor"].rowcount == 0
+                return result
+            if checkpoints and '"status"' in sql:
+                # PageRefusedError rolled back the page. _finish bumps version next.
+                checkpoints.append(accounting(stream))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(refuse):
+        yield
+    assert checkpoints == [("0", 1, stream.version, "0", 0, 0)] * 2
+    with tenant_context(stream.tenant_id):
+        assert accounting(stream) == ("0", 1, checkpoints[0][2] + 1, "0", 0, 0)
+
+
+def assert_custody(world: CaptureWorld, page: bytes, *payloads: bytes) -> None:
+    for raw in (page, *payloads):
+        digest = sha256(raw).hexdigest()
+        call = ProviderCall.objects.get(link=world.link, response_digest=digest)
+        assert call.state == CallState.SUCCESS
+        with default_storage.open(response_key(call, page=raw == page), "rb") as stored:
+            assert stored.read() == raw
+        if raw != page:
+            staged = Document.objects.get(sha256=digest, portal_visible=False)
+            assert DocumentIntake.objects.filter(document=staged).exists()
+            with default_storage.open(staged.storage_key, "rb") as stored:
+                assert stored.read() == raw
+
+
+@pytest.mark.parametrize("terminal", ["cancelada", "substituida"])
+def test_a_cross_source_terminal_report_keeps_the_head_and_its_lineage(
+    world: CaptureWorld, terminal: str
+) -> None:
+    _staff(world.setup, nfe())
+    replacement = key(2) if terminal == "substituida" else ""
+    report = nfe() + b"\n"
+    with tenant_context(world.tenant_id):
+        fiscal = snapshot_rows(FiscalDocument.objects.all()).get()
+        staff_revision = revision_of(fiscal)
+        assert fiscal.current_origin == "importacao_equipe"
+        assert staff_revision.source_namespace == "equipe:nfe_recebidas"
+        assert staff_revision.receipt_ref == "fake-call-1"
+        assert fiscal.role_verification == "confirmed"
+        assert fiscal.fiscal_state == staff_revision.fiscal_state == "autorizada"
+        assert fiscal.revisions.count() == 1
+        # J has no occurrence storage. Never require it to reach the head predicate.
+        before = (
+            cut(fiscal)
+            if "fiscaleffectivechange" in apps.all_models["obligations"]
+            else Cut(fiscal, fiscal.review_material, [])
+        )
+    ingest(
+        world.setup,
+        version=2,
+        binding=world.link,
+        payload=report,
+        fiscal_state=terminal,
+        replacement_key=replacement,
+    )
+    with tenant_context(world.tenant_id):
+        current = FiscalDocument.objects.get(pk=fiscal.pk)
+        assert current.current_revision_id == staff_revision.pk
+        assert current.fiscal_state == terminal
+        incidents = CycleException.objects.filter(
+            reason_code="incidente_consistencia_fiscal"
+        )
+        assert not incidents.exists()
+        [reporting] = current.revisions.exclude(pk=staff_revision.pk)
+        assert reporting.source_namespace == "focus:nfe_recebidas"
+        assert reporting.provenance["status_basis"] == "provider_snapshot"
+        assert reporting.provenance["source"] == "captura"
+        assert reporting.fiscal_state == terminal
+        assert reporting.replacement_key == replacement
+        assert reporting.receipt_ref == "fake-call-2"
+        after = cut(current)
+    ingest(
+        world.setup,
+        version=3,
+        binding=world.link,
+        payload=report,
+        fiscal_state="autorizada",
+    )
+    with tenant_context(world.tenant_id):
+        current.refresh_from_db()
+        assert current.current_revision_id == staff_revision.pk
+        assert current.fiscal_state == "incerta"
+        assert incidents.exists()
+        for revision, raw in ((staff_revision, nfe()), (reporting, report)):
+            stored = current.revisions.get(pk=revision.pk)
+            assert stored.receipt_ref == revision.receipt_ref
+            assert stored.fiscal_state == revision.fiscal_state
+            assert artifacts(stored) == {("xml_original", sha256(raw).hexdigest())}
+        one_change(before, after, TERMINAL, reporting.pk)
+
+
+def test_a_same_version_summary_then_full_xml_stays_a_contradiction(
+    world: CaptureWorld,
+) -> None:
+    ingest(world.setup, head_summary=summary(), binding=world.link)
+    with tenant_context(world.tenant_id):
+        fiscal = FiscalDocument.objects.get()
+        original = revision_of(fiscal)
+        retained = artifacts(original)
+    ingest(world.setup, payload=nfe(), binding=world.link)
+    with tenant_context(world.tenant_id):
+        fiscal.refresh_from_db()
+        assert fiscal.current_revision_id == original.pk
+        assert fiscal.fiscal_state == "incerta"
+        assert fiscal.summary_only
+        assert fiscal.role_verification == "unconfirmed"
+        assert list(fiscal.revisions.all()) == [original]
+        assert artifacts(original) == retained
+        assert CycleException.objects.filter(
+            reason_code="incidente_consistencia_fiscal"
+        ).exists()
+
+
+@pytest.mark.parametrize(
+    "case", ["head", "contradiction", "attribution", "competence", "substitution"]
+)
+def test_each_effective_change_records_one_occurrence(
+    world: CaptureWorld, case: str
+) -> None:
+    service = case in {"competence", "substitution"}
+    role = "tomador" if service else "destinatario"
+    namespace = "focus:nfsen_recebidas" if service else "focus:nfe_recebidas"
+
+    def register(version: int, payload: bytes | None, **options: object) -> None:
+        ingest(
+            world.setup,
+            version=version,
+            payload=payload,
+            binding=world.link,
+            client_role=role,
+            source_namespace=namespace,
+            **options,
+        )
+
+    if case == "attribution":
+        register(1, None, head_summary=summary())
+    else:
+        register(1, nfse() if service else nfe())
+    if case == "substitution":
+        register(1, nfse().replace(KEY.encode(), key(2).encode()))
+    with tenant_context(world.tenant_id):
+        fiscal = FiscalDocument.objects.get(
+            document_key="NFS" + KEY if service else KEY
+        )
+        before = cut(fiscal)
+        prior = revision_of(before.fiscal)
+        saved = artifacts(prior)
+    if case == "substitution":
+        register(2, nfse(), fiscal_state="substituida", replacement_key="NFS" + key(2))
+    elif case == "competence":
+        register(2, nfse().replace(b"2026-09-01", b"2026-10-01"))
+    else:
+        register(1 if case == "contradiction" else 2, nfe(total="1600.00"))
+    with tenant_context(world.tenant_id):
+        after = cut(fiscal)
+        current = after.fiscal
+        head = revision_of(current)
+        if case == "contradiction":
+            assert head == prior
+            assert current.fiscal_state == "incerta"
+            assert current.revisions.count() == 1
+            one_change(before, after, INCIDENT, None)
+            return
+        assert head != prior
+        assert head.provider_version == "2"
+        if case == "competence":
+            assert (before.day, after.day) == (date(2026, 9, 1), date(2026, 10, 1))
+        if case == "attribution":
+            assert before.fiscal.summary_only
+            assert not current.summary_only
+            assert before.fiscal.role_verification == "unconfirmed"
+            assert current.role_verification == "confirmed"
+        if case == "substitution":
+            other = FiscalDocument.objects.get(document_key="NFS" + key(2))
+            assert other.pk != current.pk
+            assert head.replacement_key == other.document_key
+            assert current.fiscal_state == head.fiscal_state == "substituida"
+            assert head.provenance["source"] == "captura"
+            assert head.provenance["status_basis"] == "provider_snapshot"
+            assert artifacts(current.revisions.get(pk=prior.pk)) == saved
+        one_change(before, after, HEAD, head.pk)
+
+
+@pytest.mark.parametrize("case", ["duplicate", "stale"])
+def test_noise_records_no_effective_change(world: CaptureWorld, case: str) -> None:
+    fiscal = world.ingest(version=2)
+    with tenant_context(world.tenant_id):
+        before = cut(fiscal)
+    world.ingest(version=2 if case == "duplicate" else 1)
+    with tenant_context(world.tenant_id):
+        assert cut(fiscal) == before
+        assert (
+            FiscalDocument.objects.get().current_revision_id
+            == fiscal.current_revision_id
+        )
+        assert fiscal.revisions.count() == (1 if case == "duplicate" else 2)
+
+
+def _report(world: CaptureWorld, version: int) -> None:
+    ingest(
+        world.setup,
+        binding=world.link,
+        version=version,
+        payload=nfe() + b"\n",
+        fiscal_state="cancelada" if version == 2 else "autorizada",
+    )
+
+
+@pytest.mark.parametrize("case", ["contrary-authorization"])
+def test_reviewed_staff_revision_remains_the_chain_root(
+    world: CaptureWorld, case: str
+) -> None:
+    readers = __import__(
+        "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
+    )
+    scope = __import__("apps.cycles.fiscal_scope", fromlist=["review_head"])
+    _staff(world.setup, nfe())
+    with tenant_context(world.tenant_id):
+        fiscal = FiscalDocument.objects.get()
+    cycle = world.setup.cycle
+    root = readers.record_in(world, fiscal, cycle, "aceito")
+    _report(world, 2)
+    _report(world, 3)
+    with tenant_context(world.tenant_id):
+        fiscal.refresh_from_db()
+        head = scope.review_head(
+            cycle_id=cycle.pk, revision_id=fiscal.current_revision_id
+        ).first()
+        assert (head.pk if head else None) == root.pk
+        assert fiscal.fiscal_state == "incerta"
+        assert CycleException.objects.filter(
+            reason_code="incidente_consistencia_fiscal"
+        ).exists()
+        assert cut(fiscal).material != root.input_digest
+
+
+@contextmanager
+def _refused(*constraints: str) -> Iterator[None]:
+    db = __import__("django.db", fromlist=["transaction"])
+    with pytest.raises(db.DatabaseError) as error, db.transaction.atomic():
+        yield
+    cause = error.value.__cause__
+    assert cause.sqlstate == ("23503" if constraints else "42501")
+    if constraints:
+        assert cause.diag.constraint_name in constraints
+
+
+def _custody_catalog() -> tuple[str, str]:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT current_user, rolsuper, rolbypassrls, relrowsecurity, "
+            "relforcerowsecurity FROM pg_roles, pg_class WHERE rolname=current_user "
+            "AND pg_class.oid = 'obligations_fiscaleffectivechange'::regclass"
+        )
+        assert cursor.fetchone() == ("app_runtime", False, False, True, True)
+        cursor.execute(
+            "SELECT policyname, qual, with_check FROM pg_policies "
+            "WHERE tablename='obligations_fiscaleffectivechange' "
+            "AND permissive='RESTRICTIVE' AND cmd='ALL' "
+            "AND roles=ARRAY['app_portal']::name[] ORDER BY policyname"
+        )
+        client, deny = cursor.fetchall()
+        assert client[0].endswith("_portal_client_isolation")
+        assert all("client_id" in term for term in client[1:])
+        assert deny[0].endswith("_portal_denied")
+        assert deny[1:] == ("false", "false")
+        cursor.execute(
+            "SELECT conname, confrelid::regclass::text, "
+            "ARRAY(SELECT attname FROM pg_attribute WHERE attrelid=conrelid "
+            "AND attnum=ANY(conkey)) FROM pg_constraint WHERE contype='f' "
+            "AND conrelid='obligations_fiscaleffectivechange'::regclass"
+        )
+        paired = {
+            (parent, frozenset(cols)): name for name, parent, cols in cursor.fetchall()
+        }
+        fields = frozenset({"tenant_id", "client_id", "document_id"})
+        return (
+            paired["obligations_fiscaldocument", fields],
+            paired["obligations_fiscalrevision", fields | {"revision_id"}],
+        )
+
+
+@pytest.mark.parametrize("case", ["runtime-and-portal"])
+def test_effective_change_custody(world: CaptureWorld, case: str) -> None:
+    portal = __import__(
+        "tests.portal.request_fixtures", fromlist=["scoped_portal_cursor"]
+    )
+    foreign = __import__("uuid").uuid4()
+    fiscal = world.ingest()
+    world.ingest(version=2)
+    ingest(
+        world.setup,
+        binding=world.link,
+        payload=nfe().replace(KEY.encode(), key(2).encode()),
+    )
+    with tenant_context(world.tenant_id):
+        document_fk, revision_fk = _custody_catalog()
+        before = cut(fiscal)
+        row = before.history[-1]
+        assert row.revision_id == before.fiscal.current_revision_id
+        other = FiscalDocument.objects.get(document_key=key(2))
+        clone = type(row).objects.values().get(pk=row.pk)
+        del clone["id"]
+        clone["sequence"] += 1
+        with _refused(document_fk, revision_fk):
+            type(row).objects.create(
+                **(clone | {"client_id": world.setup.other_client.pk})
+            )
+        with _refused(revision_fk):
+            type(row).objects.create(
+                **(clone | {"revision_id": other.current_revision_id})
+            )
+        with _refused():
+            type(row).objects.create(**(clone | {"tenant_id": foreign}))
+        with connection.cursor() as cursor:
+            with _refused():
+                cursor.execute(
+                    "UPDATE obligations_fiscaleffectivechange "
+                    "SET sequence=sequence WHERE id=%s",
+                    [row.pk],
+                )
+            with _refused():
+                cursor.execute(
+                    "DELETE FROM obligations_fiscaleffectivechange WHERE id=%s",
+                    [row.pk],
+                )
+    lookup = "SELECT id FROM obligations_fiscaleffectivechange WHERE id=%s"
+    with tenant_context(foreign), connection.cursor() as cursor:
+        cursor.execute(lookup, [row.pk])
+        assert cursor.fetchall() == []
+    with portal.scoped_portal_cursor(world.tenant_id, fiscal.client_id) as cursor:
+        with _refused():
+            cursor.execute(lookup, [row.pk])
+        with _refused():
+            type(row).objects.create(**clone)
+    with tenant_context(world.tenant_id):
+        assert cut(fiscal) == before
+
+
+@pytest.mark.parametrize("terminal", ["cancelada", "substituida"])
+def test_successive_authorizations_cannot_erase_staff_terminal_report(
+    world: CaptureWorld, terminal: str
+) -> None:
+    readers = __import__(
+        "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
+    )
+    fixtures = __import__("tests.cycles.fiscal_review_fixtures", fromlist=["row_image"])
+    scope = __import__("apps.cycles.fiscal_scope", fromlist=["review_head"])
+    _staff(world.setup, nfe())
+    with tenant_context(world.tenant_id):
+        fiscal = FiscalDocument.objects.get(
+            role_verification="confirmed", summary_only=False
+        )
+        staff_revision = fiscal.revisions.get(
+            pk=revision_of(fiscal).pk,
+            source_namespace="equipe:nfe_recebidas",
+            provider_version="1",
+            fiscal_state="autorizada",
+        )
+    root = readers.record_in(world, fiscal, world.setup.cycle, "aceito")
+    replacement = key(2) if terminal == "substituida" else ""
+    payload = nfe() + b"\n"
+
+    def authorization(version: int) -> FiscalRevision:
+        return fiscal.revisions.get(
+            source_namespace="focus:nfe_recebidas",
+            provider_version=str(version),
+            fiscal_state="autorizada",
+        )
+
+    def terminal_report() -> UUID:
+        report = fiscal.revisions.get(
+            source_namespace="focus:nfe_recebidas",
+            provider_version="2",
+            fiscal_state=terminal,
+            replacement_key=replacement,
+            receipt_ref="fake-call-2",
+            provenance__status_basis="provider_snapshot",
+            provenance__source="captura",
+        )
+        assert artifacts(report) == {("xml_original", sha256(payload).hexdigest())}
+        return report.pk
+
+    def history(snapshot: Cut) -> list[tuple[Any, ...]]:
+        return [
+            tuple(getattr(row, field.attname) for field in row._meta.concrete_fields)
+            for row in snapshot.history
+        ]
+
+    with tenant_context(world.tenant_id):
+        saved = fixtures.row_image(root.pk)
+        initial = cut(fiscal)
+        assert initial.material == root.input_digest
+        assert not initial.history
+    ingest(
+        world.setup,
+        binding=world.link,
+        version=2,
+        payload=payload,
+        fiscal_state=terminal,
+        replacement_key=replacement,
+    )
+    with tenant_context(world.tenant_id):
+        reported = cut(fiscal)
+        assert reported.fiscal.current_revision_id == staff_revision.pk
+        assert reported.fiscal.fiscal_state == terminal
+        report_id = terminal_report()
+        one_change(initial, reported, TERMINAL, report_id)
+    _report(world, 3)
+    with tenant_context(world.tenant_id):
+        before = cut(fiscal)
+        assert before.fiscal.current_revision_id == staff_revision.pk
+        assert before.fiscal.fiscal_state == "incerta"
+        incidents = CycleException.objects.filter(
+            reason_code="incidente_consistencia_fiscal"
+        )
+        assert incidents.exists()
+        contrary = authorization(3)
+        one_change(reported, before, INCIDENT, contrary.pk)
+        prior_history = history(before)
+    _report(world, 4)
+    with tenant_context(world.tenant_id):
+        after = cut(fiscal)
+        assert after.fiscal.current_revision_id == staff_revision.pk
+        assert after.fiscal.fiscal_state == "incerta"
+        assert incidents.exists()
+        assert authorization(3).pk == contrary.pk != authorization(4).pk
+        assert terminal_report() == report_id
+        head = scope.review_head(
+            cycle_id=world.setup.cycle.pk, revision_id=staff_revision.pk
+        ).get()
+        assert head.pk == root.pk
+        assert fixtures.row_image(root.pk) == saved
+        assert after.material == before.material != root.input_digest
+        assert history(after) == prior_history
+
+
+_STATES = {
+    "A": "autorizada",
+    "C": "cancelada",
+    "S": "substituida",
+    "D": "denegada",
+    "U": "desconhecida",
+}
+_CONSISTENCY = "incidente_consistencia_fiscal"
+_DIVERGENCE = "documento_fiscal_divergente"
+
+
+@dataclass(frozen=True)
+class _Offer:
+    code: str
+    raw: bytes
+    staff: bool = False
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        namespace = "equipe:nfe_recebidas" if self.staff else "focus:nfe_recebidas"
+        return namespace, self.code[1:]
+
+    def submit(self, world: CaptureWorld) -> object:
+        namespace, version = self.identity
+        if self.staff:
+            return ingest(
+                world.setup,
+                source="importacao_equipe",
+                source_namespace=namespace,
+                provider="",
+                version=int(version),
+                payload=self.raw,
+            )
+        return ingest(
+            world.setup,
+            binding=world.link,
+            version=int(version),
+            payload=self.raw,
+            fiscal_state=_STATES[self.code[0]],
+            replacement_key=key(2) if self.code.startswith("S") else "",
+        )
+
+
+def _focus(code: str) -> _Offer:
+    return _Offer(code, nfe() + b"\n")
+
+
+@dataclass
+class _Stage(Cut):
+    """Eager values only: a later offer must not change an earlier observation."""
+
+    offer: _Offer
+    outcome: str
+    original: UUID
+    revisions: dict[tuple[str, str], dict[str, Any]]
+    links: set[tuple[UUID, UUID, UUID, str, str]]
+    heads: dict[UUID, str]
+    audits: dict[UUID, dict[str, str]]
+    problems: set[str]
+    reviews: list[bytes]
+    review_id: UUID | None
+
+    @property
+    def images(self) -> list[tuple[Any, ...]]:
+        return [
+            tuple(getattr(row, field.attname) for field in row._meta.concrete_fields)
+            for row in self.history
+        ]
+
+    def accepted_revision(self) -> UUID:
+        namespace, version = self.offer.identity
+        row = self.revisions[namespace, version]
+        assert row["tenant_id"] == self.fiscal.tenant_id
+        assert row["client_id"] == self.fiscal.client_id
+        assert row["document_id"] == self.fiscal.pk
+        assert row["receipt_ref"] == f"fake-call-{version}"
+        assert row["fiscal_state"] == _STATES[self.offer.code[0]]
+        replacement = key(2) if row["fiscal_state"] == "substituida" else ""
+        assert row["replacement_key"] == replacement
+        provenance = row["provenance"]
+        if self.offer.staff:
+            assert provenance["source"] == "importacao_equipe"
+            assert "status_basis" not in provenance
+        else:
+            assert provenance["source"] == "captura"
+            assert provenance["status_basis"] == "provider_snapshot"
+        revision_id: UUID = row["id"]
+        assert revision_id in {link[1] for link in self.links}
+        return revision_id
+
+
+def _observe(
+    world: CaptureWorld, fiscal: FiscalDocument, offer: _Offer, outcome: str
+) -> _Stage:
+    scope = __import__("apps.cycles.fiscal_scope", fromlist=["review_head"])
+    snapshot = cut(fiscal)
+    revisions = {
+        (r["source_namespace"], r["provider_version"]): dict(r)
+        for r in fiscal.revisions.values()
+    }
+    links = apps.get_model("obligations", "RevisionArtifact").objects.filter(
+        revision__document=fiscal
+    )
+    original = Document.objects.get(
+        client_id=fiscal.client_id,
+        portal_visible=False,
+        obligation__isnull=True,
+        sha256=sha256(offer.raw).hexdigest(),
+    )
+    audit = apps.get_model("audit", "Event")
+    events = audit.objects.filter(tenant_id=world.tenant_id)
+    heads = events.filter(
+        action="fiscal.head_changed",
+        object_type="FiscalRevision",
+        object_id__in=[str(r["id"]) for r in revisions.values()],
+    )
+    audits = events.filter(
+        action="fiscal.consistency_incident",
+        object_type="FiscalDocument",
+        object_id=str(fiscal.pk),
+    )
+    problems = CycleException.objects.filter(
+        client_id=fiscal.client_id,
+        cycle=world.setup.cycle,
+        subject_ref=fiscal.pk,
+        state="aberta",
+    )
+    current = scope.review_head(
+        cycle_id=world.setup.cycle.pk, revision_id=snapshot.fiscal.current_revision_id
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_catalog.record_send(r) FROM cycles_fiscaldocumentreview AS r "
+            "WHERE tenant_id = %s AND client_id = %s AND document_id = %s",
+            [world.tenant_id, fiscal.client_id, fiscal.pk],
+        )
+        reviews = [bytes(row[0]) for row in cursor.fetchall()]
+    return _Stage(
+        snapshot.fiscal,
+        snapshot.material,
+        snapshot.history,
+        offer,
+        outcome,
+        original.pk,
+        revisions,
+        set(
+            links.values_list(
+                "pk", "revision_id", "document_id", "role", "document__sha256"
+            )
+        ),
+        dict(heads.values_list("pk", "object_id")),
+        dict(audits.values_list("pk", "metadata")),
+        set(problems.values_list("reason_code", flat=True)),
+        reviews,
+        current.values_list("pk", flat=True).first(),
+    )
+
+
+@dataclass(frozen=True)
+class _Expected:
+    state: str
+    change: str | None = None
+    outcome: str = "accepted"
+    audit: bool = False
+    role: str = "confirmed"
+
+
+_FIRST_INCIDENT = _Expected("incerta", INCIDENT, audit=True)
+_CONFLICT = _Expected("incerta", INCIDENT, "conflict", audit=True)
+_REPEATED_INCIDENT = _Expected("incerta", audit=True)
+_AUTHORIZED_HEAD = _Expected("autorizada", HEAD)
+
+
+def _check_evidence(before: _Stage, after: _Stage, want: _Expected) -> UUID | None:
+    assert after.outcome == want.outcome
+    for identity, row in before.revisions.items():
+        assert after.revisions[identity] == row
+    assert before.links <= after.links
+    if want.outcome != "accepted":
+        assert after.revisions == before.revisions
+        assert after.links == before.links
+        return None
+    identity = after.offer.identity
+    assert after.revisions.keys() == before.revisions.keys() | {identity}
+    revision = after.accepted_revision()
+    digest = sha256(after.offer.raw).hexdigest()
+    expected = (revision, after.original, "xml_original", digest)
+    if identity not in before.revisions or want.change == ARTIFACT:
+        [added] = after.links - before.links
+        assert added[1:] == expected
+    else:
+        assert after.links == before.links
+        assert expected in {link[1:] for link in after.links}
+    return revision
+
+
+def _check_audits(before: _Stage, after: _Stage, want: _Expected) -> None:
+    assert before.heads.items() <= after.heads.items()
+    if want.change == HEAD:
+        [move] = after.heads.keys() - before.heads.keys()
+        assert after.heads[move] == str(after.fiscal.current_revision_id)
+    else:
+        assert after.heads == before.heads
+    if want.audit:
+        [event] = after.audits.keys() - before.audits.keys()
+        assert after.audits == {
+            **before.audits,
+            event: {"original_document_id": str(after.original)},
+        }
+    else:
+        assert after.audits == before.audits
+    assert (_CONSISTENCY in after.problems) == bool(after.audits)
+
+
+class _Journey:
+    def __init__(
+        self, world: CaptureWorld, *, review: bool = True, document_key: str = KEY
+    ) -> None:
+        self.world = world
+        raw = nfe().replace(KEY.encode(), document_key.encode())
+        result = _staff(world.setup, raw)
+        with tenant_context(world.tenant_id):
+            self.fiscal = FiscalDocument.objects.get(
+                client_id=world.link.client_id, document_key=document_key
+            )
+        if review:
+            readers = __import__(
+                "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
+            )
+            root = readers.record_in(world, self.fiscal, world.setup.cycle, "aceito")
+        with tenant_context(world.tenant_id):
+            initial = _Offer("A1", raw, staff=True)
+            outcome = str(getattr(result, "outcome", None))
+            first = _observe(world, self.fiscal, initial, outcome)
+            assert first.outcome == "accepted"
+            if review:
+                fixtures = __import__(
+                    "tests.cycles.fiscal_review_fixtures", fromlist=["row_image"]
+                )
+                assert root.decision == "aceito"
+                assert first.reviews == [fixtures.row_image(root.pk)]
+                assert first.review_id == root.pk
+                assert first.material == root.input_digest
+            else:
+                assert not first.reviews
+        assert first.fiscal.role_verification == "confirmed"
+        assert not first.fiscal.summary_only
+        assert first.fiscal.fiscal_state == "autorizada"
+        assert len(first.revisions) == 1
+        assert first.accepted_revision() == first.fiscal.current_revision_id
+        [link] = first.links
+        assert link[1:] == (
+            first.fiscal.current_revision_id,
+            first.original,
+            "xml_original",
+            sha256(raw).hexdigest(),
+        )
+        assert list(first.heads.values()) == [str(first.fiscal.current_revision_id)]
+        assert not first.audits
+        assert not first.history
+        self.first = first
+        self.last = first
+
+    def send(self, offer: _Offer) -> _Stage:
+        result = offer.submit(self.world)
+        outcome = str(getattr(result, "outcome", None))
+        with tenant_context(self.world.tenant_id):
+            return _observe(self.world, self.fiscal, offer, outcome)
+
+    def check(self, after: _Stage, want: _Expected) -> None:
+        before = self.last
+        revision = _check_evidence(before, after, want)
+        head = revision if want.change == HEAD else before.fiscal.current_revision_id
+        assert after.fiscal.current_revision_id == head
+        assert after.fiscal.fiscal_state == want.state
+        assert after.fiscal.role_verification == want.role
+        assert after.reviews == self.first.reviews
+        if head == self.first.fiscal.current_revision_id:
+            assert after.review_id == self.first.review_id
+        else:
+            assert after.review_id is None
+        assert after.images[: len(before.history)] == before.images
+        if want.change is None:
+            assert after.material == before.material
+            assert after.images == before.images
+        else:
+            one_change(before, after, want.change, revision)
+            assert after.history[-1].review_id is None
+        _check_audits(before, after, want)
+        self.last = after
+
+    def step(self, offer: _Offer, want: _Expected) -> None:
+        self.check(self.send(offer), want)
+
+
+@pytest.mark.parametrize(
+    ("terminal", "trigger", "bridge"),
+    [
+        pytest.param("C2", "A3", "D4", id="C2-A3-D4-A5"),
+        pytest.param("C2", "A3", "U4", id="C2-A3-U4-A5"),
+        pytest.param("C2", "A3", "S4", id="C2-A3-S4-A5"),
+        pytest.param("C2", "D3", "D4", id="C2-D3-D4-A5"),
+        pytest.param("C2", "D3", "U4", id="C2-D3-U4-A5"),
+        pytest.param("C2", "D3", "S4", id="C2-D3-S4-A5"),
+        pytest.param("C2", "U3", "D4", id="C2-U3-D4-A5"),
+        pytest.param("C2", "U3", "U4", id="C2-U3-U4-A5"),
+        pytest.param("C2", "U3", "S4", id="C2-U3-S4-A5"),
+        pytest.param("C2", "S3", "D4", id="C2-S3-D4-A5"),
+        pytest.param("C2", "S3", "U4", id="C2-S3-U4-A5"),
+        pytest.param("C2", "S3", "S4", id="C2-S3-S4-A5"),
+        pytest.param("C2", "X2", "D4", id="C2-X2-D4-A5"),
+        pytest.param("C2", "X2", "U4", id="C2-X2-U4-A5"),
+        pytest.param("C2", "X2", "S4", id="C2-X2-S4-A5"),
+        pytest.param("S2", "A3", "D4", id="S2-A3-D4-A5"),
+        pytest.param("S2", "A3", "U4", id="S2-A3-U4-A5"),
+        pytest.param("S2", "A3", "C4", id="S2-A3-C4-A5"),
+        pytest.param("S2", "D3", "D4", id="S2-D3-D4-A5"),
+        pytest.param("S2", "D3", "U4", id="S2-D3-U4-A5"),
+        pytest.param("S2", "D3", "C4", id="S2-D3-C4-A5"),
+        pytest.param("S2", "U3", "D4", id="S2-U3-D4-A5"),
+        pytest.param("S2", "U3", "U4", id="S2-U3-U4-A5"),
+        pytest.param("S2", "U3", "C4", id="S2-U3-C4-A5"),
+        pytest.param("S2", "C3", "D4", id="S2-C3-D4-A5"),
+        pytest.param("S2", "C3", "U4", id="S2-C3-U4-A5"),
+        pytest.param("S2", "C3", "C4", id="S2-C3-C4-A5"),
+        pytest.param("S2", "X2", "D4", id="S2-X2-D4-A5"),
+        pytest.param("S2", "X2", "U4", id="S2-X2-U4-A5"),
+        pytest.param("S2", "X2", "C4", id="S2-X2-C4-A5"),
+    ],
+)
+def test_governing_terminal_survives_contrary_bridge(
+    world: CaptureWorld, terminal: str, trigger: str, bridge: str
+) -> None:
+    journey = _Journey(world)
+    staff_revision = revision_of(journey.first.fiscal)
+    journey.step(_focus(terminal), _Expected(_STATES[terminal[0]], TERMINAL))
+    if trigger == "X2":
+        journey.step(_focus("A2"), _CONFLICT)
+    else:
+        journey.step(_focus(trigger), _FIRST_INCIDENT)
+    uncertain = journey.last
+    assert uncertain.material != journey.first.material
+    assert len(uncertain.audits) == 1
+
+    # Exercise the final authorization even when the bridge already lost the head.
+    v4 = journey.send(_focus(bridge))
+    v5 = journey.send(_focus("A5"))
+    bridge_pk = v4.revisions.get(v4.offer.identity, {}).get("id")
+    assert v4.fiscal.current_revision_id == staff_revision.pk, (
+        f"v4={v4.fiscal.current_revision_id} staff={staff_revision.pk} "
+        f"bridge={bridge_pk} "
+        f"v5={v5.fiscal.current_revision_id} state={v5.fiscal.fiscal_state}"
+    )
+    journey.check(v4, _REPEATED_INCIDENT)
+    journey.check(v5, _REPEATED_INCIDENT)
+    assert len(v5.revisions) == (4 if trigger == "X2" else 5)
+    assert len(v4.audits) == 2
+    assert len(v5.audits) == 3
+    assert len(v5.history) == 2
+
+
+def _matching(world: CaptureWorld, status: str) -> None:
+    journey = _Journey(world)
+    state = _STATES[status]
+    journey.step(_focus(status + "2"), _Expected(state, TERMINAL))
+    journey.step(_focus(status + "3"), _Expected(state))
+    journey.step(_focus("A4"), _FIRST_INCIDENT)
+    journey.step(_focus(status + "5"), _Expected(state, HEAD))
+    journey.step(_focus("A6"), _FIRST_INCIDENT)
+    assert len(journey.last.audits) == 2
+
+
+def _replay_and_stale(world: CaptureWorld) -> None:
+    journey = _Journey(world)
+    journey.step(_focus("C2"), _Expected("cancelada", TERMINAL))
+    journey.step(_focus("C2"), _Expected("cancelada"))
+    journey.step(_focus("A3"), _FIRST_INCIDENT)
+    for code in ("C2", "A3", "D1"):
+        journey.step(_focus(code), _Expected("incerta"))
+    journey.step(_focus("A4"), _REPEATED_INCIDENT)
+
+
+def _noneligible_history(world: CaptureWorld) -> None:
+    journey = _Journey(world)
+    journey.step(_focus("A4"), _AUTHORIZED_HEAD)
+    journey.step(_focus("C2"), _Expected("autorizada"))
+    journey.step(_Offer("A4", nfe(total="1200.00") + b"\n"), _CONFLICT)
+    journey.step(_focus("A5"), _AUTHORIZED_HEAD)
+
+
+def _obsolete_head(world: CaptureWorld) -> None:
+    journey = _Journey(world)
+    journey.step(_focus("D2"), _Expected("denegada", TERMINAL))
+    journey.step(_focus("A3"), _FIRST_INCIDENT)
+    journey.step(_focus("A4"), _AUTHORIZED_HEAD)
+    journey.step(_Offer("A2", nfe(), staff=True), _AUTHORIZED_HEAD)
+    journey.step(_Offer("A2", nfe(total="1200.00"), staff=True), _CONFLICT)
+    journey.step(_focus("A5"), _AUTHORIZED_HEAD)
+
+
+def _denial_first(world: CaptureWorld) -> None:
+    journey = _Journey(world, review=False)
+    journey.step(_focus("D2"), _Expected("denegada", TERMINAL))
+    journey.step(_focus("C3"), _FIRST_INCIDENT)
+    journey.step(_focus("A4"), _AUTHORIZED_HEAD)
+
+
+def _divergent(world: CaptureWorld, *, contrary: bool) -> None:
+    xml = __import__("tests.obligations.fiscal_fixtures", fromlist=["COUNTERPART"])
+    raw = nfe(recipient=xml.COUNTERPART) + b"\n"
+    journey = _Journey(world, review=False)
+    if contrary:
+        journey.step(_focus("C2"), _Expected("cancelada", TERMINAL))
+        journey.step(_focus("A3"), _FIRST_INCIDENT)
+        journey.step(_Offer("A4", raw), _REPEATED_INCIDENT)
+    else:
+        divergent = _Expected("cancelada", HEAD, role="divergent")
+        journey.step(_Offer("C2", raw), divergent)
+    assert _DIVERGENCE in journey.last.problems
+    with tenant_context(world.tenant_id):
+        intake = DocumentIntake.objects.get(document_id=journey.last.original)
+        assert intake.state == "divergente"
+        assert intake.reason == _DIVERGENCE
+
+
+def _staff_replay(world: CaptureWorld) -> None:
+    journey = _Journey(world)
+    journey.step(_focus("S2"), _Expected("substituida", TERMINAL))
+    journey.step(_focus("A3"), _FIRST_INCIDENT)
+    journey.step(journey.first.offer, _Expected("incerta"))
+    journey.step(_Offer("A2", nfe(), staff=True), _REPEATED_INCIDENT)
+    journey.step(_focus("A4"), _REPEATED_INCIDENT)
+    assert len(journey.last.audits) == 3
+
+
+def _staff_protocol(world: CaptureWorld, terminal: str, code: str, status: str) -> None:
+    journey = _Journey(world)
+    journey.step(_focus(terminal), _Expected(_STATES[terminal[0]], TERMINAL))
+    journey.step(_Offer(code, nfe(state=status), staff=True), _FIRST_INCIDENT)
+    journey.step(_focus("A3"), _REPEATED_INCIDENT)
+
+
+def _artifact(world: CaptureWorld) -> None:
+    journey = _Journey(world)
+    journey.step(_focus("S2"), _Expected("substituida", TERMINAL))
+    journey.step(_focus("A3"), _FIRST_INCIDENT)
+    extra = _Offer("A1", nfe() + b" ", staff=True)
+    journey.step(extra, _Expected("incerta", ARTIFACT))
+    journey.step(_focus("A4"), _REPEATED_INCIDENT)
+
+
+def _held_day(world: CaptureWorld) -> None:
+    fixtures = __import__("tests.obligations.fiscal_fixtures", fromlist=["dated"])
+    journey = _Journey(world)
+    journey.step(_focus("C2"), _Expected("cancelada", TERMINAL))
+    journey.step(_focus("A3"), _FIRST_INCIDENT)
+    dated = _Offer("A1", fixtures.dated("2026-09-16T11:00:00-03:00"), staff=True)
+    journey.step(dated, _Expected("incerta", outcome="held"))
+    held = journey.last.original
+    journey.step(_focus("A4"), _REPEATED_INCIDENT)
+    with tenant_context(world.tenant_id):
+        revision = revision_of(journey.first.fiscal)
+        hold = revision.authorization_holds.get(resolution="")
+        assert hold.offered_on == date(2026, 9, 16)
+        assert list(hold.members.values_list("document_id", flat=True)) == [held]
+        assert not Document.objects.get(pk=held).fiscal_artifacts.exists()
+
+
+def _unrelated(world: CaptureWorld, *, decoy: bool) -> None:
+    if decoy:
+        other = _Journey(world, review=False)
+        other.step(_focus("C2"), _Expected("cancelada", TERMINAL))
+    number = key(1) if decoy else KEY
+    journey = _Journey(world, review=not decoy, document_key=number)
+    changed = nfe(total="1200.00").replace(KEY.encode(), number.encode())
+    journey.step(_Offer("A1", changed, staff=True), _CONFLICT)
+    raw = nfe().replace(KEY.encode(), number.encode()) + b"\n"
+    journey.step(_Offer("A3", raw), _AUTHORIZED_HEAD)
+    if decoy:
+        assert journey.fiscal.pk != other.fiscal.pk
+        prior = other.last
+        with tenant_context(world.tenant_id):
+            again = _observe(world, other.fiscal, prior.offer, prior.outcome)
+        assert again == prior
+        assert again.images == prior.images
+        assert again.fiscal.current_revision_id == prior.fiscal.current_revision_id
+        assert again.fiscal.fiscal_state == "cancelada"
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        pytest.param(lambda w: _matching(w, "C"), id="matching-C"),
+        pytest.param(lambda w: _matching(w, "S"), id="matching-S"),
+        pytest.param(lambda w: _unrelated(w, decoy=False), id="unrelated-I"),
+        pytest.param(_replay_and_stale, id="replay-stale"),
+        pytest.param(_artifact, id="artifact"),
+        pytest.param(_noneligible_history, id="noneligible-history"),
+        pytest.param(_obsolete_head, id="obsolete-head"),
+        pytest.param(_denial_first, id="denial-first"),
+        pytest.param(lambda w: _divergent(w, contrary=False), id="divergent"),
+        pytest.param(_staff_replay, id="staff-replay"),
+        pytest.param(lambda w: _staff_protocol(w, "C2", "D2", "110"), id="staff-D"),
+        pytest.param(lambda w: _staff_protocol(w, "S2", "U2", "999"), id="staff-U"),
+        pytest.param(_held_day, id="held-day"),
+        pytest.param(lambda w: _unrelated(w, decoy=True), id="other-document"),
+        pytest.param(lambda w: _divergent(w, contrary=True), id="divergent-contrary"),
+    ],
+)
+def test_governing_terminal_controls(
+    world: CaptureWorld, control: Callable[[CaptureWorld], None]
+) -> None:
+    control(world)
