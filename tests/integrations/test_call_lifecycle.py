@@ -3187,7 +3187,11 @@ def test_e3b1_sitfis_held_call_is_not_waited_on_and_nothing_is_written(
     skip = page_cells._skip_gate()
     ends = edge((holder, held), settle, skip)
     assert ends == {"actor": RETURNED, "page-holder": RETURNED}
-    assert recorder.trace[-1].outcome[0] == "returned"
+    assert recorder.trace[-1].outcome[0] == "returned", (
+        f"{recorder.trace[-1].outcome} {call.client_id} {call.operation} "
+        f"{call.request_key}\n"
+        + "\n".join(q[q.index("FROM ") :] for q in sql if " FOR UPDATE" in q)
+    )
     locked = 'FOR UPDATE OF "integrations_providercall" SKIP LOCKED'
     assert (skip.fired, locked in " ".join(sql), seen) == ("skip", True, [True]), sql
     assert _report_rows(world) == before
@@ -3332,6 +3336,8 @@ def test_e3b1_dispose_keeps_waiting_and_queued_non_final(
     assert kinds == ["pending", "pending"]
     assert planning == [True, True]
     assert _idle_plan(world, report)
+    with _held_paid(queued):
+        assert _idle_plan(world, report)
 
 
 def _lapsed_report(
@@ -3755,7 +3761,15 @@ def _recover_held_pdf(
         ):
             result = recorder.run("held", emit)
         after, queued = _pdf_rows(world), list(recorder.trace[-1].queued)
-        assert recorder.trace[-1].outcome[0] == "returned", result
+        assert recorder.trace[-1].outcome[0] == "returned", (
+            f"{recorder.trace[-1].outcome} {paid.pk} {result!r}\n"
+            + "\n".join(
+                q["sql"][q["sql"].index("FROM ") :]
+                for q in queries
+                if 'FROM "integrations_providercall"' in q["sql"]
+                and " FOR UPDATE" in q["sql"]
+            )
+        )
         if reused:
             assert queued == expected[2], (result, queued, after == before)
         observed = (result, after == before, queued)
@@ -4149,6 +4163,119 @@ def _reserved(world: ReportWorld, patch: pytest.MonkeyPatch) -> tuple[Any, ...]:
     assert row.pk == call.pk
     assert (call.state, report.state) == (CallState.RESERVED, "emitindo")
     return rec, report, step, call
+
+
+def _keeper_result(
+    rec: Recorder, pk: UUID, paid: bool, usage: list[dict[str, object]]
+) -> None:
+    rec.settle()
+    snap = rec.trace[-1]
+    status, billed, slot = (200, "sim", "known") if paid else (204, "nao", "released")
+    result = snap.calls[pk]
+    assert snap.target == pk
+    assert (result["state"], result["attempts"]) == (CallState.SUCCESS, 1)
+    assert (result["http_status"], result["billed"]) == (status, billed)
+    assert result["settled_microbrl"] == (320_000 if paid else 0)
+    [attempt] = _observed(snap)
+    assert attempt[:4] == (1, "result", CallState.SUCCESS, status)
+    assert _firm_slots(snap, pk) == [(1, slot, 320_000)]
+    units = [u for u in usage if u["metric"] == "serpro_emissao"]
+    actual = [(u["source_event"], u["kind"], u["quantity"]) for u in units]
+    assert actual == ([(pk, "confirmed", 1)] if paid else [])
+    assert not rec.queued
+    assert_call_invariants(rec.trace, passes=[("returned", None)], sends=1)
+
+
+@pytest.mark.parametrize("cut", ["204", "reply", "detach"])
+def test_e3b1_sitfis_keeper_rechecks_its_pdf(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    world, mod = report_world, sitfis_support.sitfis()
+    rec, report, step, call = _reserved(world, monkeypatch)
+    [protocol] = world.calls("SP-SIT-P")
+    assert protocol.pk != call.pk
+    paid, tenant = cut != "204", world.tenant_id
+    reply = sitfis_support.report_reply if paid else sitfis_support.processing_204
+    world.script(reply())
+    table = f'"{FiscalSituationReport._meta.db_table}"'
+    reads: list[tuple[str, object]] = []
+    seen: list[tuple[UUID, str, UUID | None]] = []
+    load: Callable[..., FiscalSituationReport] = FiscalSituationReport.from_db
+
+    def loaded(*args: object) -> FiscalSituationReport:
+        row = load(*args)
+        seen.append((row.pk, row.reply_call, row.document_id))
+        return row
+
+    class Probe(Gate):
+        def __call__(
+            self, execute: Callable[..., object], sql: str, *args: object, **kw: object
+        ) -> object:
+            result = execute(sql, *args, **kw)
+            if sql.startswith("SELECT ") and f"FROM {table}" in sql:
+                reads.append((sql, args[0]))
+                self.hit("probe")
+            return result
+
+        def check(self) -> None:
+            (probe, args), *locks = reads
+            assert probe.endswith(" LIMIT 1")
+            assert " FOR " not in probe
+            expected = [(tenant, report.pk)] if paid else []
+            assert [p for _, p in locks] == expected, reads
+            for sql, _ in reads:
+                where = sql.split(" WHERE ")[1].split(" LIMIT ")[0].strip("()")
+                columns = where.split(" AND ")
+                equalities = [f'{table}."tenant_id" = %s', f'{table}."id" = %s']
+                if sql == probe:
+                    document = f'{table}."document_id" IS NOT NULL'
+                    assert columns.count(document) == 1, reads
+                    columns.remove(document)
+                    equalities.append(f'{table}."reply_call" = %s')
+                else:
+                    assert sql.endswith(" FOR NO KEY UPDATE")
+                assert columns == equalities, reads
+            assert args == (1, tenant, report.pk, str(call.pk))
+
+    gate = Probe("keep", pause=True)
+    gate.at(monkeypatch, call_protocol, "finalize", armed=True)
+    run = Session(
+        "keep", lambda: rec.run(cut, lambda: mod._run(tenant, report.pk, step))
+    )
+    with monkeypatch.context() as resume:
+        run.start()
+        try:
+            assert gate.reached.wait(10)
+            row = world.reload(report)
+            assert (row.state, row.reply_call) == ("emitindo", str(call.pk))
+            assert (row.document_id is not None) == paid
+            # Defensive stored states: change one field after the unlocked probe.
+            if paid:
+                with tenant_context(tenant):
+                    rows = FiscalSituationReport.objects.filter(pk=row.pk)
+                    if cut == "reply":
+                        assert rows.update(reply_call=str(protocol.pk)) == 1
+                    else:
+                        assert rows.update(document_id=None) == 1
+            before = _pdf_rows(world)
+            resume.setattr(FiscalSituationReport, "from_db", staticmethod(loaded))
+        finally:
+            gate.go.set()
+            run.join(30)
+    assert (run.is_alive(), run.outcome) == (False, RETURNED)
+    assert rec.trace[-1].outcome == ("returned", None)
+    gate.check()
+    binding = (
+        (str(protocol.pk), row.document_id) if cut == "reply" else (str(call.pk), None)
+    )
+    assert seen == ([(row.pk, *binding)] if paid else [])
+    after = _pdf_rows(world)
+    assert after[:2] == before[:2]
+    assert after[6:13] == before[6:13]
+    assert world.reload(report).state == "emitindo"
+    assert _receipt_of(report) == ("situacao_fiscal", "", "incerto")
+    assert len(world.sent("/Emitir")) == 1
+    _keeper_result(rec, call.pk, paid, after[5])
 
 
 def _paused(world: ReportWorld, call: ProviderCall) -> Exception:
