@@ -24,6 +24,7 @@ from apps.cycles.records import ExceptionInternal
 from apps.integrations.call_models import ProviderCall
 from apps.integrations.ciencia_models import CienciaRecord
 from apps.integrations.models import AuthorityRecord
+from tests.integrations.capture_fixtures import capture_world
 from tests.integrations.ciencia_storage_rows import (
     StorageWorld,
     assessment,
@@ -150,7 +151,7 @@ def test_0024_refuses_a_fiscal_kind_execution_on_a_legacy_proposal(
 def test_0025_refuses_a_recorded_manifestation_followup(world: StorageWorld) -> None:
     assert _applied(CYCLES_0025), CYCLES_0025  # catalog first
     documents: list[object] = [{"chave": "35" + "0" * 42, "resolved": False}]
-    row = followup(world, documents)
+    row = followup(world.capture, documents)
     with _as_migrator():
         outcome = _reverse(CYCLES_0025, CYCLES_0024)
         _refused(outcome, FOLLOWUPS, CYCLES_0025)
@@ -161,7 +162,7 @@ def test_0025_refuses_a_recorded_manifestation_followup(world: StorageWorld) -> 
 
 def test_0025_an_empty_followup_list_does_not_block(world: StorageWorld) -> None:
     assert _applied(CYCLES_0025), CYCLES_0025  # catalog first
-    row = followup(world, [])
+    row = followup(world.capture, [])
     with _as_migrator():
         outcome = _reverse(CYCLES_0025, CYCLES_0024)
         assert outcome is None, outcome
@@ -267,8 +268,9 @@ def test_0020_refuses_any_recovery_record(world: StorageWorld) -> None:
 
 
 def test_an_empty_storage_round_trip_keeps_an_unrelated_exception(
-    world: StorageWorld,
+    settings: SettingsWrapper, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    world = capture_world(settings, tmp_path, monkeypatch)
     assert _applied(CYCLES_0024), CYCLES_0024  # catalog first
     row = followup(world, [])
     with _as_migrator():

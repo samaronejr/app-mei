@@ -299,13 +299,13 @@ def ciencia_record(
         )
 
 
-def followup(world: StorageWorld, documents: list[object]) -> ExceptionInternal:
-    graph = world.graph
+def followup(world: CaptureWorld, documents: list[object]) -> ExceptionInternal:
+    graph = world.setup.graph
     with tenant_context(world.tenant_id):
         problem = CycleException.objects.create(
             tenant=graph.tenant,
             client=graph.client,
-            cycle=world.capture.setup.cycle,
+            cycle=world.setup.cycle,
             subject_ref=uuid4(),
             reason_code="manifestacao_conclusiva_pendente",
             owner=graph.staff,
