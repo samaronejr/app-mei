@@ -56,6 +56,7 @@ from apps.obligations.models import (
     Document,
     FiscalAuthorizationHold,
     FiscalDocument,
+    FiscalEffectiveChange,
     FiscalHoldMember,
     FiscalRevision,
     RevisionArtifact,
@@ -677,11 +678,10 @@ def compatible_replay(
     return offered.usable and stored.usable and offered.day == stored.day
 
 
-def _apply_terminal_report(fiscal: FiscalDocument, revision: FiscalRevision) -> bool:
-    """Apply a separate provider report without replacing confirmed staff XML."""
+def _reports_on_staff_head(fiscal: FiscalDocument, revision: FiscalRevision) -> bool:
+    """Match a separate provider snapshot to the retained confirmed staff XML."""
     head = fiscal.current_revision
-    state = revision.fiscal_state
-    if not (
+    return (
         head is not None
         and head.source_namespace != revision.source_namespace
         and fiscal.current_origin == "importacao_equipe"
@@ -690,6 +690,38 @@ def _apply_terminal_report(fiscal: FiscalDocument, revision: FiscalRevision) -> 
         and head.fiscal_state == "autorizada"
         and revision.provenance.get("source") == "captura"
         and revision.provenance.get("status_basis") == "provider_snapshot"
+    )
+
+
+def _unresolved_terminal(fiscal: FiscalDocument) -> bool:
+    """Look past incidents and artifacts, but never past a change of head."""
+    if fiscal.fiscal_state != "incerta":
+        return False
+    change = (
+        FiscalEffectiveChange.objects.filter(
+            tenant_id=fiscal.tenant_id,
+            client_id=fiscal.client_id,
+            document=fiscal,
+            cause__in=("head", "terminal"),
+        )
+        .select_related("revision")
+        .order_by("-sequence")
+        .first()
+    )
+    return (
+        change is not None
+        and change.cause == "terminal"
+        and change.revision is not None
+        and change.revision.fiscal_state in TERMINAL_STATES
+        and _reports_on_staff_head(fiscal, change.revision)
+    )
+
+
+def _apply_terminal_report(fiscal: FiscalDocument, revision: FiscalRevision) -> bool:
+    """Apply a separate provider report without replacing confirmed staff XML."""
+    state = revision.fiscal_state
+    if not (
+        _reports_on_staff_head(fiscal, revision)
         and state in (*TERMINAL_STATES, "denegada")
         and fiscal.fiscal_state in ("autorizada", state)
     ):
@@ -806,7 +838,7 @@ def _register(
     if replayed or int(context.provider_version) < newest_source_version:
         return accepted
     head = fiscal.current_revision
-    if (
+    contradicts_terminal = (
         head is not None
         and head.fiscal_state in TERMINAL_STATES
         and state != head.fiscal_state
@@ -815,7 +847,8 @@ def _register(
         and head.fiscal_state != fiscal.fiscal_state
         and fiscal.fiscal_state in (*TERMINAL_STATES, "denegada")
         and state != fiscal.fiscal_state
-    ):
+    )
+    if contradicts_terminal or (state == "autorizada" and _unresolved_terminal(fiscal)):
         _incident(fiscal, client, original)
         # Linked to its own revision above; only the head move is refused.
         return accepted
