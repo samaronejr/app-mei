@@ -1,6 +1,7 @@
 """Real firm HTTP: frozen facts, scoped decisions, conflicts and owner policy."""
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from http import HTTPStatus
@@ -296,25 +297,20 @@ def post_action(world: CaptureWorld, **fields: object) -> ActionProposal:
     )
     assert response.status_code == 302, response.content
     with tenant_context(world.tenant_id):
-        return ActionProposal.objects.get(
-            cycle=cycle, pk=response.headers["Location"].split("/")[-2]
-        )
+        return cycle.proposals.get(pk=response.headers["Location"].split("/")[-2])
 
 
 def assert_pin(proposal: ActionProposal, request: EvidenceRequest) -> None:
     rows = json.loads(bytes(proposal.manifest_bytes))["evidence"]
-    assert [r["revision"] for r in rows if r["request_id"] == str(request.pk)] == [
-        request.version
-    ]
+    versions = [r["revision"] for r in rows if r["request_id"] == str(request.pk)]
+    assert versions == [request.version]
 
 
 @pytest.mark.parametrize("case", ["on-demand"])
 def test_period_summary_selection_is_private(world: CaptureWorld, case: str) -> None:
     cycle = world.setup.cycle
     with tenant_context(world.tenant_id):
-        rows = EvidenceRequest.objects.filter(
-            cycle=cycle, purpose=RequestPurpose.PERIOD_FISCAL_DOCUMENTS
-        )
+        rows = cycle.requests.filter(purpose=RequestPurpose.PERIOD_FISCAL_DOCUMENTS)
         assert not rows.exists()
     proposal = post_action(world, period_summary="on")
     with tenant_context(world.tenant_id):
@@ -326,3 +322,52 @@ def test_period_summary_selection_is_private(world: CaptureWorld, case: str) -> 
         assert request.internals.get().request_id == request.pk
         assert_pin(proposal, request)
     assert world.setup.portal().get(f"/solicitacoes/{request.pk}/").status_code == 404
+
+
+@pytest.mark.parametrize("case", ["revise"])
+def test_period_summary_revision_preserves_selection(
+    world: CaptureWorld, case: str
+) -> None:
+    cycle = world.setup.cycle
+    world.ingest()
+    with tenant_context(world.tenant_id):
+        old = cycle.requests.get(purpose=RequestPurpose.PERIOD_FISCAL_DOCUMENTS)
+    first = post_action(world, period_summary="on", evidence_requests=[str(old.pk)])
+    assert_pin(first, old)
+    frozen = bytes(first.manifest_bytes)
+    author = world.setup.firm(world.setup.graph.staff)
+    with CaptureQueriesContext(connection) as queries:
+        response = author.get(f"/ciclos/{cycle.pk}/propor/?revisao_de={first.pk}")
+    assert response.status_code == 200
+    assert not any(
+        re.match(r"(INSERT|UPDATE|DELETE).*cycles_", q["sql"]) for q in queries
+    )
+    assert re.search(rb'<input[^>]*name="period_summary"[^>]*checked', response.content)
+    world.ingest(version=2)
+    current = world.setup.reload(old)
+    assert current.version == old.version + 1
+    second = post_action(
+        world, previous_id=first.pk, previous_version=first.version, period_summary="on"
+    )
+    assert second.previous_id == first.pk
+    assert_pin(second, current)
+    with tenant_context(world.tenant_id):
+        first.refresh_from_db()
+        assert bytes(first.manifest_bytes) == frozen
+
+
+@pytest.mark.parametrize("case", ["plain"])
+def test_unselected_publication_is_not_a_summary(
+    world: CaptureWorld, case: str
+) -> None:
+    author = publication_author(world)
+    url = f"/ciclos/{world.setup.cycle.pk}/propor/"
+    assert author.get(url).status_code == 200
+    assert author.post(url, {"period_summary": "on"}).status_code == 422
+    ordinary = post_action(world)
+    assert not json.loads(bytes(ordinary.manifest_bytes))["evidence"]
+    with tenant_context(world.tenant_id):
+        purpose = RequestPurpose.PERIOD_FISCAL_DOCUMENTS
+        assert not EvidenceRequest.objects.filter(purpose=purpose).exists()
+    peer = world.setup.other_request
+    assert world.setup.reload(peer).version == peer.version

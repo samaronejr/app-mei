@@ -502,6 +502,31 @@ def test_owner_revalidates_the_changed_focus_company_ref(world: CienciaWorld) ->
 REGISTRATION = b'{"tipo":"ciencia"}'
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("case", ["exact"])
+def test_executed_batch_preserves_receipt_on_drift(
+    world: CienciaWorld, case: str
+) -> None:
+    proposal = world.queued()
+    calls = world.calls()
+    assert len(calls) == len(world.documents) == 3
+    assert all(c.state == "na_fila" and not c.attempts for c in calls)
+    assert all(c.dispatch_started_at is None for c in calls)
+    assert {c.fiscal_revision_id for c in calls} == {
+        doc.current_revision_id for doc in world.documents
+    }
+    with tenant_context(world.tenant_id):
+        before = sealed(proposal)
+    world.ingest_summary(total="1700.25")
+    with tenant_context(world.tenant_id):
+        result = execute(
+            world.graph.staff, proposal.pk, expected_version=proposal.version
+        )
+        assert (result.executed, result.replayed) == (True, True)
+        assert sealed(proposal) == before
+        assert not proposal.invalidation_reasons
+
+
 def _key(*parts: JSONValue) -> str:
     return sha256(canonicalize(list(parts))).hexdigest()
 

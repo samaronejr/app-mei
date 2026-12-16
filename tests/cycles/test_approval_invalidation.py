@@ -104,9 +104,10 @@ def _change(
             )
         case Change.POLICY:
             after = replace(before, policy={**before.policy, "version": 5})
-        case Change.APPROVER | Change.ACCESS_EXPIRED:
+        case Change.APPROVER | Change.ACCESS_EXPIRED | Change.EXPIRY:
             context = replace(
                 context,
+                now=NOW + timedelta(days=4) if change is Change.EXPIRY else NOW,
                 approver_authorized=change is not Change.APPROVER,
                 grant_access_valid=change is not Change.ACCESS_EXPIRED,
             )
@@ -114,15 +115,35 @@ def _change(
             before = replace(before, expires_at=NOW + timedelta(days=30))
             after = before
             context = replace(context, now=NOW + timedelta(days=8))
-        case Change.EXPIRY:
-            context = replace(context, now=NOW + timedelta(days=4))
         case Change.BODY:
             after = replace(
                 before, payload={**before.payload, "body": "A different rendered body"}
             )
+        case Change() as fiscal:
+            assert fiscal.value == "documento_fiscal_alterado"
+            facts = before.payload
+            before = replace(before, payload={**facts, "fiscal_binding": "ab" * 32})
+            after = replace(before, payload={**facts, "fiscal_binding": "cd" * 32})
         case unknown:
             assert_never(unknown)
     return before, after, context
+
+
+@pytest.mark.parametrize("kind", list(ActionKind))
+def test_fiscal_invalidation_policy(kind: ActionKind) -> None:
+    fiscal = Change("documento_fiscal_alterado")
+    assert set(Change) == {row[0] for row in MATRIX_CASES} | {fiscal}
+    waiver = kind is ActionKind.REQUEST_WAIVER
+    expected = [] if waiver else [(fiscal.value, Impact.INVALIDATE)]
+    policy = assess_changes(kind, (fiscal, fiscal))
+    assert [(r.code, r.impact) for r in policy] == expected
+    sample = replace(manifest_example(), action_kind=kind)
+    before, after, context = _change(sample, fiscal)
+    assert before.digest != after.digest
+    reasons = compare_manifests(
+        before.canonical_bytes(), after.canonical_bytes(), context=context
+    )
+    assert [(r.code, r.impact) for r in reasons] == expected
 
 
 @pytest.mark.parametrize(("kind", "column"), KINDS)

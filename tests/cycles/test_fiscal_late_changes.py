@@ -5,37 +5,43 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from hashlib import sha256
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from django.apps import apps
+from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.db import connection
+from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
 from apps.cycles.effects.executors import ExecutionResult, execute
+from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
+from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.evidence import PORTAL_SERVABLE_STATES, DocumentIntake
 from apps.cycles.fiscal_material import snapshot_rows
 from apps.cycles.models import ActionProposal, Approval, CycleEvent, EvidenceIndex
 from apps.cycles.records import Exception as CycleException
-from apps.cycles.services.approvals import DecisionResult, approve, revalidate
+from apps.cycles.services.approvals import DecisionResult, approve, propose, revalidate
+from apps.cycles.services.proposed_transitions import propose_waiver
+from apps.cycles.services.publications import propose_withdrawal
 from apps.cycles.services.review import record_review
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.focus.capture_wire import response_key
+from apps.integrations.serpro.pgmei import obtain_das_guide
 from apps.integrations.sync_models import SyncRun
-from apps.obligations.models import (
-    Document,
-    FiscalDocument,
-    FiscalRevision,
-    RevisionArtifact,
-)
+from apps.obligations.models import Document, FiscalDocument, FiscalRevision
 from tests.cycles.completion_fixtures import approved_completion
 from tests.cycles.document_fixtures import reviewed
-from tests.cycles.test_approval_views import assert_pin, post_action
+from tests.cycles.join_guide_fixtures import review_input
+from tests.cycles.manifest_fixtures import FIRST, manifest_example
+from tests.cycles.test_approval_views import assert_pin, post_action, publication_author
 from tests.cycles.test_fiscal_reader_projections import record_in
+from tests.fakes.serpro import FakeSerpro
+from tests.integrations import pgmei_support as guide
 from tests.integrations.capture_fixtures import key
 from tests.integrations.test_capture_sync import world
 from tests.obligations.fiscal_fixtures import KEY, nfe, nfse, summary
@@ -43,6 +49,7 @@ from tests.obligations.test_fiscal_documents import _staff, ingest, revision_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from pathlib import Path
     from uuid import UUID
 
     from apps.accounts.models import User
@@ -1539,26 +1546,19 @@ FISCAL = "documento_fiscal_alterado"
 
 def sealed(proposal: ActionProposal) -> tuple[object, ...]:
     proposal.refresh_from_db()
+    effects = (
+        "cycles.ActionExecution cycles.ClientPublication cycles.CompletionGeneration "
+        "cycles.EvidenceLink cycles.Review delivery.OutboundMessage "
+        "delivery.DeliveryEffect integrations.ProviderCall "
+        "integrations.ProviderReservation"
+    )
     return (
-        bytes(proposal.manifest_bytes),
-        proposal.input_spec,
-        proposal.digest,
-        proposal.revision,
-        proposal.initiator_id,
+        (bytes(proposal.manifest_bytes), proposal.input_spec, proposal.digest),
+        (proposal.revision, proposal.initiator_id),
         list(Approval.objects.filter(proposal=proposal).order_by("pk").values()),
         *(
             list(apps.get_model(model)._default_manager.order_by("pk").values())
-            for model in (
-                "cycles.ActionExecution",
-                "cycles.ClientPublication",
-                "cycles.CompletionGeneration",
-                "cycles.EvidenceLink",
-                "cycles.Review",
-                "delivery.OutboundMessage",
-                "delivery.DeliveryEffect",
-                "integrations.ProviderCall",
-                "integrations.ProviderReservation",
-            )
+            for model in effects.split()
         ),
     )
 
@@ -1611,15 +1611,12 @@ def test_bound_period_refuses_changed_input(
             payload = json.loads(bytes(proposal.manifest_bytes))["payload"]
             assert payload["completion_source_digest"] == index.source_digest
     else:
-        proposal = post_action(
-            world, period_summary="on", evidence_requests=[str(request.pk)]
-        )
-        if not pending:
-            with tenant_context(world.tenant_id):
-                proposal = approve(
-                    owner, proposal.pk, expected_version=proposal.version
-                ).proposal
+        ids = [str(request.pk)]
+        proposal = post_action(world, period_summary="on", evidence_requests=ids)
     with tenant_context(world.tenant_id):
+        if case in {"summary-approved", "summary-first-review"}:
+            decision = approve(owner, proposal.pk, expected_version=proposal.version)
+            proposal = decision.proposal
         before = sealed(proposal)
         assert_pin(proposal, request)
         assert proposal.state == ("aguardando_aprovacao" if pending else "aprovada")
@@ -1665,9 +1662,7 @@ def direct(world: CaptureWorld, kind: str) -> tuple[ActionProposal, FiscalDocume
         link.refresh_from_db()
         intake.refresh_from_db()
         fiscal = FiscalDocument.objects.get(client=setup.graph.client, document_key=KEY)
-        artifact = RevisionArtifact.objects.get(
-            revision_id=fiscal.current_revision_id, role="xml_original"
-        )
+        artifact = revision_of(fiscal).artifacts.get(role="xml_original")
         assert intake.document.portal_visible
         assert intake.state in PORTAL_SERVABLE_STATES
         assert intake.document_id == artifact.document_id == link.document_id
@@ -1677,9 +1672,8 @@ def direct(world: CaptureWorld, kind: str) -> tuple[ActionProposal, FiscalDocume
     assert not frozen["evidence"]
     assert [d["document_id"] for d in frozen["documents"]] == [str(link.document_id)]
     with tenant_context(world.tenant_id):
-        result = approve(
-            setup.graph.actor, proposal.pk, expected_version=proposal.version
-        )
+        owner = setup.graph.actor
+        result = approve(owner, proposal.pk, expected_version=proposal.version)
         assert result.executable
         return result.proposal, fiscal
 
@@ -1698,3 +1692,133 @@ def test_direct_fiscal_link_refuses_drift(world: CaptureWorld, case: str) -> Non
         assert fiscal.current_revision_id != head
         result = revalidate(owner, proposal.pk, expected_version=proposal.version)
         assert_refusal(owner, result, before)
+
+
+def _guide_only(settings: SettingsWrapper, tmp_path: Path) -> None:
+    firm = guide.build_world(settings, tmp_path)
+    cycle, owner = firm.cycle, firm.owner
+    root, correct = review_input(firm)
+    portal = guide.portal_member(firm)
+    with FakeSerpro((guide.das_reply(),)) as peer:
+        receipt = obtain_das_guide(owner, firm.tenant_id, cycle.pk, origin=peer.origin)
+    assert receipt.link_id is not None
+    assert receipt.document_id is not None
+    guide.scan_and_review(firm, receipt.link_id)
+    with tenant_context(firm.tenant_id):
+        cycle.refresh_from_db()
+        spec = ProposalInput(
+            action_kind=ActionKind.CLIENT_PUBLICATION,
+            step_key="publicar-guia-das",
+            recipient_ids=(portal.contact.pk,),
+            document_link_ids=(receipt.link_id,),
+            subject="Guia DAS de outubro",
+            body="A guia DAS do mês está disponível.",
+        )
+        draft = ProposalDraft(spec, timezone.now() + timedelta(days=1))
+        p = propose(firm.staff, cycle.pk, draft, expected_version=cycle.version)
+        p = approve(owner, p.pk, expected_version=p.version).proposal
+        original = sealed(p)
+        frozen = json.loads(bytes(p.manifest_bytes))
+        assert not frozen["evidence"]
+        [doc] = frozen["documents"]
+        assert doc["link_id"] == str(receipt.link_id)
+        assert doc["sha256"] == Document.objects.get(pk=receipt.document_id).sha256
+        cycle.refresh_from_db()
+        assert correct(cycle.version) != root.pk
+        assert revalidate(owner, p.pk).executable
+        assert sealed(p) == original
+
+
+def _legacy() -> None:
+    golden = "5e6e44b07660c9cda6980a1a56d497b8e7926fafa0ea8f196e5840a29ddc6cc0"
+    assert manifest_example().digest == golden
+    old = json.loads(
+        '{"action_kind":"client_publication","step_key":"notice","occurrence":1,'
+        f'"recipients":["{FIRST}"],"document_links":[],"evidence_requests":[],'
+        '"observations":[],"money":[],"subject":"Guia","body":"Confira","reason":""}'
+    )
+    assert ProposalInput.from_data(old).as_data() == old
+    with pytest.raises(ValidationError):
+        ProposalInput.from_data({**old, "period_summary": "damaged"})
+
+
+def _approved_boundary(world: CaptureWorld, case: str) -> ActionProposal:
+    setup = world.setup
+    actor, staff = setup.graph.actor, setup.graph.staff
+    if case == "direct-unselected":
+        return direct(world, "email_notice")[0]
+    if case == "waiver-unrelated":
+        publication_author(world)
+        with tenant_context(world.tenant_id):
+            req = setup.reload(setup.request)
+            p = propose_waiver(staff, req.pk, reason="OK", expected_version=req.version)
+    elif case == "email-unselected":
+        p = post_action(world, action_kind="email_notice")
+    else:
+        ids = [str(period(setup.cycle).pk)]
+        p = post_action(world, period_summary="on", evidence_requests=ids)
+    with tenant_context(world.tenant_id):
+        p = approve(actor, p.pk, expected_version=p.version).proposal
+        if case in {"withdrawal", "already-executed"}:
+            result = execute(actor, p.pk, expected_version=p.version)
+            assert (result.executed, result.replayed) == (True, False)
+            pub = p.publications.get()
+            if case == "already-executed":
+                return result.proposal
+            p = propose_withdrawal(
+                staff, pub.pk, reason="Retirada", expected_version=pub.version
+            )
+            p = approve(actor, p.pk, expected_version=p.version).proposal
+        return p
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "guide-unrelated",
+        "email-unselected",
+        "direct-unselected",
+        "duplicate-stale",
+        "already-executed",
+        "legacy-v1",
+        "waiver-unrelated",
+        "withdrawal",
+    ],
+)
+def test_fiscal_approval_boundaries(
+    world: CaptureWorld, settings: SettingsWrapper, tmp_path: Path, case: str
+) -> None:
+    if case == "guide-unrelated":
+        _guide_only(settings, tmp_path)
+        return
+    if case == "legacy-v1":
+        _legacy()
+        return
+    actor = world.setup.graph.actor
+    if case != "direct-unselected":
+        world.ingest(version=3)
+    p = _approved_boundary(world, case)
+    request = period(world.setup.cycle)
+    with tenant_context(world.tenant_id):
+        before = sealed(p)
+        if case in {"duplicate-stale", "already-executed"}:
+            assert_pin(p, request)
+        else:
+            assert str(request.pk) not in str(p.input_spec)
+        prior = cut(FiscalDocument.objects.get())
+    stale = case == "duplicate-stale"
+    if stale:
+        world.ingest(version=3)
+    world.ingest(version=2 if stale else 4)
+    with tenant_context(world.tenant_id):
+        assert world.setup.reload(request).version == request.version + int(not stale)
+        if stale or case == "direct-unselected":
+            after = cut(prior.fiscal)
+            assert after == prior
+            assert after.fiscal.current_revision_id == prior.fiscal.current_revision_id
+        if case == "already-executed":
+            assert execute(actor, p.pk, expected_version=p.version).replayed
+        else:
+            assert revalidate(actor, p.pk).executable
+        assert sealed(p) == before
+        assert not p.invalidation_reasons
