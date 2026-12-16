@@ -693,10 +693,20 @@ def _reports_on_staff_head(fiscal: FiscalDocument, revision: FiscalRevision) -> 
     )
 
 
-def _unresolved_terminal(fiscal: FiscalDocument) -> bool:
-    """Look past incidents and artifacts, but never past a change of head."""
-    if fiscal.fiscal_state != "incerta":
-        return False
+def _terminal_fence(fiscal: FiscalDocument) -> str | None:
+    """Resolve the governing state independently of the incoming report."""
+    head = fiscal.current_revision
+    if head is None:
+        return None
+    if head.fiscal_state in TERMINAL_STATES:
+        return head.fiscal_state
+    effective = fiscal.fiscal_state
+    if effective != head.fiscal_state and effective in (*TERMINAL_STATES, "denegada"):
+        return effective
+    if effective != "incerta":
+        return None
+
+    # Incidents and artifacts do not release a terminal report. A head move does.
     change = (
         FiscalEffectiveChange.objects.filter(
             tenant_id=fiscal.tenant_id,
@@ -708,13 +718,15 @@ def _unresolved_terminal(fiscal: FiscalDocument) -> bool:
         .order_by("-sequence")
         .first()
     )
-    return (
+    if (
         change is not None
         and change.cause == "terminal"
         and change.revision is not None
         and change.revision.fiscal_state in TERMINAL_STATES
         and _reports_on_staff_head(fiscal, change.revision)
-    )
+    ):
+        return change.revision.fiscal_state
+    return None
 
 
 def _apply_terminal_report(fiscal: FiscalDocument, revision: FiscalRevision) -> bool:
@@ -837,18 +849,8 @@ def _register(
     # Replays can add retained bytes but never move the head or reapply a state.
     if replayed or int(context.provider_version) < newest_source_version:
         return accepted
-    head = fiscal.current_revision
-    contradicts_terminal = (
-        head is not None
-        and head.fiscal_state in TERMINAL_STATES
-        and state != head.fiscal_state
-    ) or (
-        head is not None
-        and head.fiscal_state != fiscal.fiscal_state
-        and fiscal.fiscal_state in (*TERMINAL_STATES, "denegada")
-        and state != fiscal.fiscal_state
-    )
-    if contradicts_terminal or (state == "autorizada" and _unresolved_terminal(fiscal)):
+    fence = _terminal_fence(fiscal)
+    if fence is not None and state != fence:
         _incident(fiscal, client, original)
         # Linked to its own revision above; only the head move is refused.
         return accepted
