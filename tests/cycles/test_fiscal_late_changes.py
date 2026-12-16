@@ -885,15 +885,12 @@ def _check_review_prefix(
     assert change.new_material == sha256((prefix + "aceito").encode()).hexdigest()
 
 
-@pytest.mark.parametrize("terminal", ["cancelada", "substituida"])
-def test_successive_authorizations_cannot_erase_staff_terminal_report(
+def _prepare_t1(
     world: CaptureWorld, terminal: str
-) -> None:
+) -> tuple[FiscalDocument, FiscalRevision, Cut, FiscalDocumentReview, str]:
     readers = __import__(
         "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
     )
-    fixtures = __import__("tests.cycles.fiscal_review_fixtures", fromlist=["row_image"])
-    scope = __import__("apps.cycles.fiscal_scope", fromlist=["review_head"])
     _staff(world.setup, nfe())
     with tenant_context(world.tenant_id):
         fiscal = FiscalDocument.objects.get(
@@ -910,6 +907,16 @@ def test_successive_authorizations_cannot_erase_staff_terminal_report(
         assert acquired.fiscal.current_revision_id == staff_revision.pk
     root = readers.record_in(world, fiscal, world.setup.cycle, "aceito")
     replacement = key(2) if terminal == "substituida" else ""
+    return fiscal, staff_revision, acquired, root, replacement
+
+
+@pytest.mark.parametrize("terminal", ["cancelada", "substituida"])
+def test_successive_authorizations_cannot_erase_staff_terminal_report(
+    world: CaptureWorld, terminal: str
+) -> None:
+    fixtures = __import__("tests.cycles.fiscal_review_fixtures", fromlist=["row_image"])
+    scope = __import__("apps.cycles.fiscal_scope", fromlist=["review_head"])
+    fiscal, staff_revision, acquired, root, replacement = _prepare_t1(world, terminal)
     payload = nfe() + b"\n"
 
     def authorization(version: int) -> FiscalRevision:
