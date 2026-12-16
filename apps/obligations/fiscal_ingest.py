@@ -677,9 +677,7 @@ def compatible_replay(
     return offered.usable and stored.usable and offered.day == stored.day
 
 
-def _apply_terminal_report(
-    fiscal: FiscalDocument, revision: FiscalRevision, role: str
-) -> bool:
+def _apply_terminal_report(fiscal: FiscalDocument, revision: FiscalRevision) -> bool:
     """Apply a separate provider report without replacing confirmed staff XML."""
     head = fiscal.current_revision
     state = revision.fiscal_state
@@ -690,7 +688,6 @@ def _apply_terminal_report(
         and not fiscal.summary_only
         and fiscal.role_verification == "confirmed"
         and head.fiscal_state == "autorizada"
-        and role != "divergent"
         and revision.provenance.get("source") == "captura"
         and revision.provenance.get("status_basis") == "provider_snapshot"
         and state in (*TERMINAL_STATES, "denegada")
@@ -751,7 +748,9 @@ def _register(
         )
     )
     _classify(original, intake, extraction, role)
+    divergent = False
     if role == "divergent":
+        divergent = True
         raise_problem(
             client,
             Problem("documento_fiscal_divergente", fiscal.pk, timezone.localdate()),
@@ -820,7 +819,7 @@ def _register(
         _incident(fiscal, client, original)
         # Linked to its own revision above; only the head move is refused.
         return accepted
-    if _apply_terminal_report(fiscal, revision, role):
+    if not divergent and _apply_terminal_report(fiscal, revision):
         return accepted
     counterpart = ROLE_COUNTERPART[context.client_role]
     for name, value in projection.items():
