@@ -1174,10 +1174,15 @@ def _locked_decision(  # noqa: PLR0911 - each return names one A7.3 waiting poin
                 if call.lease_until is not None and call.lease_until <= timezone.now():
                     return call
                 # A durable, already-due protocol authorizes the separate emission.
+                default_due = (
+                    report.reply_wait_ms is None
+                    and report.protocol_date is not None
+                    and timezone.now() >= report.protocol_date + DEFAULT_WAIT
+                )
                 if (
                     operation != PROTOCOL_OPERATION
                     or not report.protocol
-                    or not report.wait_until
+                    or (report.wait_until is None and not default_due)
                     or not _emission_due(report)
                 ):
                     return None
