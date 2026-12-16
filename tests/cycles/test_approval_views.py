@@ -17,16 +17,20 @@ from apps.clients.maintenance import ContactData, save_contact
 from apps.clients.models import ClientAssignment
 from apps.clients.services import unassign_client
 from apps.core.tenancy import tenant_context
+from apps.cycles.evidence import EvidenceRequest, RequestPurpose, RequestState
 from apps.cycles.models import ActionProposal, Approval, CycleEvent, ProposalState
 from apps.obligations.generator import generate_das_calendar
 from apps.obligations.models import ObservationKind, SourceObservation
 from apps.security.csp import HEADER, build_policy
-from apps.tenants.models import TenantRole
+from apps.tenants.models import Membership, TenantRole
 from tests.browser.harness import mfa_session_cookie
 from tests.cycles.approval_fixtures import ApprovalGraph, approval_graph
+from tests.integrations.capture_fixtures import CaptureWorld
+from tests.integrations.test_capture_sync import world
 from tests.support import enrol_totp
 from tests.ui.refusal_contract import assert_readable_page
 
+__all__ = ["world"]
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
@@ -253,3 +257,72 @@ def test_approval_card_read_has_a_bounded_query_cost(desk: Desk) -> None:
         response = desk.owner.get(url)
     assert response.status_code == 200
     assert len(queries) <= 25, [query["sql"] for query in queries.captured_queries]
+
+
+def publication_author(world: CaptureWorld) -> Client:
+    setup = world.setup
+    graph = setup.graph
+    with tenant_context(world.tenant_id):
+        ClientAssignment.objects.get_or_create(
+            tenant=graph.tenant, client=graph.client, user=graph.staff
+        )
+        setup.contact.membership = Membership.objects.get(
+            tenant=graph.tenant, client=graph.client, user=setup.portal_user
+        )
+        setup.contact.save(update_fields=["membership"])
+    return setup.firm(graph.staff)
+
+
+def post_action(world: CaptureWorld, **fields: object) -> ActionProposal:
+    cycle = world.setup.cycle
+    author = publication_author(world)
+    with tenant_context(world.tenant_id):
+        cycle.refresh_from_db()
+    response = author.post(
+        f"/ciclos/{cycle.pk}/propor/",
+        {
+            "expected_version": cycle.version,
+            "action_kind": "client_publication",
+            "step_key": "period",
+            "occurrence": 1,
+            "recipients": [str(world.setup.contact.pk)],
+            "subject": "Documentos",
+            "body": "Confira os documentos.",
+            "expires_at": timezone.localtime(
+                timezone.now() + timedelta(hours=2)
+            ).strftime("%Y-%m-%dT%H:%M"),
+            **fields,
+        },
+    )
+    assert response.status_code == 302, response.content
+    with tenant_context(world.tenant_id):
+        return ActionProposal.objects.get(
+            cycle=cycle, pk=response.headers["Location"].split("/")[-2]
+        )
+
+
+def assert_pin(proposal: ActionProposal, request: EvidenceRequest) -> None:
+    rows = json.loads(bytes(proposal.manifest_bytes))["evidence"]
+    assert [r["revision"] for r in rows if r["request_id"] == str(request.pk)] == [
+        request.version
+    ]
+
+
+@pytest.mark.parametrize("case", ["on-demand"])
+def test_period_summary_selection_is_private(world: CaptureWorld, case: str) -> None:
+    cycle = world.setup.cycle
+    with tenant_context(world.tenant_id):
+        rows = EvidenceRequest.objects.filter(
+            cycle=cycle, purpose=RequestPurpose.PERIOD_FISCAL_DOCUMENTS
+        )
+        assert not rows.exists()
+    proposal = post_action(world, period_summary="on")
+    with tenant_context(world.tenant_id):
+        assert rows.count() == 1
+        request = rows.get()
+        assert request.created_by_id is None
+        assert request.state == RequestState.INTERNAL
+        assert not request.required
+        assert request.internals.get().request_id == request.pk
+        assert_pin(proposal, request)
+    assert world.setup.portal().get(f"/solicitacoes/{request.pk}/").status_code == 404

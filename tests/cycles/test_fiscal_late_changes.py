@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
@@ -15,13 +16,26 @@ from django.core.files.storage import default_storage
 from django.db import connection
 
 from apps.core.tenancy import tenant_context
-from apps.cycles.evidence import DocumentIntake
+from apps.cycles.effects.executors import ExecutionResult, execute
+from apps.cycles.evidence import PORTAL_SERVABLE_STATES, DocumentIntake
 from apps.cycles.fiscal_material import snapshot_rows
+from apps.cycles.models import ActionProposal, Approval, CycleEvent, EvidenceIndex
 from apps.cycles.records import Exception as CycleException
+from apps.cycles.services.approvals import DecisionResult, approve, revalidate
+from apps.cycles.services.review import record_review
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.focus.capture_wire import response_key
 from apps.integrations.sync_models import SyncRun
-from apps.obligations.models import Document, FiscalDocument, FiscalRevision
+from apps.obligations.models import (
+    Document,
+    FiscalDocument,
+    FiscalRevision,
+    RevisionArtifact,
+)
+from tests.cycles.completion_fixtures import approved_completion
+from tests.cycles.document_fixtures import reviewed
+from tests.cycles.test_approval_views import assert_pin, post_action
+from tests.cycles.test_fiscal_reader_projections import record_in
 from tests.integrations.capture_fixtures import key
 from tests.integrations.test_capture_sync import world
 from tests.obligations.fiscal_fixtures import KEY, nfe, nfse, summary
@@ -31,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from uuid import UUID
 
+    from apps.accounts.models import User
     from apps.cycles.fiscal_records import FiscalDocumentReview
     from apps.integrations.sync_models import SyncStream
     from tests.integrations.capture_fixtures import CaptureWorld
@@ -1517,3 +1532,169 @@ def test_governing_terminal_controls(
     world: CaptureWorld, control: Callable[[CaptureWorld], None]
 ) -> None:
     control(world)
+
+
+FISCAL = "documento_fiscal_alterado"
+
+
+def sealed(proposal: ActionProposal) -> tuple[object, ...]:
+    proposal.refresh_from_db()
+    return (
+        bytes(proposal.manifest_bytes),
+        proposal.input_spec,
+        proposal.digest,
+        proposal.revision,
+        proposal.initiator_id,
+        list(Approval.objects.filter(proposal=proposal).order_by("pk").values()),
+        *(
+            list(apps.get_model(model)._default_manager.order_by("pk").values())
+            for model in (
+                "cycles.ActionExecution",
+                "cycles.ClientPublication",
+                "cycles.CompletionGeneration",
+                "cycles.EvidenceLink",
+                "cycles.Review",
+                "delivery.OutboundMessage",
+                "delivery.DeliveryEffect",
+                "integrations.ProviderCall",
+                "integrations.ProviderReservation",
+            )
+        ),
+    )
+
+
+def assert_refusal(
+    actor: User, result: DecisionResult | ExecutionResult, before: tuple[object, ...]
+) -> None:
+    proposal = result.proposal
+    proposal.refresh_from_db()
+    assert FISCAL in proposal.invalidation_reasons
+    assert proposal.invalidation_reasons.count(FISCAL) == 1
+    assert proposal.state == "invalidada"
+    assert not (result.executed if isinstance(result, ExecutionResult) else result.live)
+    assert sealed(proposal) == before
+    version = proposal.version
+    assert not revalidate(actor, proposal.pk, expected_version=version).live
+    assert sealed(proposal) == before
+    assert proposal.version == version
+    events = CycleEvent.objects.filter(aggregate_id=proposal.pk)
+    assert events.filter(type="proposal.invalidated").count() == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "summary-pending",
+        "summary-approved",
+        "summary-first-review",
+        "completion-approved",
+    ],
+)
+def test_bound_period_refuses_changed_input(
+    world: CaptureWorld, settings: SettingsWrapper, case: str
+) -> None:
+    cycle, owner = world.setup.cycle, world.setup.graph.actor
+    pending = case == "summary-pending"
+    if pending:
+        _staff(world.setup, nfe())
+    else:
+        world.ingest()
+    with tenant_context(world.tenant_id):
+        fiscal = FiscalDocument.objects.get()
+        prior = cut(fiscal)
+        request = cycle.requests.get(purpose="documentos_fiscais_do_periodo")
+    if case == "completion-approved":
+        setup = ready(world, settings)
+        with tenant_context(world.tenant_id):
+            proposal = approved_completion(setup)
+            index = EvidenceIndex.objects.get(cycle=cycle)
+            payload = json.loads(bytes(proposal.manifest_bytes))["payload"]
+            assert payload["completion_source_digest"] == index.source_digest
+    else:
+        proposal = post_action(
+            world, period_summary="on", evidence_requests=[str(request.pk)]
+        )
+        if not pending:
+            with tenant_context(world.tenant_id):
+                proposal = approve(
+                    owner, proposal.pk, expected_version=proposal.version
+                ).proposal
+    with tenant_context(world.tenant_id):
+        before = sealed(proposal)
+        assert_pin(proposal, request)
+        assert proposal.state == ("aguardando_aprovacao" if pending else "aprovada")
+        assert Approval.objects.filter(proposal=proposal).count() == int(not pending)
+    if pending:
+        _report(world, 2)
+    elif case == "summary-first-review":
+        root = record_in(world, fiscal, cycle, "aceito")
+    else:
+        world.ingest(version=2)
+    with tenant_context(world.tenant_id):
+        after = cut(fiscal)
+        assert world.setup.reload(request).version == request.version + 1
+        head = after.fiscal.current_revision_id
+        if pending:
+            assert head == fiscal.current_revision_id
+            assert after.fiscal.fiscal_state == "cancelada"
+        elif case == "summary-first-review":
+            assert head == fiscal.current_revision_id == root.revision_id
+            assert after.material == prior.material == root.input_digest
+            assert root.supersedes_id is None
+        else:
+            assert head != fiscal.current_revision_id
+        fence = approve if pending else execute
+        result = fence(owner, proposal.pk, expected_version=proposal.version)
+        assert_refusal(owner, result, before)
+
+
+def direct(world: CaptureWorld, kind: str) -> tuple[ActionProposal, FiscalDocument]:
+    setup = world.setup
+    intake, link = reviewed(setup, "nota.xml", nfe())
+    ingest(setup, source="upload_cliente", payload=nfe(), version=1)
+    with tenant_context(world.tenant_id):
+        setup.request.refresh_from_db()
+        record_review(
+            setup.graph.actor,
+            link.pk,
+            decision="aceito",
+            client_reason="",
+            corrections=[],
+            expected_version=setup.request.version,
+        )
+        link.refresh_from_db()
+        intake.refresh_from_db()
+        fiscal = FiscalDocument.objects.get(client=setup.graph.client, document_key=KEY)
+        artifact = RevisionArtifact.objects.get(
+            revision_id=fiscal.current_revision_id, role="xml_original"
+        )
+        assert intake.document.portal_visible
+        assert intake.state in PORTAL_SERVABLE_STATES
+        assert intake.document_id == artifact.document_id == link.document_id
+        assert link.review_decision == "aceito"
+    proposal = post_action(world, action_kind=kind, document_links=[str(link.pk)])
+    frozen = json.loads(bytes(proposal.manifest_bytes))
+    assert not frozen["evidence"]
+    assert [d["document_id"] for d in frozen["documents"]] == [str(link.document_id)]
+    with tenant_context(world.tenant_id):
+        result = approve(
+            setup.graph.actor, proposal.pk, expected_version=proposal.version
+        )
+        assert result.executable
+        return result.proposal, fiscal
+
+
+@pytest.mark.parametrize("case", ["email-selected", "publication-selected"])
+def test_direct_fiscal_link_refuses_drift(world: CaptureWorld, case: str) -> None:
+    kind = "email_notice" if case == "email-selected" else "client_publication"
+    proposal, fiscal = direct(world, kind)
+    owner = world.setup.graph.actor
+    with tenant_context(world.tenant_id):
+        before = sealed(proposal)
+        head = fiscal.current_revision_id
+    ingest(world.setup, binding=world.link, version=2, payload=nfe(total="1720.00"))
+    with tenant_context(world.tenant_id):
+        fiscal.refresh_from_db()
+        assert fiscal.current_revision_id != head
+        result = revalidate(owner, proposal.pk, expected_version=proposal.version)
+        assert_refusal(owner, result, before)
