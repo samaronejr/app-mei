@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import StrEnum, auto
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -51,6 +51,7 @@ class Disposition(StrEnum):
     ABSENT = "absent"
     BUSY = "busy"
     LIVE = "live"
+    PENDING = auto()
     SETTLED = "settled"
     ABANDONED_UNSENT = "abandoned_unsent"
     AMBIGUOUS_SENT = "ambiguous_sent"
@@ -127,8 +128,7 @@ def dispose(
 ) -> Disposed:
     """Take controls, then classify the locked call; admit only at a writer.
 
-    SETTLED also covers non-final ``aguardando_resultado`` and ``na_fila``
-    until E-3 types them. Consumers must read the stored state, not SETTLED alone.
+    PENDING permits neither a send nor an ending on its own.
     """
     rows = ProviderCall.objects.filter(tenant_id=tenant_id, pk=call_id)
     if ticket is not None:
@@ -172,11 +172,12 @@ def _lease_disposition(call: ProviderCall, ticket: Claim | None) -> Disposition:
         return Disposition.READY if ticket is not None else Disposition.LIVE
     if call.state in {CallState.RESERVED, CallState.RETRY}:
         return Disposition.READY
-    return (
-        Disposition.AMBIGUOUS_SENT
-        if call.state == CallState.UNCERTAIN
-        else Disposition.SETTLED
-    )
+    kind = Disposition.SETTLED
+    if call.state in {CallState.WAITING, CallState.QUEUED}:
+        kind = Disposition.PENDING
+    elif call.state == CallState.UNCERTAIN:
+        kind = Disposition.AMBIGUOUS_SENT
+    return kind
 
 
 def _recover_unsent(call: ProviderCall) -> Disposition:
