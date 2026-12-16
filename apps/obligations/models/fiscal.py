@@ -298,3 +298,44 @@ class FiscalHoldMember(TenantScopedModel):
                 name="fiscalholdmember_original_uniq",
             ),
         ]
+
+
+class FiscalEffectiveChange(TenantScopedModel):
+    """One committed transition; the same input pair can recur in the sequence."""
+
+    client = models.ForeignKey("clients.ClientCompany", on_delete=models.PROTECT)
+    document = models.ForeignKey(FiscalDocument, on_delete=models.PROTECT)
+    revision = models.ForeignKey(FiscalRevision, null=True, on_delete=models.PROTECT)
+    review = models.ForeignKey(
+        "cycles.FiscalDocumentReview", null=True, on_delete=models.PROTECT
+    )
+    sequence = models.PositiveBigIntegerField()
+    cause = models.CharField(max_length=16)
+    old_material = models.CharField(max_length=64)
+    new_material = models.CharField(max_length=64)
+    old_working_date = models.DateField(null=True)
+    new_working_date = models.DateField(null=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta(TenantScopedModel.Meta):
+        """The locked identity owns its sequence, not a particular source."""
+
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["tenant", "client", "document", "sequence"],
+                name="fiscalchange_sequence_uniq",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(sequence__gt=0)
+                & ~models.Q(old_material=models.F("new_material")),
+                name="fiscalchange_transition",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(cause="incident")
+                | models.Q(
+                    cause__in=["head", "terminal", "artifact", "review"],
+                    revision__isnull=False,
+                ),
+                name="fiscalchange_lineage",
+            ),
+        ]

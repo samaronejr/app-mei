@@ -239,6 +239,7 @@ $$;
 -- PORTAL_NONE: obligations_revisionartifact
 -- PORTAL_NONE: obligations_fiscalauthorizationhold
 -- PORTAL_NONE: obligations_fiscalholdmember
+-- PORTAL_NONE: obligations_fiscaleffectivechange
 -- AXRM-021: capture positions, acquisition work and exact-revision reviews are private.
 -- PORTAL_NONE: integrations_syncstream
 -- PORTAL_NONE: integrations_syncrun
@@ -294,7 +295,7 @@ BEGIN
         'integrations_firmprovidercallattempt', 'obligations_federalpayment',
         'cycles_federalreportreview', 'cycles_fiscaldocumentreview',
         'integrations_captureacquisition', 'obligations_fiscalauthorizationhold',
-        'obligations_fiscalholdmember'
+        'obligations_fiscalholdmember', 'obligations_fiscaleffectivechange'
     ]
     LOOP
         IF to_regclass('public.' || receipt_table) IS NOT NULL THEN

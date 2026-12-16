@@ -83,6 +83,7 @@ NEW_OBLIGATION_MODELS = (
     # AXRM-022 22-05 i(b): a review case and its exact originals (ruling R4).
     "FiscalAuthorizationHold",
     "FiscalHoldMember",
+    "FiscalEffectiveChange",
 )
 # AXR1-023: the support-grant ledger, tenant-scoped without a client column.
 NEW_TENANT_MODELS = (
@@ -240,6 +241,7 @@ _EXTRA_DEFAULTS: dict[str, dict[str, object]] = {
 _SPECIAL_SEEDERS: dict[str, str] = {
     "obligations.FiscalDocument": "_seed_fiscal_identity",
     "obligations.FiscalRevision": "_seed_fiscal_identity",
+    "obligations.FiscalEffectiveChange": "_seed_fiscal_change",
     "delivery.OutboundMessage": "_seed_notice",
     "delivery.TenantNoticePolicy": "_seed_notice_policy",
     "cycles.ActionProposal": "_seed_action_proposal",
@@ -380,6 +382,23 @@ def _seed_fiscal_identity(model: type[models.Model], ctx: SeedContext) -> models
             fiscal.current_revision = revision
             fiscal.save(update_fields=["current_revision"])
     return ctx.rows[model._meta.label_lower]
+
+
+def _seed_fiscal_change(model: type[models.Model], ctx: SeedContext) -> models.Model:
+    """Use the seeded identity's own non-null head for the exact FK probe."""
+    fiscal = seed_model(FiscalDocument, ctx)
+    revision = seed_model(FiscalRevision, ctx)
+    with tenant_context(ctx.tenant.pk), client_context(ctx.client.pk):
+        return _manager(model).create(
+            tenant=ctx.tenant,
+            client=ctx.client,
+            document=fiscal,
+            revision=revision,
+            sequence=1,
+            cause="head",
+            old_material="a" * 64,
+            new_material="b" * 64,
+        )
 
 
 def _seed_notice_policy(
@@ -1397,6 +1416,31 @@ REQUIRED_TENANT_PAIRED_PARENTS: Final = frozenset(
             "obligations_fiscalholdmember",
             "document_id",
             "fiscalholdmember_document_id_scope_fk",
+        ),
+        (
+            "obligations_fiscaleffectivechange",
+            "document_id",
+            "fiscalchange_document_id_scope_fk",
+        ),
+        (
+            "obligations_fiscaleffectivechange",
+            "revision_id",
+            "fiscalchange_revision_id_scope_fk",
+        ),
+        (
+            "obligations_fiscaleffectivechange",
+            "review_id",
+            "fiscalchange_review_id_scope_fk",
+        ),
+        (
+            "obligations_fiscaleffectivechange",
+            "document_id",
+            "fiscalchange_exact_revision_fk",
+        ),
+        (
+            "obligations_fiscaleffectivechange",
+            "revision_id",
+            "fiscalchange_exact_revision_fk",
         ),
         (
             "obligations_fiscalsituationreport",

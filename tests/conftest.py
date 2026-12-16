@@ -106,6 +106,7 @@ PORTAL_DENIED_TABLES = (
     "obligations_revisionartifact",
     "obligations_fiscalauthorizationhold",
     "obligations_fiscalholdmember",
+    "obligations_fiscaleffectivechange",
     "integrations_firmintegrationissue",
     "integrations_firmproviderreservation",
     # AXRM-015: PAGTOWEB consultations are firm-side (INV-R10); DenyPortalAccess from
@@ -161,6 +162,7 @@ APPEND_ONLY_TABLES = (
     "obligations_revisionartifact",
     "obligations_fiscalauthorizationhold",
     "obligations_fiscalholdmember",
+    "obligations_fiscaleffectivechange",
     # AXRM-016: SITFIS reviews are append-only.
     "cycles_federalreportreview",
     "cycles_fiscaldocumentreview",
