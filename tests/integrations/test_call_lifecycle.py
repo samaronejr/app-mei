@@ -3514,9 +3514,12 @@ def _paid_sql(
 ) -> None:
     # Neither an unrelated sibling SKIP nor a key from a different read suffices.
     keys = [_sha(f"sitfis-emissao\x1f{report.pk}\x1f{n}") for n in (1, 2, 3)]
+
+    def uuid_eq(q: str, column: str, value: UUID) -> bool:
+        literal = rf"'(?:{value}|{value.hex})'(?:::uuid)?(?=\s|\)|$)"
+        return re.search(f'"{column}" = {literal}', q) is not None
+
     scope = [
-        f"\"tenant_id\" = '{report.tenant_id}'",
-        f"\"client_id\" = '{report.client_id}'",
         "\"operation\" = 'SP-SIT-R'",
         '"request_key" IN (',
         *keys,
@@ -3525,11 +3528,13 @@ def _paid_sql(
         text
         for text in sql
         if 'FROM "integrations_providercall"' in text
+        and uuid_eq(text, "tenant_id", report.tenant_id)
+        and uuid_eq(text, "client_id", report.client_id)
         and all(part in text for part in scope)
         and _sha(f"sitfis-protocolo\x1f{report.pk}") not in text
     ]
     lock = 'FOR UPDATE OF "integrations_providercall" SKIP LOCKED'
-    [locked] = [q for q in calls if lock in q and f"\"id\" = '{paid.pk}'" in q]
+    [locked] = [q for q in calls if lock in q and uuid_eq(q, "id", paid.pk)]
     if report.document_id is None:
         assert '"attempts" > 0' in locked
         reads = sql[: sql.index(locked)]
