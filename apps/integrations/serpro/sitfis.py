@@ -902,6 +902,11 @@ def _keeper(report_id: UUID, step: _Step) -> Callable[[ProviderCall], None]:
     """Apply the recorded reply in the transaction that finalizes the success."""
 
     def keep(call: ProviderCall) -> None:
+        own_pdf = FiscalSituationReport.objects.filter(
+            pk=report_id, reply_call=str(call.pk), document_id__isnull=False
+        )
+        if step.operation == EMISSION_OPERATION and not own_pdf.exists():
+            return
         report = FiscalSituationReport.objects.select_for_update(no_key=True).get(
             pk=report_id
         )
@@ -910,7 +915,7 @@ def _keeper(report_id: UUID, step: _Step) -> Callable[[ProviderCall], None]:
         if step.operation == PROTOCOL_OPERATION:
             if report.protocol and report.state == FiscalReportState.SOLICITADO:
                 _accept_protocol(report)
-        elif report.document_id is not None:
+        elif report.document_id is not None and report.reply_call == str(call.pk):
             _adopt(report, call)
 
     return keep
