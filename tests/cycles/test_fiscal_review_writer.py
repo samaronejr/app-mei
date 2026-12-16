@@ -261,7 +261,15 @@ def test_existing_approved_reopen_permits_private_correction(
             user=graph.staff,
         )
         CycleTask.objects.filter(cycle=cycle).update(state=TaskState.ACCEPTED)
-        EvidenceRequest.objects.filter(cycle=cycle).update(state=RequestState.ACCEPTED)
+        internal = EvidenceRequest.objects.filter(
+            cycle=cycle, state=RequestState.INTERNAL
+        ).order_by("pk")
+        before = list(internal.values())
+        client = EvidenceRequest.objects.filter(
+            cycle=cycle, pk=world.setup.request.pk, purpose__isnull=True
+        ).exclude(state=RequestState.INTERNAL)
+        assert client.update(state=RequestState.ACCEPTED) == 1
+        assert list(internal.values()) == before
         ServiceCycle.objects.filter(pk=cycle.pk).update(state=CycleState.EXECUTION)
         close_cycle(CompletionSetup(graph, cycle))
         cycle.refresh_from_db()
@@ -447,3 +455,97 @@ def test_migration_reverse_waits_for_a_successor_in_another_tenant(
             rollback.result(SIGNAL_TIMEOUT)
     with tenant_context(ctx.tenant.pk):
         assert FiscalDocumentReview.objects.get(pk=key).supersedes_id == root.pk
+
+
+@pytest.mark.parametrize("case", ["first-acceptance"])
+def test_review_advances_only_its_period_request(
+    world: CaptureWorld, case: str
+) -> None:
+    fixtures = __import__(
+        "tests.cycles.fiscal_review_fixtures", fromlist=["other_cycle"]
+    )
+    late = __import__("tests.cycles.test_fiscal_late_changes", fromlist=["period"])
+    cycle, peer = world.setup.cycle, fixtures.other_cycle(world)
+    fiscal = world.ingest()
+    with tenant_context(world.tenant_id):
+        own, other = late.period(cycle), late.period(peer)
+        companion = own.internals.get().pk
+        cycle.refresh_from_db()
+        version = cycle.version
+    root = record(world, fiscal, "aceito", expected_head_id=None)
+    with tenant_context(world.tenant_id):
+        current = EvidenceRequest.objects.get(pk=own.pk)
+        assert current.version == own.version + 1
+        assert current.internals.get().pk == companion
+        assert late.period(cycle).pk == own.pk
+        assert EvidenceRequest.objects.get(pk=other.pk).version == other.version
+        cycle.refresh_from_db()
+        assert cycle.version == version + 1
+        assert root.input_digest == material(fiscal)
+        events = CycleEvent.objects.filter(cycle=cycle)
+        assert events.filter(type="request.created", aggregate_id=own.pk).count() == 1
+        assert events.get(aggregate_id=root.pk).type == "fiscal.document.reviewed"
+
+
+def _decision_input(review: FiscalDocumentReview) -> str:
+    data = (
+        f"{review.cycle_id}:{review.revision_id}:"
+        f"{review.input_digest}:{review.decision}"
+    )
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("case", ["correction-recurrence"])
+def test_review_occurrences(world: CaptureWorld, case: str) -> None:
+    late = __import__("tests.cycles.test_fiscal_late_changes", fromlist=["cut"])
+    cycle, fiscal = world.setup.cycle, world.ingest()
+    with tenant_context(world.tenant_id):
+        request = late.period(cycle)
+        cycle.refresh_from_db()
+        start = request.version
+        before = late.cut(fiscal)
+        reviews: list[FiscalDocumentReview] = []
+        images, versions, cuts = [], [], [before]
+        for index, decision in enumerate(("aceito", "rejeitado") * 2):
+            review = record(
+                world,
+                fiscal,
+                decision,
+                expected_head_id=reviews[-1].pk if reviews else None,
+                note=f"Reavaliação fiscal {index}",
+            )
+            after = late.cut(fiscal)
+            if index == 1:
+                assert len(after.history) == len(cuts[-1].history) + 1
+            cuts.append(after)
+            reviews.append(review)
+            images.append(row_image(review.pk))
+            request.refresh_from_db()
+            versions.append(request.version)
+        assert versions == [start + n for n in range(1, 5)]
+        assert late.period(cycle).pk == request.pk
+        assert [row_image(r.pk) for r in reviews] == images
+        assert [r.decision for r in reviews] == ["aceito", "rejeitado"] * 2
+        predecessors = [None, *(r.pk for r in reviews[:-1])]
+        assert [r.supersedes_id for r in reviews] == predecessors
+        assert {r.input_digest for r in reviews} == {before.material}
+        assert {c.material for c in cuts} == {before.material}
+        changes = []
+        for n, review in enumerate(reviews):
+            previous, current = cuts[n : n + 2]
+            assert current.history[:-1] == previous.history
+            change = current.history[-1]
+            assert change.cause == "review"
+            assert change.revision_id == review.revision_id
+            assert review.revision_id == fiscal.current_revision_id
+            assert change.review_id == review.pk
+            assert change.new_material == _decision_input(review)
+            if n:
+                assert change.old_material == _decision_input(reviews[n - 1])
+            changes.append(change)
+        assert len({c.pk for c in changes}) == 4
+        first = changes[0].sequence
+        assert [c.sequence for c in changes] == list(range(first, first + 4))
+        a, b, c = [(r.old_material, r.new_material) for r in changes[1:]]
+        assert a == c == b[::-1]
+        assert a[0] != a[1]

@@ -352,3 +352,60 @@ def test_reverse_refuses_only_system_requests(
         retained = setup.reload(system)
         assert retained.purpose == PERIOD
         assert retained.created_by_id is None
+
+
+@pytest.mark.parametrize("case", ["on-demand"])
+def test_period_checkpoint_is_private(
+    settings: SettingsWrapper,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    capture = __import__(
+        "tests.integrations.capture_fixtures", fromlist=["capture_world"]
+    )
+    late = __import__("tests.cycles.test_fiscal_late_changes", fromlist=["ready"])
+    models = __import__("apps.cycles.models", fromlist=["CompletionGeneration"])
+    completion = __import__(
+        "tests.cycles.completion_fixtures", fromlist=["close_cycle"]
+    )
+    world = capture.capture_world(settings, tmp_path, monkeypatch)
+    cycle = world.setup.cycle
+    with tenant_context(world.tenant_id):
+        rows = EvidenceRequest.objects.filter(cycle=cycle, purpose=PERIOD)
+        assert not rows.exists()
+    fiscal = world.ingest()
+    with tenant_context(world.tenant_id):
+        private = RequestInternal.objects.filter(request__in=rows)
+        row = private.values().first()
+        checkpoint = dict(row)["period_checkpoint"] if row else None
+        assert checkpoint
+        assert isinstance(checkpoint, dict)
+        request = rows.get()
+        assert private.get().request_id == request.pk
+        assert request.state == RequestState.INTERNAL
+        assert not request.required
+        assert request.created_by_id is None
+        assert request.requested_at is None
+        assert not request.client_note
+        entry = checkpoint["local"][str(fiscal.pk)]
+        assert entry["material"] == late.cut(fiscal).material
+        reused = requests.ensure_internal_request(cycle, PERIOD)
+        assert (reused.pk, reused.version) == (request.pk, request.version)
+        event = CycleEvent.objects.get(type="request.created", aggregate_id=request.pk)
+        assert event.actor_id is None
+        assert event.payload == {"purpose": PERIOD}
+    late.assert_private(world, request)
+    prepared = late.ready(world, settings)
+    with tenant_context(world.tenant_id):
+        proposal = completion.close_cycle(prepared)
+        generation = models.CompletionGeneration.objects.get(proposal_id=proposal)
+        frozen = generation.snapshot, generation.digest, generation.index.data
+    world.ingest(version=2)
+    with tenant_context(world.tenant_id):
+        current = rows.get()
+        assert (current.pk, current.version) == (request.pk, request.version + 1)
+        cycle.refresh_from_db()
+        assert cycle.state == CycleState.COMPLETED
+        generation.refresh_from_db()
+        assert (generation.snapshot, generation.digest, generation.index.data) == frozen
