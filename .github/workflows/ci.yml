@@ -210,6 +210,8 @@ jobs:
             --settings=config.settings.test
 
       - name: Tests with coverage
+        env:
+          PYTEST_ADDOPTS: -o junit_family=xunit1 --junitxml=junit-cycles-delivery.xml
         run: |
           uv run pytest tests/cycles tests/delivery \
             -n auto --dist loadfile \
@@ -218,6 +220,13 @@ jobs:
             --cov=apps --cov=config \
             --cov-report=term-missing --cov-report=xml \
             --deselect tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second
+      - name: Upload JUnit cycles-delivery
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-cycles-delivery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-cycles-delivery.xml
+          if-no-files-found: error
+          retention-days: 30
 
       # Asserted in the job, independently of the suite, because a roles.sql that
       # loses `GRANT app_runtime TO app_test` or drops NOBYPASSRLS makes every
@@ -295,6 +304,8 @@ jobs:
       - *test-bootstrap
 
       - name: Tests with coverage
+        env:
+          PYTEST_ADDOPTS: -o junit_family=xunit1 --junitxml=junit-integrations.xml
         run: |
           uv run pytest tests/integrations \
             -n 4 --dist loadfile \
@@ -303,12 +314,28 @@ jobs:
             --cov=apps --cov=config \
             --cov-report=term-missing --cov-report=xml \
             --deselect tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second
+      - name: Upload JUnit integrations
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-integrations-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-integrations.xml
+          if-no-files-found: error
+          retention-days: 30
 
       # The 256 KiB redaction budget stays at 1.0 s; it runs alone, without coverage.
       # PR #113 measured 1.07 s for it inside the covered xdist run above, where the
       # same scan takes about 0.16 s on its own (AXRM-011 review 14).
       - name: Timing budgets without coverage
+        env:
+          PYTEST_ADDOPTS: -o junit_family=xunit1 --junitxml=junit-integration-timing.xml
         run: uv run pytest tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second -v
+      - name: Upload JUnit integration-timing
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-integration-timing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-integration-timing.xml
+          if-no-files-found: error
+          retention-days: 30
 
       - *test-rls
 
@@ -427,6 +454,8 @@ jobs:
       # `test-isolation`. The flags, the timing-budget deselect
       # included, match the `test` job's exactly.
       - name: Tests with coverage
+        env:
+          PYTEST_ADDOPTS: -o junit_family=xunit1 --junitxml=junit-rest.xml
         run: |
           uv run pytest \
             --ignore=tests/cycles --ignore=tests/delivery --ignore=tests/integrations \
@@ -438,6 +467,13 @@ jobs:
             --cov=apps --cov=config \
             --cov-report=term-missing --cov-report=xml \
             --deselect tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second
+      - name: Upload JUnit rest
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-rest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-rest.xml
+          if-no-files-found: error
+          retention-days: 30
 
       # Same assertion as in the `test` job: this job's denial tests bite only if the
       # effective role after SET ROLE cannot bypass row-level security.
@@ -633,7 +669,16 @@ jobs:
       # rather than one line inside a coverage-run summary. `test-rest` ignores this
       # directory, so the suite runs here once.
       - name: Isolation suite
+        env:
+          PYTEST_ADDOPTS: -o junit_family=xunit1 --junitxml=junit-isolation.xml
         run: uv run pytest tests/isolation/ -v -n auto --dist loadfile
+      - name: Upload JUnit isolation
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-isolation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-isolation.xml
+          if-no-files-found: error
+          retention-days: 30
 
       # A dedicated step for the same reason as the isolation suite above: the CNPJ
       # is this product's most fundamental identifier, alphanumeric registrations
@@ -643,7 +688,16 @@ jobs:
       # filter, admin search, CSV export and re-import, so the step name in a red
       # build already says what class of thing broke.
       - name: CNPJ alfanumerico regression pack
+        env:
+          PYTEST_ADDOPTS: -o junit_family=xunit1 --junitxml=junit-cnpj.xml
         run: uv run pytest tests/regression/test_cnpj_alfanumerico.py -v
+      - name: Upload JUnit cnpj
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-cnpj-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-cnpj.xml
+          if-no-files-found: error
+          retention-days: 30
 
   browser:
     name: Browser + accessibility (Chromium, axe-core)
@@ -753,7 +807,16 @@ jobs:
       # Needs the runner's network to reach the Playwright CDN. If that is ever
       # blocked, the suite still runs locally and the gap is recorded (plan todo 3).
       - name: Browser suite (Chromium + axe-core)
+        env:
+          PYTEST_ADDOPTS: -o junit_family=xunit1 --junitxml=junit-browser.xml
         run: uv run playwright install --with-deps chromium && uv run pytest -m browser
+      - name: Upload JUnit browser
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-browser-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-browser.xml
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload screenshots
         if: always() && hashFiles('browser-screenshots/*.png') != ''
