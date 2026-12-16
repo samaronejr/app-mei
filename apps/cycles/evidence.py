@@ -203,6 +203,7 @@ class RequestInternal(ClientRecord):
     )
     instructions = models.TextField(blank=True)
     waiver_reason = models.TextField(blank=True)
+    period_checkpoint = models.JSONField(null=True, blank=True)
     version = models.PositiveIntegerField(default=1)
 
     class Meta(ClientRecord.Meta):
