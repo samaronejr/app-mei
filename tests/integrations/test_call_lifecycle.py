@@ -88,7 +88,12 @@ from apps.integrations.serpro.models import (
 )
 from apps.integrations.serpro.termo_state import termo_head, termo_in_force
 from apps.integrations.serpro.work import PROC_MISSING, UNCERTAIN, firm_block
-from apps.obligations.models import Document, FederalPayment, FiscalSituationReport
+from apps.obligations.models import (
+    Document,
+    FederalConsultation,
+    FederalPayment,
+    FiscalSituationReport,
+)
 from apps.tenants.admin import MembershipAdmin
 from apps.tenants.billing_models import UsageRecord
 from apps.tenants.models import Membership, Tenant, TenantRole
@@ -277,17 +282,25 @@ def _guide(
 
 
 def _report(
-    world: ReportWorld, monkeypatch: pytest.MonkeyPatch, reply: Reply
+    world: ReportWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: Reply | None,
+    attempt: int = 1,
 ) -> tuple[Recorder, Any]:
-    """A report's first emission after its protocol's wait, run as its task runs."""
+    """A report emission after its wait, run as its task runs."""
     world.script(sitfis_support.protocol_reply(30_000))
     report = world.advance(world.request())
     world.clock.advance(seconds=30)
+    for _ in range(attempt - 1):
+        world.script(sitfis_support.processing_204())
+        report = world.advance(report)
+        world.clock.advance(seconds=5)
     keys = sitfis_support.sitfis()._call_keys(report)
     recorder = Recorder(
-        monkeypatch, world.tenant_id, lambda: keys[1], lambda: _keyed(*keys)
+        monkeypatch, world.tenant_id, lambda: keys[attempt], lambda: _keyed(*keys)
     )
-    world.script(reply)
+    if reply is not None:
+        world.script(reply)
     tenant, pk = str(world.tenant_id), str(report.pk)
     return recorder, lambda: sitfis_tasks._advance(tenant, pk)
 
@@ -3094,6 +3107,374 @@ def _kept(tenant: UUID, call_id: UUID | None) -> list[dict[str, object]]:
         return [_stored(row) for row in rows]
 
 
+def _report_rows(world: ReportWorld) -> tuple[Any, ...]:
+    with tenant_context(world.tenant_id):
+        tables: tuple[Any, ...] = (FiscalSituationReport, FederalConsultation)
+        tables += (ProviderCall, ProviderReservation, ProviderBudget, UsageRecord)
+        tables += (CycleException, ExceptionInternal, IntegrationIssue, Document)
+        return tuple(list(m.objects.order_by("pk").values()) for m in tables)
+
+
+def _bound_report(
+    world: ReportWorld, recorder: Recorder, attempt: int = 1
+) -> tuple[FiscalSituationReport, ProviderCall]:
+    with tenant_context(world.tenant_id):
+        target = recorder.trace[-1].target
+        assert target is not None
+        call = ProviderCall.objects.get(pk=target)
+        report = FiscalSituationReport.objects.latest("requested_at")
+    key = (
+        _sha(f"sitfis-emissao\x1f{report.pk}\x1f{attempt}")
+        if attempt
+        else _sha(f"sitfis-protocolo\x1f{report.pk}")
+    )
+    assert call.client_id == report.client_id == world.termo.client.pk
+    assert call.tenant_id == report.tenant_id == world.tenant_id
+    assert call.request_key == call.business_effect_key == key
+    assert call.operation == ("SP-SIT-R" if attempt else "SP-SIT-P")
+    return report, call
+
+
+def _receipt_of(report: FiscalSituationReport) -> tuple[str, str, str]:
+    with tenant_context(report.tenant_id):
+        receipt = FederalConsultation.objects.get(
+            pk=report.consultation_id, client_id=report.client_id
+        )
+        return receipt.kind, receipt.provider_ref, receipt.outcome
+
+
+def _continuation(
+    report: FiscalSituationReport, eta: datetime, index: int = 1
+) -> dict[int, list[tuple[object, ...]]]:
+    args = (str(report.tenant_id), str(report.pk))
+    task = sitfis_tasks.advance_situation_report_task.name
+    return {index: [(task, args, {}, eta, None)]}
+
+
+def test_e3b1_sitfis_held_call_is_not_waited_on_and_nothing_is_written(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = report_world
+    recorder, emit = _report(world, monkeypatch, DENIED)
+    with monkeypatch.context() as cut:
+        _die_finalizing(cut, firm=False, restored=False)
+        assert isinstance(recorder.run("before projection", emit), SystemExit)
+    report, call = _bound_report(world, recorder)
+    assert (report.state, call.state, call.http_status) == ("emitindo", "negada", 403)
+    assert _receipt_of(report) == ("situacao_fiscal", "", "incerto")
+    before = _report_rows(world)
+    holder, held = page_cells._hold(call)
+    seen: list[bool] = []
+    sql: list[str] = []
+
+    def settle() -> None:
+        with CaptureQueriesContext(connection) as queries:
+            recorder.run("held", emit)
+        for query in queries:
+            text = query["sql"]
+            if call.request_key in text or str(call.pk) in text:
+                sql.append(text)
+        seen.append(_report_rows(world) == before)
+        assert held.fired == "page"
+        assert not held.go.is_set()
+
+    skip = page_cells._skip_gate()
+    ends = edge((holder, held), settle, skip)
+    assert ends == {"actor": RETURNED, "page-holder": RETURNED}
+    assert recorder.trace[-1].outcome[0] == "returned"
+    locked = 'FOR UPDATE OF "integrations_providercall" SKIP LOCKED'
+    assert (skip.fired, locked in " ".join(sql), seen) == ("skip", True, [True]), sql
+    assert _report_rows(world) == before
+    recorder.settle()
+    assert call.lease_until is not None
+    assert_call_invariants(
+        recorder.trace,
+        passes=[GRANT_DIED, ("returned", "emitindo")],
+        sends=1,
+        queued=_continuation(report, call.lease_until + timedelta(seconds=30)),
+    )
+
+
+def test_e3b1_sitfis_live_call_blocks_settlement_without_any_write(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = report_world
+    original, _, recorder = order._protocol(world, monkeypatch)
+    world.script(sitfis_support.protocol_reply())
+
+    args = (str(world.tenant_id), str(original.pk))
+    with monkeypatch.context() as cut:
+        _die_finalizing(cut, firm=False, restored=True)
+        recorder.run("received", lambda: sitfis_tasks._advance(*args))
+    report, call = _bound_report(world, recorder, 0)
+    assert (report.state, report.reply_call) == ("solicitado", str(call.pk))
+    assert report.protocol == sitfis_support.PROTOCOL
+    assert call.state == CallState.STARTED
+    assert call.lease_until is not None
+    assert call.lease_until > world.clock.now()
+    before = _report_rows(world)
+    result = recorder.run("live", lambda: sitfis_tasks._advance(*args))
+    recorder.settle()
+    after = world.reload(report)
+    observed = (result, after.version, _report_rows(world) == before)
+    assert observed == ("solicitado", report.version, True)
+    assert _receipt_of(after) == ("situacao_fiscal", "", "incerto")
+    assert_call_invariants(
+        recorder.trace,
+        passes=[GRANT_DIED, ("returned", "solicitado")],
+        sends=1,
+        queued=_continuation(report, call.lease_until + timedelta(seconds=30)),
+    )
+
+
+def test_e3b1_sitfis_decides_from_the_fresh_locked_call_not_the_stale_read(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = report_world
+    recorder, emit = _report(world, monkeypatch, DENIED)
+    received: list[tuple[Claim, CallResult]] = []
+
+    def pause(ticket: Claim, result: CallResult, keep: object) -> Never:
+        received.append((ticket, result))
+        raise SystemExit
+
+    with monkeypatch.context() as cut:
+        cut.setattr(call_protocol, "finalize", pause)
+        assert isinstance(recorder.run("journaled", emit), SystemExit)
+    report, stale = _bound_report(world, recorder)
+    [(ticket, reply)] = received
+    assert (stale.pk, stale.state) == (ticket.call_id, CallState.STARTED)
+    lookup = r'FROM "integrations_providercall" WHERE .*"request_key" = %s'
+    read = Gate("delivery", {"discovered": ("after", lookup)}, pause=True)
+    scoped = r'FROM "integrations_providercall" WHERE '
+    for field in ("tenant_id", "client_id", "operation", "request_key"):
+        scoped += rf'(?=.*"{field}" = %s)'
+    locked = Gate("delivery", {"locked": ("after", scoped + ".*FOR UPDATE")})
+    worker = Session("delivery", lambda: recorder.run("race", emit), read, locked)
+    worker.start()
+    try:
+        assert read.reached.wait(10)
+        assert not locked.fired
+        assert call_protocol.finalize(ticket, reply)
+        fresh = _receipt_call(ticket)
+    finally:
+        read.go.set()
+        worker.join(30)
+    assert worker.outcome == RETURNED
+    assert fresh.state == CallState.DENIED
+    assert fresh.provider_code == "AcessoNegado-ICGERENCIADOR-033"
+    recorder.settle()
+    assert (world.reload(report).state, _receipt_of(report), locked.fired) == (
+        "falha",
+        ("situacao_fiscal", str(stale.pk), "falha"),
+        "locked",
+    ), (read.fired, _stored(stale), _stored(fresh))
+    assert _stored(_receipt_call(ticket)) == _stored(fresh)
+    assert_call_invariants(
+        recorder.trace, passes=[GRANT_DIED, ("returned", "falha")], sends=1
+    )
+
+
+def test_e3b1_dispose_keeps_waiting_and_queued_non_final(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = report_world
+    recorder, emit = _report(world, monkeypatch, sitfis_support.processing_202())
+    assert recorder.run("202", emit) == "aguardando"
+    report, waiting = _bound_report(world, recorder)
+    assert (waiting.state, waiting.billed) == (CallState.WAITING, "sim")
+    eta = world.clock.now() + timedelta(seconds=4)
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", "aguardando")],
+        sends=1,
+        queued=_continuation(report, eta, 0),
+    )
+    world.clock.advance(seconds=4)
+    step = sitfis_support.sitfis()._decide(world.tenant_id, report.pk)
+    queued = call_protocol.reserve(world.tenant_id, world.link.pk, order._request(step))
+    with tenant_context(world.tenant_id):
+        ProviderCall.objects.filter(pk=queued.pk).update(state=CallState.QUEUED)
+    before = _report_rows(world)
+    kinds = []
+    for row, state in ((waiting, CallState.WAITING), (queued, CallState.QUEUED)):
+        with tenant_context(world.tenant_id):
+            decision = call_state.dispose(world.tenant_id, row.pk)
+            assert decision.call is not None
+            assert (decision.call.pk, decision.call.state) == (row.pk, state)
+            kinds.append(decision.kind.value)
+    assert _report_rows(world) == before
+    assert len(world.sent("/Emitir")) == 1
+    assert kinds == ["pending", "pending"]
+
+
+def _lapsed_report(
+    world: ReportWorld, patch: pytest.MonkeyPatch, started: bool
+) -> tuple[Any, ...]:
+    # Reach the last emission or the last unsent grant: both have a definite
+    # report ending, without spending another identity after the cut.
+    attempt = 3 if started else 1
+    recorder, emit = _report(world, patch, None, attempt)
+    for _ in range(0 if started else 2):
+        prior = _receipt_grant(recorder, emit, patch)
+        _expire_grant(prior)
+        _present_lapse(prior, "claim")
+    ticket = _receipt_grant(recorder, emit, patch)
+    if started:
+        call_protocol.begin_io(ticket)
+    _expire_grant(ticket)
+    report, call = _bound_report(world, recorder, attempt)
+    slot = _slot(ticket)
+    assert (call.pk, slot.state) == (ticket.call_id, "reserved")
+    assert call.state == (CallState.STARTED if started else CallState.CLAIMED)
+    assert call.lease_until is not None
+    assert call.lease_until < world.clock.now()
+    sent, calls = len(world.gateway.requests), recorder.trace[-1].calls.keys()
+    with override_settings(CLAMAV_ENABLED=False):
+        assert sitfis_support.sitfis()._scanner_off(world.tenant_id)
+        with LockRecorder().transactions() as phases:
+            result = recorder.run("veto", emit)
+        first = _report_rows(world)
+        receipt = _receipt_of(report)
+        assert recorder.run("repeat", emit) == result
+        recorder.settle()
+        assert _report_rows(world) == first
+    assert len(world.gateway.requests) == sent
+    assert recorder.trace[-1].calls.keys() == calls
+    assert [fault for phase in phases for fault in conform(phase)] == []
+    table = FiscalSituationReport._meta.db_table
+    visits = [
+        (any(item.table == table for item in phase), lock.wait)
+        for phase in phases
+        for lock in phase
+        if lock.table == ProviderCall._meta.db_table and lock.mode == "UPDATE"
+    ]
+    ended, kept = _receipt_call(ticket), _slot(ticket)
+    budget = world.budget()
+    assert (kept.pk, kept.microbrl, budget.known_liability) == (slot.pk, 320_000, 0)
+    expected = ("situacao_fiscal", str(call.pk), "falha")
+    actual = (ended.state, kept.state, receipt, result, visits)
+    want = (
+        CallState.UNCERTAIN if started else CallState.FAILED,
+        "uncertain" if started else "released",
+        expected,
+        "limite_de_tentativas",
+    )
+    if actual[:4] == want:
+        assert (False, False) in visits
+        assert (True, False) in visits[visits.index((False, False)) + 1 :]
+        counts = (1, 0) if started else (0, 3)
+        assert (ended.attempts, ended.abandoned_leases) == counts
+        assert (budget.reserved, budget.uncertain_exposure) == (0, 320_000 * started)
+        assert _receipt_of(report) == expected
+        _report_owners(world, report.pk, call.pk if started else None)
+        died = [GRANT_DIED] * (1 if started else 3)
+        assert_call_invariants(
+            recorder.trace,
+            passes=died + [("returned", "limite_de_tentativas")] * 2,
+            sends=0,
+            owned=frozenset({CLIENT_UNCERTAIN} if started else ()),
+        )
+    return actual, want
+
+
+def _report_owners(world: ReportWorld, report: UUID, uncertain: UUID | None) -> None:
+    owner = (world.responsible.pk, "aberta", timezone.localdate())
+    with tenant_context(world.tenant_id):
+        problem = CycleException.objects.get(subject_ref=report)
+        assert problem.reason_code == "situacao_fiscal_nao_obtida"
+        assert (problem.owner_id, problem.state, problem.review_on) == owner
+        if uncertain:
+            issue = IntegrationIssue.objects.get(reason=UNCERTAIN)
+            assert (issue.owner_id, issue.state, issue.review_on) == owner
+            assert issue.evidence_refs == [str(uncertain)]
+
+
+def test_e3b1_sitfis_disposes_lapsed_grants_outside_the_report_lock(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcomes = []
+    for started in (False, True):
+        with monkeypatch.context() as patch:
+            outcomes.append(_lapsed_report(report_world, patch, started))
+    observed = [actual[:4] for actual, _ in outcomes]
+    assert observed == [want for _, want in outcomes], outcomes
+
+
+def _paid_pdf(world: ReportWorld, patch: pytest.MonkeyPatch, loss: str) -> Recorder:
+    recorder, emit = _report(world, patch, sitfis_support.report_reply())
+    with patch.context() as cut:
+        _die_finalizing(cut, firm=False, restored=True)
+        assert isinstance(recorder.run("private commit", emit), SystemExit)
+    report, call = _bound_report(world, recorder)
+    assert (report.state, report.reply_call) == ("emitindo", str(call.pk))
+    assert _receipt_of(report) == ("situacao_fiscal", "", "incerto")
+    assert recorder.run("replay", _replay) == 1
+    with tenant_context(world.tenant_id):
+        assert report.document_id is not None
+        doc = Document.objects.values().get(pk=report.document_id)
+        assert not doc["portal_visible"]
+        assert doc["acquisition_receipt_ref"] == str(call.pk)
+        assert doc["acquisition_origin"] == "provedor_federal"
+        mod = sitfis_support.sitfis()
+        if loss == "link":
+            ClientProviderLink.objects.filter(pk=world.link.pk).update(
+                status=LinkStatus.REVOGADA, version=F("version") + 1
+            )
+            assert mod.serpro_link(world.termo.client) is None
+        elif loss == "termo":
+            head = termo_head(world.link.connection_id)
+            assert head is not None
+            assert head.valid_until is not None
+            expired = head.valid_until + timedelta(days=1)
+            patch.setattr(timezone, "localdate", lambda: expired)
+            parties = mod.termo_parties(world.link.connection_id, report.client.cnpj)
+            assert parties is None
+        else:
+            patch.setattr(mod.settings, "CLAMAV_ENABLED", False)
+            assert mod._scanner_off(world.tenant_id)
+    before = _report_rows(world)
+    assert _firm_slots(recorder.trace[-1], call.pk) == [(1, "known", 320_000)]
+    assert recorder.run(loss, emit) == "emitido"
+    after = world.reload(report)
+    assert (after.document_id, after.reply_call) == (doc["id"], str(call.pk))
+    assert (after.call_replies, after.emission_attempts) == (report.call_replies, 1)
+    expected = ("situacao_fiscal", str(call.pk), "encontrado")
+    assert _receipt_of(after) == expected
+    adopted = _report_rows(world)
+    assert adopted[2:] == before[2:]
+    assert recorder.run("repeat", emit) == "emitido"
+    recorder.settle()
+    assert _report_rows(world) == adopted
+    assert _receipt_of(report) == expected
+    assert len(world.sent("/Emitir")) == 1
+    return recorder
+
+
+PAID: Final = [GRANT_DIED, ("returned", 1)] + [("returned", "emitido")] * 2
+
+
+def test_e3b1_sitfis_paid_pdf_wins_over_a_lost_link(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _paid_pdf(report_world, monkeypatch, "link")
+    assert_call_invariants(recorder.trace, passes=PAID, sends=1)
+
+
+def test_e3b1_sitfis_paid_pdf_wins_over_a_lost_termo(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _paid_pdf(report_world, monkeypatch, "termo")
+    assert_call_invariants(recorder.trace, passes=PAID, sends=1)
+
+
+def test_e3b1_sitfis_paid_pdf_wins_over_a_scanner_veto(
+    report_world: ReportWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _paid_pdf(report_world, monkeypatch, "scanner")
+    assert_call_invariants(recorder.trace, passes=PAID, sends=1)
+
+
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
@@ -3110,19 +3491,27 @@ CUTS: Final = {
     "termo-uncertain-item": "C-2",  # C6
     "claim-contention": "D-ii-1",  # every caller's cell below (K1, K6, K7)
     "settlement-contention": "D-ii-2",  # consumer settlement (K5, K8-K10)
-    "lease-expiry": "E-3b",  # core A and the bound: E-1b; consumer cuts below
-    "busy": "E-3b",
-    "link-lost": "E-3b",
-    "termo-lost": "E-3b",
-    "actor-lost": "E-3b",
-    "scanner-off": "E-3b",
+    "lease-expiry": "E-3b2",  # core A and the bound: E-1b; consumer cuts below
+    "busy": "E-3b2",
+    "link-lost": "E-3b2",
+    "termo-lost": "E-3b2",
+    "actor-lost": "E-3b2",
+    "scanner-off": "E-3b2",
     "pause-at-first-claim": "F",  # C9 and D2, a pause or a hold
     "pause-at-first-dispatch": "F",
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-3b", "E-3c", "F", "G"})
+LATER: Final = frozenset({"E-3b2", "E-3c", "F", "G"})
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
+    (
+        "busy",
+        "sitfis",
+    ): test_e3b1_sitfis_held_call_is_not_waited_on_and_nothing_is_written,
+    ("link-lost", "sitfis"): test_e3b1_sitfis_paid_pdf_wins_over_a_lost_link,
+    ("termo-lost", "sitfis"): test_e3b1_sitfis_paid_pdf_wins_over_a_lost_termo,
+    ("scanner-off", "sitfis"): test_e3b1_sitfis_paid_pdf_wins_over_a_scanner_veto,
+    ("actor-lost", "sitfis"): "N/A: automatic tenant/report task; no stored requester",
     ("restore", "page"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "receipt"): test_a_refusal_after_a_first_401_survives_the_replay,
     ("restore", "guide"): test_a_guide_finished_after_its_401_survives_the_replay,
@@ -3196,9 +3585,18 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
-    assert frozenset({"E-3b", "E-3c", "F", "G"}) == LATER  # review :6076
+    assert frozenset({"E-3b2", "E-3c", "F", "G"}) == LATER
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
+    assert len(grid) == 100
+    deferred = {"lease-expiry", "busy", "link-lost", "termo-lost"}
+    deferred.update({"actor-lost", "scanner-off"})
+    assert {cut for cut, part in CUTS.items() if part == "E-3b2"} == deferred
+    assert {cell for cell in grid if CELLS.get(cell, CUTS[cell[0]]) == "E-3b2"} == {
+        *((cut, "guide") for cut in deferred),
+        ("busy", "termo"),
+        ("actor-lost", "termo"),
+    }
     assert set(CELLS) <= grid
     # Then each cell is a witness that ends with the shared check, N/A with its
     # reason, or a later part.

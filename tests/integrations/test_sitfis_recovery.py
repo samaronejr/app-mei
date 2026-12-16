@@ -577,7 +577,7 @@ def test_a_received_protocol_whose_finalization_died_is_adopted(
         world.advance(report)
     monkeypatch.setattr(call_protocol, "finalize", real_finalize)
     adopted = world.advance(report)
-    assert adopted.state == "aguardando"
+    assert adopted.state == "solicitado"
     assert _wait_left(world, report) == 30.0
     assert len(world.sent("/Apoiar")) == 1
     world.clock.advance(seconds=30)
