@@ -1297,3 +1297,66 @@ def test_a_held_original_survives_a_parent_cleanup_and_a_reverse_of_0030(
         assert isinstance(outcome, IrreversibleError), outcome
         assert current in MigrationRecorder(connection).applied_migrations()
     assert [row.pk for row in _holds(setup)] == [hold.pk]
+
+
+def test_a_recurring_pair_of_material_states_is_a_new_occurrence(
+    setup: PortalSetup,
+) -> None:
+    late = import_module("tests.cycles.test_fiscal_late_changes")
+    heads, semantics, occurrences = [], [], []
+    before = None
+    for version, total in enumerate(("1200.00", "1500.25") * 2, start=1):
+        ingest(setup, version=version, payload=nfe(total=total))
+        with tenant_context(setup.graph.tenant.pk):
+            current = document(setup)
+            after = late.cut(current)
+            head = revision_of(current)
+            assert current.document_key == KEY
+            assert str(current.total) == total
+            assert head.provider_version == str(version)
+            heads.append(head.pk)
+            semantics.append(head.semantic_digest)
+            if before is not None:
+                occurrences.append(late.one_change(before, after, late.HEAD, head.pk))
+            before = after
+    assert len(set(heads)) == 4
+    assert semantics[:2] == semantics[2:]
+    assert len(set(semantics)) == 2
+    assert len({pk for pk, _ in occurrences}) == 3
+    first = occurrences[0][1]
+    assert [seq for _, seq in occurrences] == [first, first + 1, first + 2]
+
+
+def test_a_failed_registration_leaves_no_partial_change(setup: PortalSetup) -> None:
+    late = import_module("tests.cycles.test_fiscal_late_changes")
+    ingest(setup, version=1, payload=nfe())
+    fiscal = document(setup)
+    prepared = _prepared(setup, nfe(total="1600.00"))
+
+    class AbortError(Exception):
+        pass
+
+    def observe() -> None:
+        after = late.cut(fiscal)
+        revision = fiscal.revisions.get(source_namespace="equipe:nfe_recebidas")
+        assert after.fiscal.current_revision_id == revision.pk
+        assert revision.artifacts.get().document_id == prepared.original.pk
+        late.one_change(before, after, late.HEAD, revision.pk)
+
+    def abort() -> None:
+        with transaction.atomic():
+            prepared.register("staff-receipt")
+            observe()
+            raise AbortError
+
+    with tenant_context(fiscal.tenant_id):
+        before = late.cut(fiscal)
+        with pytest.raises(AbortError):
+            abort()
+        assert late.cut(fiscal) == before
+        assert list(fiscal.revisions.all()) == [revision_of(fiscal)]
+        assert not RevisionArtifact.objects.filter(document=prepared.original).exists()
+    with tenant_context(fiscal.tenant_id), transaction.atomic():
+        prepared.register("staff-receipt")
+    with tenant_context(fiscal.tenant_id):
+        observe()

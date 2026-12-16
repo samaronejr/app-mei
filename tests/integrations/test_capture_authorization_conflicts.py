@@ -299,3 +299,129 @@ def test_a_pending_correction_receipt_cannot_satisfy_the_replay(
         artifact = RevisionArtifact.objects.get(role="xml_cce")
         assert artifact.revision_id == original.revision_id
         assert artifact.document.sha256 == sha256(correction).hexdigest()
+
+
+# The W1 additions share the independent material reader without changing J's imports.
+late = __import__("tests.cycles.test_fiscal_late_changes", fromlist=["cut"])
+
+
+@pytest.mark.parametrize("case", ["original", "correction", "both"])
+def test_a_current_revision_artifact_is_one_change(
+    world: CaptureWorld, settings: SettingsWrapper, case: str
+) -> None:
+    original = dated(VERIFIED, xml())
+    _ingest(world, "1", original)
+    [fiscal] = fiscal_rows(world)
+    offered = (
+        dated("2026-09-16T11:00:00+00:00", xml()) if case == "original" else original
+    )
+    correction = _correction(_event(key(1)))
+    version = 2 if case == "both" else 1
+    row = item(version, full=True, cce=0 if case == "original" else 2)
+    replies = [page([row]), Reply(body=offered)]
+    expected = {("xml_original", sha256(original).hexdigest())}
+    if case == "original":
+        expected.add(("xml_original", sha256(offered).hexdigest()))
+    else:
+        replies.append(Reply(body=correction))
+        expected.add(("xml_cce", sha256(correction).hexdigest()))
+    with tenant_context(world.tenant_id):
+        before = late.cut(fiscal)
+        prior = late.revision_of(fiscal)
+        assert late.artifacts(prior) == {("xml_original", sha256(original).hexdigest())}
+    run, reads = _run(world, settings, *replies)
+    assert (run.documents_accounted, reads) == (1, int(case != "original"))
+    with tenant_context(world.tenant_id):
+        after = late.cut(fiscal)
+        head = late.revision_of(after.fiscal)
+        assert (head != prior) == (case == "both")
+        assert head.provider_version == str(version)
+        assert head.semantic_digest == prior.semantic_digest
+        assert head.provenance["authorized_on"] == "2026-09-16"
+        assert late.artifacts(head) == expected
+        cause = late.HEAD if case == "both" else late.ARTIFACT
+        late.one_change(before, after, cause, head.pk)
+
+
+@pytest.mark.parametrize("case", ["poll", "stale-correction"])
+def test_capture_noise_records_no_effective_change(
+    world: CaptureWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    _ingest(world, "1", xml())
+    _ingest(world, "2", xml())
+    [fiscal] = fiscal_rows(world)
+    correction = _correction(_event(key(1)))
+    if case == "poll":
+        first, _ = _run(world, settings, page([]))
+        assert first.pages_committed == 1
+        _later(monkeypatch)
+        replies = [page([])]
+    else:
+        replies = [
+            page([item(1, full=True, cce=2)]),
+            Reply(body=xml()),
+            Reply(body=correction),
+        ]
+    with tenant_context(world.tenant_id):
+        before = late.cut(fiscal)
+    run, reads = _run(world, settings, *replies)
+    assert run.pages_committed == 1
+    assert run.documents_accounted == reads == int(case == "stale-correction")
+    with tenant_context(world.tenant_id):
+        assert late.cut(fiscal) == before
+        fiscal.refresh_from_db()
+        assert late.revision_of(fiscal).provider_version == "2"
+        if case == "stale-correction":
+            stale = fiscal.revisions.get(provider_version="1")
+            assert ("xml_cce", sha256(correction).hexdigest()) in late.artifacts(stale)
+
+
+def test_a_refused_page_rolls_back_its_change_with_the_cursor(
+    world: CaptureWorld, settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ingest(world, "1", xml())
+    [fiscal] = fiscal_rows(world)
+    stream = world.stream()
+    original, correction = dated(VERIFIED, xml()), _correction(_event(key(1)))
+    listing = page([item(2, full=True, cce=2)])
+    expected = {
+        ("xml_original", sha256(original).hexdigest()),
+        ("xml_cce", sha256(correction).hexdigest()),
+    }
+    with tenant_context(world.tenant_id):
+        before = late.cut(fiscal)
+        links = set(RevisionArtifact.objects.values_list("pk", flat=True))
+
+    def observe() -> None:
+        after = late.cut(fiscal)
+        revision = fiscal.revisions.get(provider_version="2")
+        assert after.fiscal.current_revision_id == revision.pk
+        assert late.artifacts(revision) == expected
+        acquired = CaptureAcquisition.objects.filter(revision=revision, state="retida")
+        assert set(acquired.values_list("role", "document__sha256")) == expected
+        late.one_change(before, after, late.HEAD, revision.pk)
+
+    with late.refuse_cursor(stream, observe):
+        refused, _ = _run(
+            world, settings, listing, Reply(body=original), Reply(body=correction)
+        )
+    assert (refused.state, refused.last_error_code) == (
+        "bloqueada",
+        "execucao_substituida",
+    )
+    with tenant_context(world.tenant_id):
+        refused.refresh_from_db()
+        assert refused.requests_made == 3
+        assert late.cut(fiscal) == before
+        assert list(fiscal.revisions.all()) == [late.revision_of(fiscal)]
+        assert set(RevisionArtifact.objects.values_list("pk", flat=True)) == links
+        assert not CaptureAcquisition.objects.exists()
+        late.assert_custody(world, listing.body, original, correction)
+    _later(monkeypatch)
+    committed, _ = _run(world, settings, listing)
+    assert (committed.pages_committed, committed.documents_accounted) == (1, 1)
+    with tenant_context(world.tenant_id):
+        observe()
