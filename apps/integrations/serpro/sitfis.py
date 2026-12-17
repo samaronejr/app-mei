@@ -41,6 +41,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, cast
+from uuid import UUID
 
 from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
@@ -83,7 +84,7 @@ from apps.integrations.call_contracts import (
 from apps.integrations.call_dispatch import abort_unopened
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.call_protocol import claim, perform, reserve
-from apps.integrations.call_state import current_epoch
+from apps.integrations.call_state import current_epoch, dispose
 from apps.integrations.models import (
     ACTIVE_ISSUE_STATES,
     ClientProviderLink,
@@ -123,7 +124,6 @@ from apps.obligations.system_ingest import ingest_system_document as _ingest_doc
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator
-    from uuid import UUID
 
     from apps.accounts.models import User
     from apps.clients.models import ClientCompany
@@ -649,19 +649,46 @@ def _emission_due(report: FiscalSituationReport) -> bool:
     return not deadlines or timezone.now() >= max(deadlines)
 
 
-def _recover_pdf(report: FiscalSituationReport) -> None:
-    """Recover private originals committed by an earlier version of the worker."""
+@dataclass(frozen=True, slots=True)
+class _PaidPdf:
+    """A candidate vetoes another send, but only its locked call permits adoption."""
+
+    reference: str
+    original: Document | None = None
+
+    def call(self, report: FiscalSituationReport, *, lock: bool) -> ProviderCall | None:
+        """Revalidate the receipt against this report's emission identities."""
+        try:
+            call_id = UUID(self.reference)
+        except ValueError:
+            return None
+        rows = ProviderCall.objects.filter(
+            pk=call_id,
+            client_id=report.client_id,
+            operation=EMISSION_OPERATION,
+            request_key__in=_call_keys(report)[1:],
+        )
+        if self.original is not None:
+            rows = rows.filter(attempts__gt=0)
+        if lock:
+            rows = rows.select_for_update(skip_locked=True, of=("self",))
+        return rows.first()
+
+
+def _recover_pdf(report: FiscalSituationReport) -> _PaidPdf | None:
+    """Discover without writing or skipping a paid call held by another runner."""
     if report.document_id is not None:
-        return
-    calls = {
-        str(call.pk): call
+        # Intake may have reused bytes acquired under a different receipt.
+        return _PaidPdf(report.reply_call)
+    calls = [
+        str(call.pk)
         for call in ProviderCall.objects.filter(
             client_id=report.client_id,
             operation=EMISSION_OPERATION,
-            request_key__in=_call_keys(report),
+            request_key__in=_call_keys(report)[1:],
             attempts__gt=0,
         )
-    }
+    ]
     document = (
         Document.objects.filter(
             client_id=report.client_id,
@@ -673,11 +700,9 @@ def _recover_pdf(report: FiscalSituationReport) -> None:
         .order_by("created_at", "pk")
         .first()
     )
-    if document is not None:
-        report.document_id = document.pk
-        report.reply_call = document.acquisition_receipt_ref
-        report.emitted_at = document.created_at
-        report.save(update_fields=["document", "reply_call", "emitted_at"])
+    if document is None:
+        return None
+    return _PaidPdf(document.acquisition_receipt_ref, document)
 
 
 def admit_emission(call: ProviderCall) -> None:
@@ -694,9 +719,8 @@ def admit_emission(call: ProviderCall) -> None:
     for report in reports.order_by("pk"):
         if call.request_key not in _call_keys(report):
             continue
-        _recover_pdf(report)
         if (
-            report.document_id is not None
+            _recover_pdf(report) is not None
             or report.state in FINAL_STATES
             or not _emission_due(report)
         ):
@@ -728,7 +752,7 @@ def wire_guard(dispatch: Dispatch) -> Iterator[None]:
         with report_mutex(ticket.tenant_id, report_id):
             with tenant_context(ticket.tenant_id):
                 report = _locked(report_id)
-                _recover_pdf(report)
+                pdf = _recover_pdf(report)
                 live = ProviderCall.objects.filter(
                     pk=ticket.call_id,
                     client_id=ticket.client_id,
@@ -741,7 +765,7 @@ def wire_guard(dispatch: Dispatch) -> Iterator[None]:
                 deferred = (
                     not live
                     or current_epoch() != ticket.execution_epoch
-                    or report.document_id is not None
+                    or pdf is not None
                     or report.state in FINAL_STATES
                     or not _emission_due(report)
                 )
@@ -878,6 +902,11 @@ def _keeper(report_id: UUID, step: _Step) -> Callable[[ProviderCall], None]:
     """Apply the recorded reply in the transaction that finalizes the success."""
 
     def keep(call: ProviderCall) -> None:
+        own_pdf = FiscalSituationReport.objects.filter(
+            pk=report_id, reply_call=str(call.pk), document_id__isnull=False
+        )
+        if step.operation == EMISSION_OPERATION and not own_pdf.exists():
+            return
         report = FiscalSituationReport.objects.select_for_update(no_key=True).get(
             pk=report_id
         )
@@ -886,7 +915,7 @@ def _keeper(report_id: UUID, step: _Step) -> Callable[[ProviderCall], None]:
         if step.operation == PROTOCOL_OPERATION:
             if report.protocol and report.state == FiscalReportState.SOLICITADO:
                 _accept_protocol(report)
-        elif report.document_id is not None:
+        elif report.document_id is not None and report.reply_call == str(call.pk):
             _adopt(report, call)
 
     return keep
@@ -1017,17 +1046,27 @@ def _next(report: FiscalSituationReport) -> tuple[str, str, int]:
 
 
 def _step(
-    report: FiscalSituationReport, operation: str, key: str, attempt: int
+    report: FiscalSituationReport,
+    operation: str,
+    key: str,
+    attempt: int,
+    call: ProviderCall | None,
 ) -> _Step | None:
     """Build the next call, or end the report when it can no longer be made."""
     link = serpro_link(report.client)
     parties = termo_parties(link.connection_id, report.client.cnpj) if link else None
-    if link is None or parties is None:
+    if (
+        link is None
+        or parties is None
+        or (operation == EMISSION_OPERATION and _scanner_off(report.tenant_id))
+    ):
         # No link or no termo in force at run time is never the client's authority.
-        _finish(report, FiscalReportState.FALHA, operation, None)
-        return None
-    if operation == EMISSION_OPERATION and _scanner_off(report.tenant_id):
-        _finish(report, FiscalReportState.FALHA, operation, None)
+        _finish(report, FiscalReportState.FALHA, operation, call)
+        if call is not None:
+            call.state = CallState.CANCELLED
+            call.version += 1
+            call.save()
+            release(call)
         return None
     data: JSONValue = (
         None
@@ -1045,21 +1084,42 @@ def _step(
     )
 
 
-def _received_pdf(report: FiscalSituationReport) -> _Step | None:
-    """Adopt a durable paid PDF in every state, without another emission."""
-    paid = (
-        ProviderCall.objects.filter(
-            client_id=report.client_id, pk=report.reply_call
-        ).first()
-        if report.reply_call
-        else None
-    )
+def _received_pdf(
+    report: FiscalSituationReport, *, restore: ProviderCall | None = None
+) -> bool:
+    """Stop on any candidate, including a busy or no longer matching receipt."""
+    pdf = _recover_pdf(report)
+    paid = None
+    if pdf is not None:
+        paid = pdf.call(report, lock=True)
+        if paid is None:
+            return True
+        if pdf.original is not None:
+            # Even an already emitted report needs its legacy association saved.
+            report.document_id = pdf.original.pk
+            report.reply_call = str(paid.pk)
+            report.emitted_at = pdf.original.created_at
+            report.save(update_fields=["document", "reply_call", "emitted_at"])
+    # A deferred grant is already locked and fenced. Even restoring it must
+    # wait for the paid decision; ordinary no-PDF waits still restore it.
+    if restore is not None:
+        restore.state = CallState.RESERVED
+        restore.lease_owner = None
+        restore.lease_until = None
+        restore.version += 1
+        restore.save()
+    if paid is None:
+        return False
     _adopt(report, paid)
-    return None
+    return True
 
 
 def _first_call(
-    report: FiscalSituationReport, operation: str, key: str, attempt: int
+    report: FiscalSituationReport,
+    operation: str,
+    key: str,
+    attempt: int,
+    call: ProviderCall | None = None,
 ) -> _Step | None:
     """Name a call not made yet; an emission only at or after `wait_until`."""
     if operation == EMISSION_OPERATION:
@@ -1068,9 +1128,10 @@ def _first_call(
                 report.state = FiscalReportState.AGUARDANDO
                 _save(report)
             return None
-        report.state = FiscalReportState.EMITINDO
-        _save(report)
-    return _step(report, operation, key, attempt)
+        if report.state != FiscalReportState.EMITINDO:
+            report.state = FiscalReportState.EMITINDO
+            _save(report)
+    return _step(report, operation, key, attempt, call)
 
 
 def _after_apply(report: FiscalSituationReport) -> _Step | None:
@@ -1085,37 +1146,56 @@ def _after_apply(report: FiscalSituationReport) -> _Step | None:
     return _first_call(report, operation, key, attempt)
 
 
-def _decide(  # noqa: PLR0911 - each return names one A7.3 waiting point
+def _decide(tenant_id: UUID, report_id: UUID) -> _Step | None:
+    """Dispose a lapsed grant without the report lock, then decide afresh."""
+    step = _locked_decision(tenant_id, report_id)
+    if isinstance(step, ProviderCall):
+        with tenant_context(tenant_id):
+            dispose(tenant_id, step.pk)
+        step = _locked_decision(tenant_id, report_id)
+    return None if isinstance(step, ProviderCall) else step
+
+
+def _locked_decision(  # noqa: PLR0911 - each return names one A7.3 waiting point
     tenant_id: UUID, report_id: UUID
-) -> _Step | None:
+) -> _Step | ProviderCall | None:
     """Apply the newest final call to the report, then name the next call, if any."""
     with tenant_context(tenant_id), transaction.atomic():
         report = _locked(report_id)
-        _recover_pdf(report)
-        if report.document_id:
-            return _received_pdf(report)
+        if _received_pdf(report):
+            return None
         if report.state in FINAL_STATES:
             return None
-        if report.state == FiscalReportState.SOLICITADO and report.protocol:
-            # The protocol reply was recorded; its call may never have finalized.
-            _accept_protocol(report)
-        if report.state == FiscalReportState.PROTOCOLO_RECEBIDO:
-            report.state = FiscalReportState.AGUARDANDO
-            _save(report)
         operation, key, attempt = _next(report)
-        call = ProviderCall.objects.filter(
-            client_id=report.client_id, request_key=key
-        ).first()
-        now = timezone.now()
-        if call is None:
-            return _first_call(report, operation, key, attempt)
-        if call.state in {CallState.RESERVED, CallState.RETRY}:
-            return _first_call(report, operation, key, attempt)
-        if call.state in {CallState.CLAIMED, CallState.STARTED}:
-            if call.lease_until is not None and call.lease_until > now:
+        rows = ProviderCall.objects.filter(
+            client_id=report.client_id, operation=operation, request_key=key
+        )
+        call = None
+        if rows.exists():
+            call = rows.select_for_update(skip_locked=True, of=("self",)).first()
+            if call is None or call.state == CallState.QUEUED:
                 return None
-            # Claim disposes the expired lease; the next pass reads that decision.
-            return _step(report, operation, key, attempt)
+            if call.state in {CallState.CLAIMED, CallState.STARTED}:
+                if call.lease_until is not None and call.lease_until <= timezone.now():
+                    return call
+                # A durable, already-due protocol authorizes the separate emission.
+                default_due = (
+                    report.reply_wait_ms is None
+                    and report.protocol_date is not None
+                    and timezone.now() >= report.protocol_date + DEFAULT_WAIT
+                )
+                if (
+                    operation != PROTOCOL_OPERATION
+                    or not report.protocol
+                    or (report.wait_until is None and not default_due)
+                    or not _emission_due(report)
+                ):
+                    return None
+        if operation == PROTOCOL_OPERATION and report.protocol:
+            _accept_protocol(report)
+            return _after_apply(report)
+        if call is None or call.state in {CallState.RESERVED, CallState.RETRY}:
+            return _first_call(report, operation, key, attempt, call)
         _apply(report, call, operation, attempt)
         return _after_apply(report)
 
@@ -1227,12 +1307,17 @@ def _refused(
             call = (
                 ProviderCall.objects.select_for_update(skip_locked=True, of=("self",))
                 .select_related("link__connection")
-                .filter(pk=row_id)
+                .filter(
+                    pk=row_id,
+                    client_id=report.client_id,
+                    operation=step.operation,
+                    request_key=step.key,
+                )
                 .first()
             )
             if call is None:
                 return  # Another runner holds the call: a later pass settles it.
-            if call.state == CallState.RESERVED:
+            if call.state in {CallState.RESERVED, CallState.RETRY}:
                 unsent = call
                 call.state = CallState.CANCELLED
                 call.provider_code = str(error)[:64]
@@ -1241,7 +1326,7 @@ def _refused(
             elif call.state in _COMMITTED_REFUSALS:
                 kind, reason = call.state, call.provider_code
             else:
-                call = None
+                return
         if report.state in FINAL_STATES or _next(report)[1] != step.key:
             if unsent is not None:
                 release(unsent)
@@ -1277,6 +1362,7 @@ def _deferred(
     """Restore only our unstarted claim; no send, attempt or reservation is lost."""
     with report_writer(tenant_id, report_id), tenant_context(tenant_id):
         call = ProviderCall.objects.select_for_update().filter(pk=error.call_id).first()
+        restore = None
         if (
             call is not None
             and call.state == CallState.CLAIMED
@@ -1284,16 +1370,11 @@ def _deferred(
             and call.lease_owner == error.owner
             and call.dispatch_started_at is None
         ):
-            call.state = CallState.RESERVED
-            call.lease_owner = None
-            call.lease_until = None
-            call.version += 1
-            call.save()
+            restore = call
         report = _locked(report_id)
-        _recover_pdf(report)
-        if report.document_id is not None:
-            _received_pdf(report)
-        elif report.state not in FINAL_STATES:
+        if _received_pdf(report, restore=restore):
+            return
+        if report.state not in FINAL_STATES:
             deadline = _announced_until(report)
             if deadline is not None and (
                 report.wait_until is None or deadline > report.wait_until
@@ -1358,8 +1439,14 @@ def advance_situation_report(tenant_id: UUID, report_id: UUID) -> FiscalSituatio
 
 
 def next_run_at(report: FiscalSituationReport) -> datetime | None:
-    """When a delivery should look at this report again; None once it is final."""
+    """Retry only outstanding local adoption for finals, never provider I/O."""
     if report.state in FINAL_STATES:
+        if report.state == FiscalReportState.EMITIDO and report.document_id is not None:
+            return None
+        with tenant_context(report.tenant_id):
+            pdf = _recover_pdf(report)
+            if pdf is not None and pdf.call(report, lock=False) is not None:
+                return timezone.now() + LEASE_MARGIN
         return None
     now = timezone.now()
     if report.state == FiscalReportState.AGUARDANDO and report.wait_until:
