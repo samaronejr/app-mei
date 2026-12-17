@@ -22,6 +22,11 @@ AXRM-016 (plan todo 16; A6 SP-SIT-P/SP-SIT-R, A7.3, A7.4).
 * A paid PDF and its report association commit together before finalization.
   Every report state can adopt it, including `limite_de_tentativas`. A failure
   before that private commit remains the disclosed pre-durable window.
+* A new step's expected intent is committed with its plan, as two append-only
+  tenant events, before the step is exposed. A call is this report's only when
+  it matches that intent; a slot never planned is legacy. The one first insert
+  is fenced on the report in its own transaction, and a refused or conflicting
+  reserve decides afresh: an occupied key is neither absence nor evidence.
 
 The PDF is never parsed: it is stored as an actor-less, portal-invisible
 `provedor_federal` original through `ingest_system_document` and must pass the
@@ -34,9 +39,11 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import logging
 import re
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from http import HTTPStatus
@@ -46,11 +53,14 @@ from uuid import UUID
 from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import OperationalError, connection, transaction
 from django.db.models import OuterRef, Subquery, UUIDField, Value
 from django.db.models.functions import Cast, NullIf
+from django.db.models.signals import pre_save
+from django.dispatch import receiver
 from django.utils import timezone
 
+from apps.audit.models import Event
 from apps.audit.services import ObjectRef, record_event
 from apps.authz.objects import load_visible_client
 from apps.authz.services import can
@@ -80,11 +90,12 @@ from apps.integrations.call_contracts import (
     Claim,
     IntentConflictError,
     StaleClaimError,
+    operation_for,
 )
 from apps.integrations.call_dispatch import abort_unopened
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.call_protocol import claim, perform, reserve
-from apps.integrations.call_state import current_epoch, dispose
+from apps.integrations.call_state import current_epoch, dispose, lock_controls
 from apps.integrations.models import (
     ACTIVE_ISSUE_STATES,
     ClientProviderLink,
@@ -124,6 +135,7 @@ from apps.obligations.system_ingest import ingest_system_document as _ingest_doc
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator
+    from contextvars import Token
 
     from apps.accounts.models import User
     from apps.clients.models import ClientCompany
@@ -158,6 +170,16 @@ REPORT_FAILED: Final = IssueReason.SITUACAO_FISCAL_NAO_OBTIDA.value
 MAX_STEPS: Final = 6
 MAX_PROTOCOL_LENGTH: Final = 255
 _ETAG_WAIT = re.compile(r'^(?:W/)?"?tempoEspera:(\d{1,10})"?$')
+# A step's expected intent, bound at planning: two append-only tenant events.
+INTENT_BOUND: Final = "integrations.sitfis_intent_bound"
+INTENT_REQUIRED: Final = "integrations.sitfis_intent_required"
+REPORT_OBJECT: Final = "FiscalSituationReport"
+SLOTS: Final = ("protocol", "emission_a", "emission_b", "emission_c")
+_REF = re.compile(r"[a-p]{64}")
+# The longest any lock may be waited for inside S's own reserve.
+RESERVE_LOCK_MS: Final = 2000
+LOCK_NOT_AVAILABLE: Final = "55P03"
+_UNSENT: Final = frozenset({CallState.RESERVED, CallState.RETRY})
 
 FINAL_STATES: Final = frozenset(
     {
@@ -231,6 +253,10 @@ class EmissionDeferredError(Exception):
         self.call_id = call.call_id if isinstance(call, Claim) else call.pk
         self.fence = call.fence
         self.owner = call.owner if isinstance(call, Claim) else call.lease_owner
+
+
+class ReportContendedError(Exception):
+    """Another runner holds or has outrun this step: the pass ends, nothing written."""
 
 
 def _digest(*parts: str) -> str:
@@ -451,12 +477,10 @@ def _store_reply(
     """Append an idempotent call-scoped receipt under the report row lock."""
     wait_ms = int(reply.wait.total_seconds() * 1000) if reply.wait is not None else None
     received = reply.received_at or timezone.now()
-    key = (
-        ProviderCall.objects.filter(pk=call_id, client_id=report.client_id)
-        .values_list("request_key", flat=True)
-        .first()
-    )
-    if key not in _call_keys(report):
+    call = ProviderCall.objects.filter(pk=call_id, client_id=report.client_id).first()
+    key = call.request_key if call is not None else None
+    # Decided before the ledger or any projection: a foreign receipt leaves no trace.
+    if call is None or key not in _call_keys(report) or not _owns(report, call):
         return
     receipt = {"received_at": received.isoformat(), "wait_ms": wait_ms}
     receipts = report.call_replies.setdefault(str(call_id), [])
@@ -584,7 +608,12 @@ def _emitted_event(report: FiscalSituationReport) -> None:
     cycles = ServiceCycle.objects.filter(client_id=report.client_id).exclude(
         state__in=CLOSED_STATES
     )
-    for cycle in cycles.order_by("pk"):
+    open_cycles = list(cycles.order_by("pk"))
+    if open_cycles:
+        # The client at its one position, before the first work row: the event's
+        # own insert would take the same KEY SHARE together with its cycle's.
+        lock_client(report.client_id, share=True)
+    for cycle in open_cycles:
         CycleEvent.objects.create(
             tenant_id=report.tenant_id,
             client_id=report.client_id,
@@ -622,6 +651,144 @@ def _call_keys(report: FiscalSituationReport) -> tuple[str, ...]:
             for n in range(1, MAX_EMISSION_ATTEMPTS + 1)
         ),
     )
+
+
+def _ref(domain: str, *parts: object) -> str:
+    """Encode a domain-separated SHA-256 as 64 letters a-p, no identifier's shape."""
+    payload = json.dumps([str(part) for part in parts], separators=(",", ":"))
+    digest = hashlib.sha256(f"{domain}\x00{payload}".encode()).digest()
+    return "".join(chr(97 + (byte >> 4)) + chr(97 + (byte & 15)) for byte in digest)
+
+
+def _key_ref(report: FiscalSituationReport, key: str) -> str:
+    return _ref("sitfis-key-v1", report.tenant_id, report.pk, key)
+
+
+def _intent_ref(report: FiscalSituationReport, *identity: object) -> str:
+    """Fingerprint key, operation, revision, link, digest and effect for a report."""
+    scope = (report.tenant_id, report.client_id, report.pk)
+    return _ref("sitfis-intent-v1", *scope, *identity)
+
+
+def _expectations(report: FiscalSituationReport) -> dict[str, str]:
+    """Return each planned slot's expected intent by key reference, or fail closed.
+
+    The report's whole set is validated on every use: the exact fields, no actor,
+    the letter encoding, one required event per slot and exactly one bound event
+    for each. A missing half, a duplicate or a malformed reference is a conflict,
+    never read as a slot that was not planned.
+    """
+    keys = zip(SLOTS, _call_keys(report), strict=True)
+    slots = {slot: _key_ref(report, key) for slot, key in keys}
+    required: list[str] = []
+    bound: dict[str, str] = {}
+    events = Event.objects.filter(
+        action__in=(INTENT_BOUND, INTENT_REQUIRED),
+        object_type=REPORT_OBJECT,
+        object_id=str(report.pk),
+    )
+    for actor, action, metadata in events.values_list("actor_id", "action", "metadata"):
+        fields = dict(metadata) if isinstance(metadata, dict) else {}
+        valid = actor is None and fields.pop("v", None) == "one"
+        if action == INTENT_REQUIRED:
+            slot = fields.get("slot")
+            valid = valid and set(fields) == {"slot"} and slot in SLOTS
+            if valid:
+                required.append(slots[str(slot)])
+        else:
+            valid = (
+                valid
+                and set(fields) == {"key_ref", "intent_ref"}
+                and all(_REF.fullmatch(str(value)) for value in fields.values())
+                and fields["key_ref"] not in bound
+            )
+            if valid:
+                bound[fields["key_ref"]] = fields["intent_ref"]
+        if not valid:
+            raise IntentConflictError
+    if sorted(required) != sorted(bound):
+        raise IntentConflictError
+    return bound
+
+
+def _attributable(
+    report: FiscalSituationReport, call: ProviderCall, bound: dict[str, str]
+) -> bool:
+    """Tell whether a call is the one this report planned for its key.
+
+    A slot never planned is legacy for that slot alone, whatever the report's
+    other slots carry: its call keeps the original checks and nothing more.
+    """
+    expected = bound.get(_key_ref(report, call.request_key))
+    return expected is None or expected == _intent_ref(
+        report,
+        call.request_key,
+        call.operation,
+        call.operation_revision,
+        call.link_id,
+        call.request_digest,
+        call.business_effect_key,
+    )
+
+
+def _evidence(
+    report: FiscalSituationReport, call: ProviderCall, bound: dict[str, str]
+) -> bool:
+    """Tell whether a stored call may decide this report.
+
+    It must be attributable. In a legacy slot a sent call from before the
+    platform epoch may be a restore's rebuild from the journal alone: there,
+    only the receipt this report itself retained vouches for it.
+    """
+    if _key_ref(report, call.request_key) in bound:
+        return _attributable(report, call, bound)
+    return (
+        call.attempts == 0
+        or str(call.pk) in report.call_replies
+        or call.execution_epoch >= current_epoch()
+    )
+
+
+def _owns(report: FiscalSituationReport, call: ProviderCall) -> bool:
+    """Attribute a receipt without raising: unreadable evidence owns nothing."""
+    try:
+        return _attributable(report, call, _expectations(report))
+    except IntentConflictError:
+        return False
+
+
+def _bind(report: FiscalSituationReport, step: _Step) -> None:
+    """Commit a new step's expected intent with its plan, before it is exposed.
+
+    Under the report lock: the slot's exact pair is reused, a different one is a
+    conflict, and only an unplanned slot gets its pair, both events at once.
+    """
+    request = _request(step)
+    key_ref = _key_ref(report, step.key)
+    intent = _intent_ref(
+        report,
+        step.key,
+        step.operation,
+        operation_for(step.operation).revision,
+        step.link_id,
+        request.request_digest,
+        request.business_effect_key,
+    )
+    expected = _expectations(report).get(key_ref)
+    if expected is None:
+        pair: tuple[tuple[str, dict[str, object]], ...] = (
+            (INTENT_REQUIRED, {"v": "one", "slot": SLOTS[step.attempt]}),
+            (INTENT_BOUND, {"v": "one", "key_ref": key_ref, "intent_ref": intent}),
+        )
+        for action, metadata in pair:
+            record_event(
+                action=action,
+                tenant_id=report.tenant_id,
+                obj=ObjectRef(REPORT_OBJECT, str(report.pk)),
+                metadata=metadata,
+            )
+    elif expected != intent:
+        raise IntentConflictError
 
 
 def _announced_until(report: FiscalSituationReport) -> datetime | None:
@@ -826,8 +993,10 @@ def _adopt(report: FiscalSituationReport, call: ProviderCall | None) -> None:
         )
     report.emitted_at = report.emitted_at or timezone.now()
     _finish(report, FiscalReportState.EMITIDO, EMISSION_OPERATION, call)
-    _resolve_report_problem(report)
+    # The event first: it takes the client before any work row is locked, the
+    # one order every caller keeps (review :2145).
     _emitted_event(report)
+    _resolve_report_problem(report)
     for pending in cancelled:
         release(pending)
 
@@ -910,7 +1079,7 @@ def _keeper(report_id: UUID, step: _Step) -> Callable[[ProviderCall], None]:
         report = FiscalSituationReport.objects.select_for_update(no_key=True).get(
             pk=report_id
         )
-        if call.request_key != step.key:
+        if call.request_key != step.key or not _owns(report, call):
             return
         if step.operation == PROTOCOL_OPERATION:
             if report.protocol and report.state == FiscalReportState.SOLICITADO:
@@ -1094,6 +1263,9 @@ def _received_pdf(
         paid = pdf.call(report, lock=True)
         if paid is None:
             return True
+        # Before any association: a paid call of another intent is never adopted.
+        if not _evidence(report, paid, _expectations(report)):
+            raise IntentConflictError
         if pdf.original is not None:
             # Even an already emitted report needs its legacy association saved.
             report.document_id = pdf.original.pk
@@ -1131,7 +1303,10 @@ def _first_call(
         if report.state != FiscalReportState.EMITINDO:
             report.state = FiscalReportState.EMITINDO
             _save(report)
-    return _step(report, operation, key, attempt, call)
+    step = _step(report, operation, key, attempt, call)
+    if step is not None and call is None:
+        _bind(report, step)
+    return step
 
 
 def _after_apply(report: FiscalSituationReport) -> _Step | None:
@@ -1166,17 +1341,15 @@ def _locked_decision(  # noqa: PLR0911 - each return names one A7.3 waiting poin
             return None
         if report.state in FINAL_STATES:
             return None
+        bound = _expectations(report)
         operation, key, attempt = _next(report)
-        rows = ProviderCall.objects.filter(
-            client_id=report.client_id, operation=operation, request_key=key
-        )
-        call = None
-        if rows.exists():
-            call = rows.select_for_update(skip_locked=True, of=("self",)).first()
+        occupied, call = _occupant(report.client_id, key)
+        if occupied:
             if call is None or call.state == CallState.QUEUED:
                 return None
+            live = _own_or_live(report, call, bound)
             if call.state in {CallState.CLAIMED, CallState.STARTED}:
-                if call.lease_until is not None and call.lease_until <= timezone.now():
+                if not live:
                     return call
                 # A durable, already-due protocol authorizes the separate emission.
                 default_due = (
@@ -1194,7 +1367,7 @@ def _locked_decision(  # noqa: PLR0911 - each return names one A7.3 waiting poin
         if operation == PROTOCOL_OPERATION and report.protocol:
             _accept_protocol(report)
             return _after_apply(report)
-        if call is None or call.state in {CallState.RESERVED, CallState.RETRY}:
+        if call is None or call.state in _UNSENT:
             return _first_call(report, operation, key, attempt, call)
         _apply(report, call, operation, attempt)
         return _after_apply(report)
@@ -1283,6 +1456,113 @@ def _apply(
 _COMMITTED_REFUSALS: Final = (CallState.AUTHORITY, CallState.PAUSED)
 
 
+def _occupant(client_id: UUID, key: str) -> tuple[bool, ProviderCall | None]:
+    """Find the key's call whatever its operation, then lock exactly that row.
+
+    One fresh statement conjoins client, operation, key and id and never waits
+    (AXRM-045). Occupied with no row: another runner holds it, never absence.
+    """
+    rows = ProviderCall.objects.filter(client_id=client_id, request_key=key)
+    found = rows.values_list("pk", "operation").first()
+    if found is None:
+        return False, None
+    locked = rows.select_for_update(skip_locked=True, of=("self",))
+    return True, locked.filter(pk=found[0], operation=found[1]).first()
+
+
+def _live(call: ProviderCall) -> bool:
+    """Tell a grant whose lease has not lapsed: only its own runner acts on it."""
+    return call.state in {CallState.CLAIMED, CallState.STARTED} and (
+        call.lease_until is None or call.lease_until > timezone.now()
+    )
+
+
+def _own_or_live(
+    report: FiscalSituationReport, call: ProviderCall, bound: dict[str, str]
+) -> bool:
+    """Return whether the grant is live; else the call must be this report's.
+
+    An occupant of another intent that no runner holds is neither absent nor
+    this report's evidence: the decision stops on it as a conflict.
+    """
+    live = _live(call)
+    if not live and not _evidence(report, call, bound):
+        raise IntentConflictError
+    return live
+
+
+def _awaits(report: FiscalSituationReport, key: str) -> bool:
+    """Make the one report-current decision: nonfinal, and still at this key."""
+    return report.state not in FINAL_STATES and _next(report)[1] == key
+
+
+def _reenter(
+    tenant_id: UUID, report_id: UUID, step: _Step, *, absent: bool = False
+) -> tuple[FiscalSituationReport, ProviderCall | None, bool] | None:
+    """Decide a step afresh in the one order: its key's call, then the report.
+
+    None when another runner holds the occupant. The last value is `_awaits`,
+    the one report-current decision both handlers share.
+
+    `absent` is for the refusal that no call names and that may end the report
+    for an empty key. Only it locks the controls first, and they stay locked
+    until its transaction ends, so no reserve slips in before that ending
+    commits. A stored call is never hidden behind a lock on its connection.
+    """
+    if absent:
+        lock_controls(tenant_id, step.link_id)
+    reports = FiscalSituationReport.objects.filter(pk=report_id)
+    client_id = reports.values_list("client_id", flat=True).get()
+    occupied, call = _occupant(client_id, step.key)
+    if occupied and call is None:
+        return None
+    report = _locked(report_id)
+    return report, call, _awaits(report, step.key)
+
+
+def _resumable(tenant_id: UUID, report_id: UUID, step: _Step) -> bool:
+    """Recheck a reservation this run did not insert, before any claim of it.
+
+    Nothing waits here. A call another runner holds is left to that runner; a
+    report another runner holds leaves the decision to the claim's own admission.
+    """
+    with tenant_context(tenant_id), transaction.atomic():
+        reports = FiscalSituationReport.objects.filter(pk=report_id)
+        client_id = reports.values_list("client_id", flat=True).get()
+        _occupied, call = _occupant(client_id, step.key)
+        if call is None:
+            return False
+        free = reports.select_for_update(of=("self",), no_key=True, skip_locked=True)
+        report = free.first()
+        if report is None:
+            return True
+        if not _awaits(report, step.key):
+            return False
+        if not _evidence(report, call, _expectations(report)):
+            raise IntentConflictError
+        return call.state in _UNSENT
+
+
+def _named(
+    tenant_id: UUID, report_id: UUID, step: _Step, row_id: UUID | None
+) -> tuple[FiscalSituationReport, ProviderCall | None, bool] | None:
+    """Re-enter for a refusal; None when what the key holds is not its to settle.
+
+    A reserve refused before its insert proves absence only at its own rollback.
+    When its key now holds a call another runner holds or has yet to send, the
+    pass ends at once: that call is never run in the loser's pass.
+    """
+    entry = _reenter(tenant_id, report_id, step, absent=row_id is None)
+    call = entry[1] if entry is not None else None
+    if row_id is None and (entry is None or getattr(call, "state", "") in _UNSENT):
+        raise ReportContendedError
+    if entry is None or getattr(call, "pk", None) != row_id:
+        # Another runner holds the call and a later pass settles it, or the
+        # key holds a call this refusal does not name.
+        return None
+    return entry
+
+
 def _refused(
     tenant_id: UUID,
     report_id: UUID,
@@ -1296,28 +1576,19 @@ def _refused(
     settled from that call: its own state, reason and link, and the receipt
     names it (AXRM-045). A still-reserved call is cancelled here, and released
     last, after the report's ending and its work (K8, review :2145).
+
+    A reserve refused before its insert proves absence only at its own rollback:
+    the key is read again here, and a call that occupies it now is left alone.
     """
     with tenant_context(tenant_id), transaction.atomic():
-        report = _locked(report_id)
+        entry = _named(tenant_id, report_id, step, row_id)
+        if entry is None:
+            return
+        report, call, current = entry
         kind, reason = str(error), error.reason
-        call = unsent = None
-        if row_id is not None:
-            # Only the call row is locked: a lock another worker holds on its
-            # connection never hides the call (AXRM-045).
-            call = (
-                ProviderCall.objects.select_for_update(skip_locked=True, of=("self",))
-                .select_related("link__connection")
-                .filter(
-                    pk=row_id,
-                    client_id=report.client_id,
-                    operation=step.operation,
-                    request_key=step.key,
-                )
-                .first()
-            )
-            if call is None:
-                return  # Another runner holds the call: a later pass settles it.
-            if call.state in {CallState.RESERVED, CallState.RETRY}:
+        unsent = None
+        if call is not None:
+            if call.state in _UNSENT:
                 unsent = call
                 call.state = CallState.CANCELLED
                 call.provider_code = str(error)[:64]
@@ -1327,7 +1598,7 @@ def _refused(
                 kind, reason = call.state, call.provider_code
             else:
                 return
-        if report.state in FINAL_STATES or _next(report)[1] != step.key:
+        if not current:
             if unsent is not None:
                 release(unsent)
             return
@@ -1348,10 +1619,20 @@ def _refused(
 
 
 def _conflicted(tenant_id: UUID, report_id: UUID, step: _Step) -> None:
+    """Keep a conflicting occupant's evidence: it never ends or feeds this report.
+
+    Nothing is written. A live grant is contention, and the pass ends for its
+    lease; any other occupant is a conflict the task owns through its retries.
+    """
     with tenant_context(tenant_id), transaction.atomic():
-        report = _locked(report_id)
-        if report.state not in FINAL_STATES and _next(report)[1] == step.key:
-            _finish(report, FiscalReportState.FALHA, step.operation, None)
+        entry = _reenter(tenant_id, report_id, step)
+        if entry is not None:
+            _report, call, current = entry
+            if call is None or not current:
+                return  # Resolved meanwhile: the next decision starts afresh.
+            if _live(call):
+                raise ReportContendedError
+    raise IntentConflictError
 
 
 def _deferred(
@@ -1384,18 +1665,122 @@ def _deferred(
             _save(report)
 
 
-def _run(tenant_id: UUID, report_id: UUID, step: _Step) -> None:
-    """Make (or resume) the one call; each protocol phase owns its transaction."""
+def _request(step: _Step) -> CallRequest:
+    """Build the step's call identity: its key and its real wire bytes' digest."""
     body = build_request(
         step.operation, step.parties, step.data, environment=step.environment
     ).body
-    request = CallRequest(
-        step.operation, step.key, hashlib.sha256(body).hexdigest(), step.key
+    digest = hashlib.sha256(body).hexdigest()
+    return CallRequest(step.operation, step.key, digest, step.key)
+
+
+@dataclass(eq=False, slots=True)
+class _Reservation:
+    """One run's capability to insert its planned call: its own, and usable once."""
+
+    tenant_id: UUID
+    report_id: UUID
+    step: _Step
+    token: Token[str]
+    inserted: bool = False
+
+
+_RESERVING: ContextVar[_Reservation | None] = ContextVar("sitfis_reserving")
+_CAPABILITY: ContextVar[str] = ContextVar("sitfis_reserve_capability")
+
+
+@receiver(pre_save, sender=ProviderCall, dispatch_uid="serpro.sitfis.reserve_fence")
+def fence_reservation(
+    # Django fixes the receiver signature: sender and kwargs are accepted, unused.
+    sender: object,  # noqa: ARG001
+    instance: ProviderCall,
+    raw: bool,
+    using: str,
+    **kwargs: object,  # noqa: ARG001
+) -> None:
+    """Fence this module's own first insert on its report, in that transaction.
+
+    Nothing happens for any other save: a raw fixture, an update, another
+    caller or identity, a copied context, or a second save of the same run.
+    The report is locked without waiting, so a peer that holds it, a report
+    that ended or one that moved on rolls the insert back before any booking.
+    """
+    scope = _RESERVING.get(None)
+    if (
+        scope is None
+        or raw
+        or scope.inserted
+        or not instance._state.adding  # noqa: SLF001 - Django's own insert marker
+        or using != connection.alias
+        or (instance.tenant_id, instance.link_id, instance.request_key)
+        != (scope.tenant_id, scope.step.link_id, scope.step.key)
+    ):
+        return
+    try:
+        _CAPABILITY.reset(scope.token)
+    except ValueError:
+        return  # Issued in the owner's context: a copy of it cannot spend it.
+    scope.inserted = True
+    reports = FiscalSituationReport.objects.select_for_update(
+        of=("self",), no_key=True, nowait=True
     )
+    report = reports.filter(pk=scope.report_id, client_id=instance.client_id).first()
+    if report is None or not _awaits(report, scope.step.key):
+        raise ReportContendedError
+
+
+@contextmanager
+def _reserving(tenant_id: UUID, report_id: UUID, step: _Step) -> Iterator[_Reservation]:
+    """Scope the fence to one real reserve and cap every lock wait inside it.
+
+    This backend's lock_timeout is capped (a stricter one is kept) and, with the
+    capability, put back here: before any claim or handler runs. A lock that is
+    not available, by NOWAIT or by the cap, is one outcome: the pass ends.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT current_setting('lock_timeout'), setting::bigint,"
+            " pg_backend_pid() FROM pg_settings WHERE name = 'lock_timeout'"
+        )
+        prior, millis, backend = cursor.fetchone()
+        capped = not 0 < millis <= RESERVE_LOCK_MS
+        if capped:
+            cursor.execute(
+                "SELECT set_config('lock_timeout', %s, false)",
+                [f"{RESERVE_LOCK_MS}ms"],
+            )
+    scope = _Reservation(tenant_id, report_id, step, _CAPABILITY.set(step.key))
+    outer = _RESERVING.set(scope)
+    try:
+        yield scope
+    except OperationalError as error:
+        if getattr(error.__cause__, "sqlstate", None) != LOCK_NOT_AVAILABLE:
+            raise
+        raise ReportContendedError from error
+    finally:
+        _RESERVING.reset(outer)
+        if not scope.inserted:
+            _CAPABILITY.reset(scope.token)
+        if capped:
+            with connection.cursor() as cursor:
+                # Only where it was capped: nothing is set on another session.
+                cursor.execute(
+                    "SELECT set_config('lock_timeout', %s, false)"
+                    " WHERE pg_backend_pid() = %s",
+                    [prior, backend],
+                )
+
+
+def _run(tenant_id: UUID, report_id: UUID, step: _Step) -> None:
+    """Make (or resume) the one call; each protocol phase owns its transaction."""
+    request = _request(step)
     row: ProviderCall | None = None
     ticket: Claim | None = None
     try:
-        row = reserve(tenant_id, step.link_id, request)
+        with _reserving(tenant_id, report_id, step) as reservation:
+            row = reserve(tenant_id, step.link_id, request)
+        if not (reservation.inserted or _resumable(tenant_id, report_id, step)):
+            return  # Stale, held, live or already decided: no claim is entered.
         ticket = claim(tenant_id, row.pk)
         if ticket is None:
             return  # No grant was issued; the next decision reads the stored call.
@@ -1426,14 +1811,19 @@ def advance_situation_report(tenant_id: UUID, report_id: UUID) -> FiscalSituatio
     """Run the report as far as the clock and the provider allow, then stop.
 
     Never raises for a provider outcome: every ending is recorded and owned. A
-    runner that finds another's live lease leaves the report untouched.
+    runner that finds another's live lease leaves the report untouched, and a
+    pass ends at once on contention. A call of another intent on the report's
+    key raises: the task retries, then owns the report.
     """
     assert_no_transaction()
     for _ in range(MAX_STEPS):
         step = _decide(tenant_id, report_id)
         if step is None:
             break
-        _run(tenant_id, report_id, step)
+        try:
+            _run(tenant_id, report_id, step)
+        except ReportContendedError:
+            break
     with tenant_context(tenant_id):
         return FiscalSituationReport.objects.get(pk=report_id)
 
