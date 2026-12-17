@@ -6340,6 +6340,11 @@ def _evidence_cuts(
     _conflict_exit(world, report, step, row)
     for index, seed in enumerate(SEEDS):
         _seeded(world, index, seed)
+    for index, paid in enumerate((False, True), len(SEEDS) + 1):
+        with rec.monkeypatch.context() as patch:
+            _unreadable_evidence(world, patch, index, paid=paid)
+    with rec.monkeypatch.context() as patch:
+        _ended_meanwhile(world, patch, len(SEEDS) + 3)
     _preassociated(world, rec, report, row)
     _journal_only(world, len(SEEDS))
 
@@ -6425,3 +6430,116 @@ def _mixed_slots(world: ReportWorld) -> None:
     # Exactly the emission's pair, from its planning on; no protocol backfill.
     assert (len(emission), unplanned) == (2, [])
     assert (planned, final) == (emission, emission)
+
+
+# E-3b1R W5 (review v2 :758-810), additive to W4: evidence that turns unreadable
+# owns nothing and raises nothing, and a conflict handler that finds its report
+# ended returns.
+def _emission_planned(world: ReportWorld, index: int) -> tuple[Any, Any]:
+    """One more client's report, its protocol answered and its emission due."""
+    _client, link, report = _client_report(world, index)
+    world.script(sitfis_support.protocol_reply())
+    assert world.advance(report).state == "aguardando"
+    world.clock.advance(seconds=30)
+    return link, report
+
+
+def _unreadable_evidence(
+    world: ReportWorld, patch: pytest.MonkeyPatch, index: int, *, paid: bool
+) -> None:
+    """M156: evidence corrupted after S planned and reserved owns nothing.
+
+    The corruption is one more required event for the slot, by insert alone. The
+    legitimate owner then performs with the real keeper. For the protocol the
+    keeper meets the evidence inside the finalize; for the paid emission the
+    receipt meets it first. Either way no exception escapes, the call finalizes
+    with its own slot and accounting, and the report gets no receipt, no timing,
+    no protocol and no adoption. The next delivery fails closed.
+    """
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    report = (
+        _emission_planned(world, index)[1] if paid else _client_report(world, index)[2]
+    )
+    step = mod._decide(tenant, report.pk)
+    with patch.context() as reserve_only:
+        reserve_only.setattr(mod, "claim", lambda *_args: None)
+        mod._run(tenant, report.pk, step)
+    with tenant_context(tenant):
+        call = ProviderCall.objects.get(request_key=step.key)
+        Event.objects.create(
+            tenant_id=tenant,
+            actor=None,
+            action=INTENT_REQUIRED,
+            object_type="FiscalSituationReport",
+            object_id=str(report.pk),
+            metadata={"v": "one", "slot": "emission_a" if paid else "protocol"},
+        )
+    reserved = (call.operation, call.state, step.attempt)
+    assert reserved == ("SP-SIT-R" if paid else "SP-SIT-P", CallState.RESERVED, paid)
+    events, before = _events(world, report), _ending(world, report)
+    planned, known = world.reload(report), world.budget().known_liability
+    sent, cost = len(world.gateway.requests), 320_000 * paid
+    ticket = call_protocol.claim(tenant, call.pk)
+    assert ticket is not None
+    reply = sitfis_support.report_reply if paid else sitfis_support.protocol_reply
+    world.script(reply())
+    assert _owner_performs(world, report, step, ticket) == CallState.SUCCESS
+    done = _receipt_call(ticket)
+    settled = (done.state, done.http_status, world.budget().known_liability - known)
+    assert settled == (CallState.SUCCESS, 200, cost)
+    if paid:
+        with tenant_context(tenant):
+            [private] = Document.objects.filter(acquisition_receipt_ref=str(done.pk))
+        slot = _slot(ticket)
+        assert (slot.state, slot.microbrl, done.billed) == ("known", cost, "sim")
+        assert not private.portal_visible
+    # The report got no receipt entry, no timing, no protocol and no adoption.
+    current = world.reload(report)
+    for name in ("call_replies", "reply_call", "reply_wait_ms", "wait_until"):
+        assert getattr(current, name) == getattr(planned, name), name
+    kept = (current.protocol, current.document_id, current.emitted_at)
+    assert kept == (planned.protocol, None, None)
+    assert _ending(world, report) == before
+    # The next delivery fails closed: nothing is decided on unreadable evidence.
+    with pytest.raises(mod.IntentConflictError):
+        mod.advance_situation_report(tenant, report.pk)
+    after = (_ending(world, report), _events(world, report))
+    assert (after, len(world.gateway.requests) - sent) == ((before, events), 1)
+
+
+def _ended_meanwhile(world: ReportWorld, patch: pytest.MonkeyPatch, index: int) -> None:
+    """M157: the report ends between the conflicting reserve and its handler.
+
+    The ending is written directly with S's own ending writer, a disclosed
+    fixture: with a foreign occupant on the key no delivery can end the report.
+    The handler then returns: nothing is written, no conflict is raised and no
+    retry is queued; the occupant is left as it was.
+    """
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    link, report = _emission_planned(world, index)
+    keys = mod._call_keys(report)
+    rec = Recorder(patch, tenant, lambda: keys[1], lambda: _keyed(*keys))
+    args = (str(tenant), str(report.pk))
+
+    def deliver() -> str:
+        return sitfis_tasks._advance(*args)
+
+    with _racing(patch, rec, "_conflicted", deliver) as race:
+        step = race.plan()
+        effect = _sha(f"sitfis-emissao\x1f{report.pk}\x1fefeito")
+        foreign = replace(order._request(step), business_effect_key=effect)
+        occupant = call_protocol.reserve(tenant, link.pk, foreign)
+        # The real comparison raises and its transaction rolls back.
+        race.reserve()
+        with tenant_context(tenant):
+            mod._finish(mod._locked(report.pk), "falha", step.operation, None)
+        before, rows = _ending(world, report), _pdf_rows(world)
+        race.decide()
+        left = (race.ended, _ending(world, report), _pdf_rows(world) == rows)
+        assert left == (["returned"], before, True)
+        done = race.join()
+    # No conflict reaches the task and no retry is queued for the ended report.
+    assert (done.outcome, done.queued) == (("returned", "falha"), ())
+    with tenant_context(tenant):
+        kept = ProviderCall.objects.get(pk=occupant.pk)
+    assert (_stored(kept), _ending(world, report)) == (_stored(occupant), before)
