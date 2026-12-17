@@ -4841,7 +4841,8 @@ def _refused_reserve(world: ReportWorld, race: _Race) -> tuple[Any, Any]:
     error = race.refusal()
     refusal = (type(error).__name__, str(error), error.site, error.call_id)
     assert refusal == ("AdmissionDeniedError", CallState.PAUSED, "reserve", None)
-    assert (world.calls("SP-SIT-R"), world.budget().reserved) == ([], 0)
+    own = [call for call in world.calls("SP-SIT-R") if call.request_key == key]
+    assert (own, world.budget().reserved) == ([], 0)
     return report, step
 
 
@@ -4974,7 +4975,7 @@ def _gap_progress(
         assert rec.run("repeat", emit) == "emitido"
         rec.settle()
         assert (_pdf_rows(world), len(world.sent("/Emitir"))) == (adopted, 1)
-        assert_call_invariants(rec.trace, passes=[*PAID, PAID[-1]], sends=1)
+        assert_call_invariants(rec.trace, passes=PAID, sends=1)
         return
     lease = row.lease_until or world.clock.now()
     queued = _continuation(report, lease + timedelta(seconds=30), 0)
@@ -5210,7 +5211,7 @@ def _conflict_continues(
             _exhaust(world, rec, report, done.queued)
         else:
             _redelivered(world, rec, done.queued)
-    _foreign_intent_stays(world, rec, report, step, (row, None, pair, planned))
+    _foreign_intent_stays(world, rec, report, step, (row, ticket, pair, planned))
     if comparator == "request_digest":
         _evidence_cuts(world, rec, report, step, row)
 
@@ -5627,7 +5628,7 @@ def _superseded(world: ReportWorld, patch: pytest.MonkeyPatch) -> None:
         assert rec.run("204", emit) == "aguardando"
         next_key = _sha(f"sitfis-emissao\x1f{report.pk}\x1f2")
         assert _current(world, report) == ("aguardando", next_key)
-        [old] = world.calls("SP-SIT-R")
+        [old] = [c for c in world.calls("SP-SIT-R") if c.request_key == step.key]
         assert (old.request_key, old.http_status) == (step.key, 204)
         before, rows = _ending(world, report), _pdf_rows(world)
         race.decide()
@@ -5741,6 +5742,9 @@ def _r1_subcuts(world: ReportWorld, monkeypatch: pytest.MonkeyPatch) -> None:
         lambda patch: _restored_before(world, patch),
         lambda _patch: _mixed_slots(world),
     ]
+    with tenant_context(world.tenant_id):
+        # The subcuts share one world: its cap must cover all their paid emissions.
+        ProviderBudget.objects.update(cap_microbrl=20_000_000)
     for cut in cuts:
         with monkeypatch.context() as patch:
             world.gateway.requests.clear()
