@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from uuid import UUID
 
+    from apps.cycles.fiscal_records import FiscalDocumentReview
     from apps.integrations.sync_models import SyncStream
     from tests.integrations.capture_fixtures import CaptureWorld
 
@@ -317,6 +319,195 @@ def test_noise_records_no_effective_change(world: CaptureWorld, case: str) -> No
         assert fiscal.revisions.count() == (1 if case == "duplicate" else 2)
 
 
+def ready(world: CaptureWorld, settings: SettingsWrapper) -> CompletionSetup:
+    writer = __import__("tests.cycles.test_fiscal_review_writer", fromlist=["FakeSMTP"])
+    cycle, graph = world.setup.cycle, world.setup.graph
+    settings.DELIVERY_PAUSED = False
+    with writer.FakeSMTP(mode="accept") as peer, writer.smtp_at(peer.port):
+        writer.dispatch_tenant(str(world.tenant_id))
+    with tenant_context(world.tenant_id):
+        writer.ClientAssignment.objects.get_or_create(
+            tenant_id=cycle.tenant_id, client_id=cycle.client_id, user=graph.staff
+        )
+        writer.CycleTask.objects.filter(cycle=cycle).update(
+            state=writer.TaskState.ACCEPTED
+        )
+        client = writer.EvidenceRequest.objects.filter(
+            cycle=cycle, pk=world.setup.request.pk, purpose__isnull=True
+        ).exclude(state=writer.RequestState.INTERNAL)
+        assert client.update(state=writer.RequestState.ACCEPTED) == 1
+        cycle.refresh_from_db()
+        cycle.state = writer.CycleState.EXECUTION
+        cycle.save(update_fields=["state"])
+    result: CompletionSetup = writer.CompletionSetup(graph, cycle)
+    return result
+
+
+def _refuse_completion(
+    world: CaptureWorld, settings: SettingsWrapper, key: str
+) -> None:
+    checks = __import__("apps.cycles.completion_checks", fromlist=["completion_items"])
+    completion = __import__(
+        "tests.cycles.completion_fixtures", fromlist=["approved_completion"]
+    )
+    errors = __import__("apps.cycles.errors", fromlist=["IllegalTransition"])
+    db = __import__("django.db", fromlist=["transaction"])
+    setup = ready(world, settings)
+    cycle = setup.cycle
+    with tenant_context(world.tenant_id):
+        completion.capture_index(
+            setup.graph.actor, cycle.pk, expected_version=cycle.version
+        )
+        cycle.refresh_from_db()
+        assert [item.key for item in checks.completion_items(cycle)] == [key]
+        proposal = completion.approved_completion(setup, capture=False)
+        with (
+            pytest.raises(
+                errors.IllegalTransition, match="Há condições de conclusão pendentes"
+            ),
+            db.transaction.atomic(),
+        ):
+            completion.execute(
+                setup.graph.actor, proposal.pk, expected_version=proposal.version
+            )
+        assert not checks.ActionExecution.objects.filter(proposal=proposal).exists()
+        cycle.refresh_from_db()
+        assert cycle.state == checks.CycleState.EXECUTION
+
+
+def _sync_correction(world: CaptureWorld, settings: SettingsWrapper) -> bytes:
+    capture = __import__(
+        "tests.integrations.test_capture_authorization_conflicts", fromlist=["_run"]
+    )
+    correction = capture._correction(capture._event(key(1)))
+    run, reads = capture._run(
+        world,
+        settings,
+        capture.page([capture.item(1, full=True, cce=2)]),
+        capture.Reply(body=capture.xml()),
+        capture.Reply(body=correction),
+    )
+    assert (run.documents_accounted, reads) == (1, 1)
+    return bytes(correction)
+
+
+def _gap_document(world: CaptureWorld, case: str) -> FiscalDocument:
+    if case == "cancelada":
+        _staff(world.setup, nfe())
+    elif case == "xml-cce":
+        capture = __import__(
+            "tests.integrations.test_capture_authorization_conflicts",
+            fromlist=["_ingest"],
+        )
+        capture._ingest(world, "1", capture.xml())
+    else:
+        world.ingest()
+    with tenant_context(world.tenant_id):
+        return FiscalDocument.objects.get()
+
+
+def _assert_gap(cycle: ServiceCycle, fiscal: FiscalDocument) -> str:
+    checks = __import__("apps.cycles.completion_checks", fromlist=["completion_items"])
+    urls = __import__("django.urls", fromlist=["reverse"])
+    subject = f"fiscal_review:{fiscal.pk}:{fiscal.current_revision_id}"
+    gaps = [item for item in checks.completion_items(cycle) if item.key == subject]
+    assert len(gaps) == 1
+    assert gaps[0].label.strip()
+    path = urls.reverse("document-review", args=[fiscal.pk])
+    assert gaps[0].href == f"{path}?ciclo={cycle.pk}"
+    return subject
+
+
+@pytest.mark.parametrize("case", ["cancelada", "xml-cce", "new-revision"])
+def test_current_review_gap(
+    world: CaptureWorld, settings: SettingsWrapper, case: str
+) -> None:
+    readers = __import__(
+        "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
+    )
+    fixtures = __import__("tests.cycles.fiscal_review_fixtures", fromlist=["row_image"])
+    checks = __import__("apps.cycles.completion_checks", fromlist=["completion_items"])
+    cycle = world.setup.cycle
+    fiscal = _gap_document(world, case)
+    request = period(cycle)
+    with tenant_context(world.tenant_id):
+        prior = cut(fiscal)
+        root = readers.record_in(world, fiscal, cycle, "aceito")
+        original = fixtures.row_image(root.pk)
+        retained = artifacts(revision_of(prior.fiscal))
+        request.refresh_from_db()
+        start = request.version
+    if case == "cancelada":
+        _report(world, 2)
+    elif case == "xml-cce":
+        correction = _sync_correction(world, settings)
+    else:
+        world.ingest(version=2)
+    with tenant_context(world.tenant_id):
+        cycle.refresh_from_db()
+        fiscal.refresh_from_db()
+        after = cut(fiscal)
+        assert prior.material == root.input_digest != after.material
+        moved = root.revision_id != fiscal.current_revision_id
+        assert moved == (case == "new-revision")
+        if case == "cancelada":
+            assert fiscal.fiscal_state == "cancelada"
+        elif case == "xml-cce":
+            assert ("xml_cce", sha256(correction).hexdigest()) in artifacts(
+                revision_of(fiscal)
+            )
+        subject = _assert_gap(cycle, fiscal)
+        request.refresh_from_db()
+        assert request.version == start + 1
+    _refuse_completion(world, settings, subject)
+    head = None if case == "new-revision" else root
+    fresh = readers.record_in(world, fiscal, cycle, "rejeitado", head)
+    with tenant_context(world.tenant_id):
+        assert fresh.supersedes_id == (head.pk if head else None)
+        assert fresh.revision_id == fiscal.current_revision_id
+        assert fresh.input_digest == after.material == cut(fiscal).material
+        assert fixtures.row_image(root.pk) == original
+        assert retained <= artifacts(fiscal.revisions.get(pk=root.revision_id))
+        assert subject not in {item.key for item in checks.completion_items(cycle)}
+        request.refresh_from_db()
+        assert request.version == start + 2
+
+
+if TYPE_CHECKING:
+    from pytest_django.fixtures import SettingsWrapper
+
+    from apps.cycles.evidence import EvidenceRequest
+    from apps.cycles.records import ServiceCycle
+    from tests.cycles.completion_fixtures import CompletionSetup
+
+
+def period(cycle: ServiceCycle) -> EvidenceRequest:
+    requests = __import__(
+        "apps.cycles.services.requests", fromlist=["ensure_internal_request"]
+    )
+    with tenant_context(cycle.tenant_id):
+        request: EvidenceRequest = requests.ensure_internal_request(
+            cycle, "documentos_fiscais_do_periodo"
+        )
+        return request
+
+
+def _service(world: CaptureWorld, version: int = 1) -> FiscalDocument:
+    payload = nfse()
+    if version == 2:
+        payload = payload.replace(b"2026-09-01", b"2026-10-01")
+    ingest(
+        world.setup,
+        version=version,
+        binding=world.link,
+        client_role="tomador",
+        source_namespace="focus:nfsen_recebidas",
+        payload=payload,
+    )
+    with tenant_context(world.tenant_id):
+        return FiscalDocument.objects.get(document_key="NFS" + KEY)
+
+
 def _report(world: CaptureWorld, version: int) -> None:
     ingest(
         world.setup,
@@ -355,6 +546,29 @@ def test_reviewed_staff_revision_remains_the_chain_root(
         assert cut(fiscal).material != root.input_digest
 
 
+@pytest.mark.parametrize("case", ["old-and-new"])
+def test_competence_move_advances_both_consumers(
+    world: CaptureWorld, case: str
+) -> None:
+    fixtures = __import__(
+        "tests.cycles.fiscal_review_fixtures", fromlist=["other_cycle"]
+    )
+    october = date(2026, 10, 1)
+    peer = fixtures.other_cycle(world, start=october)
+    original = _service(world)
+    old, new = period(world.setup.cycle), period(peer)
+    versions = old.version, new.version
+    keys = old.pk, new.pk
+    moved = _service(world, 2)
+    with tenant_context(world.tenant_id):
+        old.refresh_from_db()
+        new.refresh_from_db()
+        assert (old.version, new.version) == (versions[0] + 1, versions[1] + 1)
+        assert (old.pk, new.pk) == keys
+        assert original.pk == moved.pk
+        assert (original.competence, moved.competence) == (date(2026, 9, 1), october)
+
+
 @contextmanager
 def _refused(*constraints: str) -> Iterator[None]:
     db = __import__("django.db", fromlist=["transaction"])
@@ -364,6 +578,22 @@ def _refused(*constraints: str) -> Iterator[None]:
     assert cause.sqlstate == ("23503" if constraints else "42501")
     if constraints:
         assert cause.diag.constraint_name in constraints
+
+
+def assert_private(world: CaptureWorld, request: EvidenceRequest) -> None:
+    portal = __import__(
+        "tests.portal.request_fixtures", fromlist=["scoped_portal_cursor"]
+    )
+    with portal.scoped_portal_cursor(world.tenant_id, request.client_id) as cursor:
+        cursor.execute(
+            "SELECT id FROM cycles_evidencerequest WHERE id IN (%s, %s)",
+            [request.pk, world.setup.request.pk],
+        )
+        assert cursor.fetchall() == [(world.setup.request.pk,)]
+        with _refused():
+            cursor.execute(
+                "SELECT * FROM cycles_requestinternal WHERE request_id=%s", [request.pk]
+            )
 
 
 def _custody_catalog() -> tuple[str, str]:
@@ -458,15 +688,209 @@ def test_effective_change_custody(world: CaptureWorld, case: str) -> None:
         assert cut(fiscal) == before
 
 
-@pytest.mark.parametrize("terminal", ["cancelada", "substituida"])
-def test_successive_authorizations_cannot_erase_staff_terminal_report(
-    world: CaptureWorld, terminal: str
-) -> None:
+@pytest.mark.parametrize("case", ["three-replays"])
+def test_period_replay_is_inert(world: CaptureWorld, case: str) -> None:
     readers = __import__(
         "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
     )
-    fixtures = __import__("tests.cycles.fiscal_review_fixtures", fromlist=["row_image"])
+    cycle = world.setup.cycle
+    fiscal = world.ingest()
+    request = period(cycle)
+    start = request.version
+    with tenant_context(world.tenant_id):
+        before = cut(fiscal)
+    fiscal = world.ingest(version=3)
+    with tenant_context(world.tenant_id):
+        changed = cut(fiscal)
+        one_change(before, changed, HEAD, fiscal.current_revision_id)
+        request.refresh_from_db()
+        assert request.version == start + 1
+    for _ in range(3):
+        world.ingest(version=3)
+        with tenant_context(world.tenant_id):
+            assert cut(fiscal) == changed
+            request.refresh_from_db()
+            assert request.version == start + 1
+    review = readers.record_in(world, fiscal, cycle, "aceito")
+    with tenant_context(world.tenant_id):
+        reviewed = cut(fiscal)
+        request.refresh_from_db()
+        assert request.version == start + 2
+    world.ingest(version=2)
+    with tenant_context(world.tenant_id):
+        assert fiscal.revisions.filter(provider_version="2").exists()
+        assert cut(fiscal) == reviewed
+        assert period(cycle).pk == request.pk
+        fiscal.refresh_from_db()
+        assert fiscal.current_revision_id == review.revision_id
+        fiscal.version += 1
+        fiscal.save(update_fields=["version"])
+        assert cut(fiscal) == reviewed
+        assert reviewed.material == review.input_digest == changed.material
+        request.refresh_from_db()
+        assert request.version == start + 2
+
+
+def _checkpoint(request: EvidenceRequest) -> dict[str, Any]:
+    request.refresh_from_db()
+    row: dict[str, Any] = dict(request.internals.values().get())
+    data: dict[str, Any] = row["period_checkpoint"] or {}
+    return data
+
+
+@pytest.mark.parametrize("case", ["undesignated", "designated"])
+def test_review_consumers(world: CaptureWorld, case: str) -> None:
+    fixtures = __import__(
+        "tests.cycles.fiscal_review_fixtures", fromlist=["other_cycle"]
+    )
+    readers = __import__(
+        "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
+    )
     scope = __import__("apps.cycles.fiscal_scope", fromlist=["review_head"])
+    source, peer = world.setup.cycle, fixtures.other_cycle(world)
+    fiscal = _service(world)
+    assert fiscal.iss_withheld_flag is True
+    own, other = period(source), period(peer)
+    versions = own.version, other.version
+    with tenant_context(world.tenant_id):
+        prior = _checkpoint(other)
+        if case == "designated":
+            clients = apps.get_model("clients", "ClientCompany")
+            clients.objects.select_for_update().get(pk=peer.client_id)
+            type(source).objects.select_for_update().get(pk=peer.pk)
+            count = other.internals.update(
+                period_checkpoint=prior | {"source_cycle": str(source.pk)}
+            )
+            assert count == 1
+    root = readers.record_in(world, fiscal, source, "aceito")
+    with tenant_context(world.tenant_id):
+        current = _checkpoint(other)
+        subject = str(fiscal.pk)
+        own_cut = cut(fiscal)
+        if case == "designated":
+            assert current.get("shared") == {
+                subject: {
+                    "cycle": str(source.pk),
+                    "revision": str(own_cut.fiscal.current_revision_id),
+                    "material": own_cut.material,
+                    "decision": root.decision,
+                }
+            }
+        else:
+            assert not current.get("shared")
+            assert not current.get("source_cycle")
+        assert other.version == versions[1] + int(case == "designated")
+        assert current["local"] == prior["local"]
+        assert current["local"][subject]["decision"] is None
+        assert not scope.review_head(
+            cycle_id=peer.pk, revision_id=root.revision_id
+        ).exists()
+        assert _checkpoint(own)["local"][subject]["decision"] == "aceito"
+        assert own.version == versions[0] + 1
+    if case == "designated":
+        readers.record_in(world, fiscal, source, "rejeitado", root)
+        with tenant_context(world.tenant_id):
+            removed = _checkpoint(other)
+            assert not removed["shared"]
+            assert removed["local"] == prior["local"]
+            assert other.version == versions[1] + 2
+
+
+@pytest.mark.parametrize("case", ["retained-artifacts"])
+def test_period_material_checkpoint(
+    world: CaptureWorld,
+    settings: SettingsWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    capture = __import__(
+        "tests.integrations.test_capture_authorization_conflicts", fromlist=["_run"]
+    )
+    original = capture.dated(capture.VERIFIED, capture.xml())
+    offered = capture.dated("2026-09-16T11:00:00+00:00", capture.xml())
+    capture._ingest(world, "1", original)
+    [fiscal] = capture.fiscal_rows(world)
+    request = period(world.setup.cycle)
+    with tenant_context(world.tenant_id):
+        checkpoint = _checkpoint(request)
+        before = cut(fiscal)
+    expected = {
+        ("xml_original", sha256(raw).hexdigest()) for raw in (original, offered)
+    }
+    for hour, (version, sequence) in enumerate(((1, 0), (1, 2), (2, 3))):
+        now = capture.START + capture.timedelta(hours=hour)
+        monkeypatch.setattr(capture.timezone, "now", lambda instant=now: instant)
+        replies = [capture.page([capture.item(version, full=True, cce=sequence)])]
+        if version == 2:
+            expected = {("xml_original", sha256(original).hexdigest())}
+        if sequence != 2:
+            replies.append(capture.Reply(body=original if version == 2 else offered))
+        if sequence:
+            event = capture._event(key(1), f"<nSeqEvento>{sequence}</nSeqEvento>")
+            correction = capture._correction(event)
+            expected.add(("xml_cce", sha256(correction).hexdigest()))
+            replies.append(capture.Reply(body=correction))
+        start = request.version
+        run, reads = capture._run(world, settings, *replies)
+        assert (run.documents_accounted, reads) == (1, int(bool(sequence)))
+        with tenant_context(world.tenant_id):
+            current = _checkpoint(request)
+            assert current != checkpoint
+            after = cut(fiscal)
+            head = revision_of(after.fiscal)
+            assert (head != revision_of(before.fiscal)) == (version == 2)
+            assert artifacts(head) == expected
+            entry = current["local"][str(fiscal.pk)]
+            assert entry["revision"] == str(head.pk)
+            assert entry["material"] == after.material
+            assert entry["artifacts"] == [list(pair) for pair in sorted(expected)]
+            one_change(before, after, HEAD if version == 2 else ARTIFACT, head.pk)
+            assert request.version == start + 1
+            checkpoint, before = current, after
+
+
+_WIRED = find_spec("apps.cycles.fiscal_period_inputs") is not None
+
+
+def _check_review_prefix(
+    acquired: Cut, first: Cut, root: FiscalDocumentReview, cycle_id: UUID
+) -> None:
+    staff = acquired.fiscal
+    revision = staff.current_revision_id
+    assert revision is not None
+    assert first.fiscal.pk == staff.pk == root.document_id
+    assert first.fiscal.current_revision_id == revision == root.revision_id
+    assert first.day == acquired.day
+    assert first.material == acquired.material == root.input_digest
+    assert root.cycle_id == cycle_id
+    assert root.tenant_id == staff.tenant_id
+    assert root.client_id == staff.client_id
+    assert root.decision == "aceito"
+    assert root.supersedes_id is None
+    if not _WIRED:
+        assert not first.history
+        return
+    assert len(first.history) == 1
+    change = first.history[0]
+    assert change.sequence == 1
+    assert change.cause == "review"
+    assert change.tenant_id == staff.tenant_id
+    assert change.client_id == staff.client_id
+    assert change.document_id == staff.pk
+    assert change.revision_id == revision
+    assert change.review_id == root.pk
+    assert change.old_working_date == change.new_working_date == acquired.day
+    prefix = f"{cycle_id}:{revision}:{acquired.material}:"
+    assert change.old_material == sha256(prefix.encode()).hexdigest()
+    assert change.new_material == sha256((prefix + "aceito").encode()).hexdigest()
+
+
+def _prepare_t1(
+    world: CaptureWorld, terminal: str
+) -> tuple[FiscalDocument, FiscalRevision, Cut, FiscalDocumentReview, str]:
+    readers = __import__(
+        "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
+    )
     _staff(world.setup, nfe())
     with tenant_context(world.tenant_id):
         fiscal = FiscalDocument.objects.get(
@@ -478,8 +902,21 @@ def test_successive_authorizations_cannot_erase_staff_terminal_report(
             provider_version="1",
             fiscal_state="autorizada",
         )
+        acquired = cut(fiscal)
+        assert not acquired.history
+        assert acquired.fiscal.current_revision_id == staff_revision.pk
     root = readers.record_in(world, fiscal, world.setup.cycle, "aceito")
     replacement = key(2) if terminal == "substituida" else ""
+    return fiscal, staff_revision, acquired, root, replacement
+
+
+@pytest.mark.parametrize("terminal", ["cancelada", "substituida"])
+def test_successive_authorizations_cannot_erase_staff_terminal_report(
+    world: CaptureWorld, terminal: str
+) -> None:
+    fixtures = __import__("tests.cycles.fiscal_review_fixtures", fromlist=["row_image"])
+    scope = __import__("apps.cycles.fiscal_scope", fromlist=["review_head"])
+    fiscal, staff_revision, acquired, root, replacement = _prepare_t1(world, terminal)
     payload = nfe() + b"\n"
 
     def authorization(version: int) -> FiscalRevision:
@@ -512,7 +949,8 @@ def test_successive_authorizations_cannot_erase_staff_terminal_report(
         saved = fixtures.row_image(root.pk)
         initial = cut(fiscal)
         assert initial.material == root.input_digest
-        assert not initial.history
+        _check_review_prefix(acquired, initial, root, world.setup.cycle.pk)
+        prefix_image = history(initial)
     ingest(
         world.setup,
         binding=world.link,
@@ -527,6 +965,9 @@ def test_successive_authorizations_cannot_erase_staff_terminal_report(
         assert reported.fiscal.fiscal_state == terminal
         report_id = terminal_report()
         one_change(initial, reported, TERMINAL, report_id)
+        assert history(reported)[:-1] == prefix_image
+        assert reported.history[-1].review_id is None
+        terminal_image = history(reported)
     _report(world, 3)
     with tenant_context(world.tenant_id):
         before = cut(fiscal)
@@ -538,6 +979,8 @@ def test_successive_authorizations_cannot_erase_staff_terminal_report(
         assert incidents.exists()
         contrary = authorization(3)
         one_change(reported, before, INCIDENT, contrary.pk)
+        assert history(before)[:-1] == terminal_image
+        assert before.history[-1].review_id is None
         prior_history = history(before)
     _report(world, 4)
     with tenant_context(world.tenant_id):
@@ -781,6 +1224,8 @@ class _Journey:
             self.fiscal = FiscalDocument.objects.get(
                 client_id=world.link.client_id, document_key=document_key
             )
+            acquired = cut(self.fiscal)
+            assert not acquired.history
         if review:
             readers = __import__(
                 "tests.cycles.test_fiscal_reader_projections", fromlist=["record_in"]
@@ -815,7 +1260,10 @@ class _Journey:
         )
         assert list(first.heads.values()) == [str(first.fiscal.current_revision_id)]
         assert not first.audits
-        assert not first.history
+        if review:
+            _check_review_prefix(acquired, first, root, world.setup.cycle.pk)
+        else:
+            assert not first.history
         self.first = first
         self.last = first
 
@@ -914,7 +1362,7 @@ def test_governing_terminal_survives_contrary_bridge(
     assert len(v5.revisions) == (4 if trigger == "X2" else 5)
     assert len(v4.audits) == 2
     assert len(v5.audits) == 3
-    assert len(v5.history) == 2
+    assert len(v5.history) == len(journey.first.history) + 2
 
 
 def _matching(world: CaptureWorld, status: str) -> None:

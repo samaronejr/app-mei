@@ -279,6 +279,7 @@ def ensure_internal_request(
     *,
     obligation: Obligation | None = None,
     actor: User | None = None,
+    initial_period_input: dict[str, object] | None = None,
 ) -> EvidenceRequest:
     """Ensure the firm-only identity under the cycle lock, even for a closed cycle.
 
@@ -291,6 +292,11 @@ def ensure_internal_request(
     except ValueError as error:
         msg = "Finalidade interna da solicitação desconhecida."
         raise ValidationError(msg) from error
+    if initial_period_input is not None and (
+        purpose_key != RequestPurpose.PERIOD_FISCAL_DOCUMENTS or actor is not None
+    ):
+        msg = "A entrada fiscal do período é exclusiva da atualização automática."
+        raise ValidationError(msg)
     current = (
         ServiceCycle.objects.select_for_update()
         .filter(pk=cycle.pk, tenant_id=cycle.tenant_id, client_id=cycle.client_id)
@@ -319,11 +325,38 @@ def ensure_internal_request(
             client_id=current.client_id,
             request=request,
             instructions=_INSTRUCTIONS[purpose_key],
+            period_checkpoint=initial_period_input,
         )
-        current.version += 1
-        current.save(update_fields=["version"])
+        # An explicit request command changes the cycle. Materializing a
+        # fiscal input is part of the source write, not a second cycle edit.
+        if initial_period_input is None:
+            current.version += 1
+            current.save(update_fields=["version"])
         _event(current, actor, "request.created", request, {"purpose": purpose_key})
     return request
+
+
+def advance_period_request(cycle: ServiceCycle, checkpoint: dict[str, object]) -> None:
+    """Publish one private input revision under the caller's cycle row lock."""
+    purpose = RequestPurpose.PERIOD_FISCAL_DOCUMENTS
+    request = (
+        EvidenceRequest.objects.select_for_update()
+        .filter(cycle=cycle, client_id=cycle.client_id, purpose=purpose)
+        .first()
+    )
+    if request is None:
+        ensure_internal_request(cycle, purpose, initial_period_input=checkpoint)
+        return
+    companion = RequestInternal.objects.select_for_update().get(
+        request=request, client_id=cycle.client_id
+    )
+    if companion.period_checkpoint == checkpoint:
+        return
+    companion.period_checkpoint = checkpoint
+    request.version += 1
+    request.save(update_fields=["version"])
+    companion.version += 1
+    companion.save(update_fields=["period_checkpoint", "version"])
 
 
 def update_request(

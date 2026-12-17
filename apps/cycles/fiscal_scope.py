@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, TypedDict
 
-from django.db.models import Exists, F, OuterRef, Q, Subquery, Value
+from django.db.models import Case, Exists, F, OuterRef, Q, Subquery, Value, When
 from django.db.models.lookups import Exact, GreaterThanOrEqual, IsNull, LessThanOrEqual
 from django.http import Http404
 
-from apps.cycles.fiscal_material import snapshot_rows, working_date
+from apps.cycles.fiscal_material import Material, snapshot_rows, working_date
 from apps.cycles.fiscal_records import FiscalDocumentReview
 from apps.cycles.records import ServiceCycle
 from apps.cycles.services.cycle import OPEN_STATES
@@ -53,6 +53,34 @@ def reviewable_documents(
     """Resolve the document side of the same match used by the pending queue."""
     return FiscalDocument.objects.alias(review_working_date=working_date()).filter(
         cycle_eligibility(F, client_id=client_id, start=start, end=end)
+    )
+
+
+class PeriodReview(Material):
+    """The decision is absent when this cycle never reviewed the current material."""
+
+    current_decision: str | None
+
+
+def period_reviews(
+    cycle: ServiceCycle,
+) -> QuerySet[WithAnnotations[FiscalDocument, PeriodReview]]:
+    """Bind the terminal decision to both the current revision and its live bytes."""
+    documents = reviewable_documents(
+        client_id=cycle.client_id, start=cycle.period_start, end=cycle.period_end
+    )
+    heads = review_head(cycle_id=cycle.pk, revision_id=OuterRef("current_revision_id"))
+    return (
+        snapshot_rows(documents)
+        .alias(head_digest=Subquery(heads.values("input_digest")[:1]))
+        .annotate(
+            current_decision=Case(
+                When(
+                    head_digest=F("review_material"),
+                    then=Subquery(heads.values("decision")[:1]),
+                )
+            )
+        )
     )
 
 

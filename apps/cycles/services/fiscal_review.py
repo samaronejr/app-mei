@@ -28,6 +28,7 @@ from apps.cycles.services.cycle import (
     require_actor,
     tenant_id,
 )
+from apps.obligations.fiscal_changes import record_review_change
 from apps.obligations.models import Document, FiscalDocument, RevisionArtifact
 
 if TYPE_CHECKING:
@@ -192,4 +193,5 @@ def record_fiscal_document_review(  # noqa: PLR0913 - exact review-form contract
                 "decision": decision,
             },
         )
+        record_review_change(fiscal, review, head)
     return review

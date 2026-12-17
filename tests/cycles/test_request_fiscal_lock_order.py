@@ -16,7 +16,7 @@ from apps.cycles.services.requests import (
     create_request,
     ensure_internal_request,
 )
-from tests.cycles.fiscal_review_fixtures import row_image
+from tests.cycles.fiscal_review_fixtures import other_cycle, row_image
 from tests.cycles.join_lock_fixtures import (
     CLIENT,
     FISCAL,
@@ -27,7 +27,7 @@ from tests.cycles.join_lock_fixtures import (
 )
 from tests.cycles.test_fiscal_document_review import world
 from tests.cycles.test_fiscal_reader_projections import record_in
-from tests.cycles.test_fiscal_review_writer import _prepared
+from tests.cycles.test_fiscal_review_writer import _prepared, material
 from tests.portal.request_fixtures import scoped_portal_cursor
 
 if TYPE_CHECKING:
@@ -43,10 +43,25 @@ PERIOD = RequestPurpose.PERIOD_FISCAL_DOCUMENTS
 def test_new_period_request_and_correction_share_the_cycle_without_deadlock(
     world: CaptureWorld,
 ) -> None:
-    fiscal, cycle = world.ingest(), world.setup.cycle
-    root = record_in(world, fiscal, cycle)
-    version = cycle.version
+    fiscal = world.ingest()
+    # Historical cut: this peer did not exist at ingestion and its review
+    # predates automatic PERIOD creation. Modern writes are exercised separately.
+    world.setup.cycle = cycle = other_cycle(world)
     with tenant_context(world.tenant_id):
+        assert fiscal.current_revision_id is not None
+        root = FiscalDocumentReview.objects.create(
+            tenant_id=cycle.tenant_id,
+            client_id=cycle.client_id,
+            cycle=cycle,
+            document=fiscal,
+            revision_id=fiscal.current_revision_id,
+            reviewer=world.setup.graph.actor,
+            input_digest=material(fiscal),
+            decision="rejeitado",
+            supersedes=None,
+        )
+        cycle.refresh_from_db()
+        version = cycle.version
         before = row_image(root.pk)
         assert not EvidenceRequest.objects.filter(cycle=cycle, purpose=PERIOD).exists()
         n_events = CycleEvent.objects.filter(cycle=cycle).count()

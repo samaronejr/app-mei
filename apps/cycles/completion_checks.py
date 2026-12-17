@@ -6,11 +6,15 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from django.db.models import Exists, OuterRef
+from django.urls import reverse
 
+from apps.core.flags import tenant_has
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.effects.markers import MarkerState, proving, with_marker_state
 from apps.cycles.effects.stored import stored_input
 from apps.cycles.errors import ProposalIntegrityError
+from apps.cycles.fiscal_records import FiscalDocumentReview
+from apps.cycles.fiscal_scope import period_reviews
 from apps.cycles.models import (
     ActionExecution,
     ActionProposal,
@@ -121,6 +125,30 @@ def waiver_proofs(
     return frozenset(valid)
 
 
+def _late_review_gaps(cycle: ServiceCycle) -> list[CompletionItem]:
+    if not tenant_has(cycle.tenant_id, "document_capture"):
+        return []
+    # A prior decision for this document in another cycle is neither an
+    # obligation to review here nor a substitute for this cycle's decision.
+    history = FiscalDocumentReview.objects.filter(
+        cycle=cycle, document_id=OuterRef("pk")
+    )
+    stale = (
+        period_reviews(cycle)
+        .filter(Exists(history), current_decision__isnull=True)
+        .order_by("pk")
+    )
+    return [
+        CompletionItem(
+            f"fiscal_review:{row.pk}:{row.current_revision_id}",
+            "fiscal_review",
+            "Documento fiscal alterado após a revisão. Revise os dados atuais.",
+            f"{reverse('document-review', args=[row.pk])}?ciclo={cycle.pk}",
+        )
+        for row in stale
+    ]
+
+
 def completion_items(cycle: ServiceCycle) -> list[CompletionItem]:
     """Return every current blocker without exempting unrelated completion actions."""
     from apps.cycles.services.cycle import COMPLETION_GUARDS  # noqa: PLC0415
@@ -215,6 +243,7 @@ def completion_items(cycle: ServiceCycle) -> list[CompletionItem]:
             ],
         ).order_by("pk")
     )
+    items.extend(_late_review_gaps(cycle))
     guard = COMPLETION_GUARDS.get("evidence_index")
     if guard is None or not guard(cycle):
         items.append(
