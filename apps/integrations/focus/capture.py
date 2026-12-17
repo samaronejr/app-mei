@@ -568,7 +568,7 @@ def _commit_page(run: SyncRun, page: PreparedPage, guard: TokenGuard) -> SyncRun
         for entry in page.entries:
             prepared = entry.fiscal
             context = prepared.context
-            registration = prepared.register(page.receipt_ref)
+            registration = prepared.register_entry(page.receipt_ref)
             revision = FiscalRevision.objects.get(
                 document=registration.document,
                 source_namespace=context.source_namespace,
@@ -616,6 +616,7 @@ def _commit_page(run: SyncRun, page: PreparedPage, guard: TokenGuard) -> SyncRun
                         "call_id": entry.correction_call_id,
                     },
                 )
+            registration.finish_entry()
         cursor = str(max(int(stream.committed_cursor), page.maximum))
         changed = SyncStream.objects.filter(
             pk=stream.pk, cursor_version=page.cursor_version

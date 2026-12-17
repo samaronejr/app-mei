@@ -49,12 +49,14 @@ from apps.cycles.retention_records import ContentPurgeClaim
 from apps.cycles.scanning import scan_intake, scanner_from_settings
 from apps.integrations.authority import Problem, raise_problem
 from apps.integrations.models import ClientProviderLink, ProviderEnvironment
+from apps.obligations.fiscal_changes import MaterialCut, record_change, snapshot
 from apps.obligations.fiscal_dates import authorization_day
 from apps.obligations.models import (
     AcquisitionOrigin,
     Document,
     FiscalAuthorizationHold,
     FiscalDocument,
+    FiscalEffectiveChange,
     FiscalHoldMember,
     FiscalRevision,
     RevisionArtifact,
@@ -139,6 +141,15 @@ class Registration:
 
     document: FiscalDocument
     outcome: Outcome
+    before: MaterialCut | None = None
+    reporting: UUID | None = None
+
+    def finish_entry(self) -> None:
+        """Record the completed entry before leaving its transaction."""
+        if self.before is None:
+            message = "Registration lacks its locked material cut."
+            raise RuntimeError(message)
+        record_change(self.document, self.before, self.reporting)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +163,12 @@ class PreparedFiscalDocument:
 
     def register(self, receipt_ref: str) -> Registration:
         """Register these prepared bytes inside the caller's page transaction."""
+        result = self.register_entry(receipt_ref)
+        result.finish_entry()
+        return result
+
+    def register_entry(self, receipt_ref: str) -> Registration:
+        """For a capture entry, finish only after its acquisitions and corrections."""
         return _register(
             replace(self.context, receipt_ref=receipt_ref),
             self.original,
@@ -661,6 +678,73 @@ def compatible_replay(
     return offered.usable and stored.usable and offered.day == stored.day
 
 
+def _reports_on_staff_head(fiscal: FiscalDocument, revision: FiscalRevision) -> bool:
+    """Match a separate provider snapshot to the retained confirmed staff XML."""
+    head = fiscal.current_revision
+    return (
+        head is not None
+        and head.source_namespace != revision.source_namespace
+        and fiscal.current_origin == "importacao_equipe"
+        and not fiscal.summary_only
+        and fiscal.role_verification == "confirmed"
+        and head.fiscal_state == "autorizada"
+        and revision.provenance.get("source") == "captura"
+        and revision.provenance.get("status_basis") == "provider_snapshot"
+    )
+
+
+def _terminal_fence(fiscal: FiscalDocument) -> str | None:
+    """Resolve the governing state independently of the incoming report."""
+    head = fiscal.current_revision
+    if head is None:
+        return None
+    if head.fiscal_state in TERMINAL_STATES:
+        return head.fiscal_state
+    effective = fiscal.fiscal_state
+    if effective != head.fiscal_state and effective in (*TERMINAL_STATES, "denegada"):
+        return effective
+    if effective != "incerta":
+        return None
+
+    # Incidents and artifacts do not release a terminal report. A head move does.
+    change = (
+        FiscalEffectiveChange.objects.filter(
+            tenant_id=fiscal.tenant_id,
+            client_id=fiscal.client_id,
+            document=fiscal,
+            cause__in=("head", "terminal"),
+        )
+        .select_related("revision")
+        .order_by("-sequence")
+        .first()
+    )
+    if (
+        change is not None
+        and change.cause == "terminal"
+        and change.revision is not None
+        and change.revision.fiscal_state in TERMINAL_STATES
+        and _reports_on_staff_head(fiscal, change.revision)
+    ):
+        return change.revision.fiscal_state
+    return None
+
+
+def _apply_terminal_report(fiscal: FiscalDocument, revision: FiscalRevision) -> bool:
+    """Apply a separate provider report without replacing confirmed staff XML."""
+    state = revision.fiscal_state
+    if not (
+        _reports_on_staff_head(fiscal, revision)
+        and state in (*TERMINAL_STATES, "denegada")
+        and fiscal.fiscal_state in ("autorizada", state)
+    ):
+        return False
+    if fiscal.fiscal_state != state:
+        fiscal.fiscal_state = state
+        fiscal.version += 1
+        fiscal.save(update_fields=["fiscal_state", "version"])
+    return True
+
+
 def _register(
     context: FiscalSource,
     original: Document,
@@ -697,6 +781,7 @@ def _register(
         .select_related("current_revision")
         .get(pk=fiscal.pk)
     )
+    before = snapshot(fiscal)
     role = (
         "unconfirmed"
         if extraction.summary_only or extraction.note
@@ -707,7 +792,9 @@ def _register(
         )
     )
     _classify(original, intake, extraction, role)
+    divergent = False
     if role == "divergent":
+        divergent = True
         raise_problem(
             client,
             Problem("documento_fiscal_divergente", fiscal.pk, timezone.localdate()),
@@ -719,11 +806,11 @@ def _register(
     ).first()
     if revision is not None and revision.semantic_digest != digest:
         _incident(fiscal, client, original)
-        return Registration(fiscal, Outcome.CONFLICT)
+        return Registration(fiscal, Outcome.CONFLICT, before)
     settled = _settle(context, fiscal, revision, original, provenance)
     replayed = revision is not None
     if settled is not None:
-        return settled
+        return replace(settled, before=before)
     if revision is None:
         revision = FiscalRevision.objects.create(
             tenant_id=context.tenant_id,
@@ -758,20 +845,17 @@ def _register(
             document=fiscal, source_namespace=context.source_namespace
         ).values_list("provider_version", flat=True)
     )
-    if int(context.provider_version) < newest_source_version or (
-        # A replayed revision is linked, never re-promoted over a later head.
-        replayed and fiscal.current_revision_id != revision.pk
-    ):
-        return Registration(fiscal, Outcome.ACCEPTED)
-    if fiscal.current_revision is not None and (
-        fiscal.current_revision.fiscal_state in TERMINAL_STATES
-        and state != fiscal.current_revision.fiscal_state
-    ):
+    accepted = Registration(fiscal, Outcome.ACCEPTED, before, revision.pk)
+    # Replays can add retained bytes but never move the head or reapply a state.
+    if replayed or int(context.provider_version) < newest_source_version:
+        return accepted
+    fence = _terminal_fence(fiscal)
+    if fence is not None and state != fence:
         _incident(fiscal, client, original)
         # Linked to its own revision above; only the head move is refused.
-        return Registration(fiscal, Outcome.ACCEPTED)
-    if fiscal.current_revision_id == revision.pk:
-        return Registration(fiscal, Outcome.ACCEPTED)
+        return accepted
+    if not divergent and _apply_terminal_report(fiscal, revision):
+        return accepted
     counterpart = ROLE_COUNTERPART[context.client_role]
     for name, value in projection.items():
         setattr(fiscal, name, value)
@@ -792,7 +876,7 @@ def _register(
     )
     for observer in HEAD_OBSERVERS.values():
         observer(fiscal)
-    return Registration(fiscal, Outcome.ACCEPTED)
+    return accepted
 
 
 def prepare_fiscal_document(

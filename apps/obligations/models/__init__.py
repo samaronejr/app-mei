@@ -22,6 +22,7 @@ from apps.obligations.models.federal import (
 from apps.obligations.models.fiscal import (
     FiscalAuthorizationHold,
     FiscalDocument,
+    FiscalEffectiveChange,
     FiscalHoldMember,
     FiscalRevision,
     RevisionArtifact,
@@ -58,6 +59,7 @@ __all__ = [
     "FederalPaymentType",
     "FiscalAuthorizationHold",
     "FiscalDocument",
+    "FiscalEffectiveChange",
     "FiscalHoldMember",
     "FiscalParameter",
     "FiscalReportState",

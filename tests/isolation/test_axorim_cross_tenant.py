@@ -158,6 +158,7 @@ def test_the_enumeration_covers_every_axorim_model_and_nothing_else() -> None:
         "obligations.RevisionArtifact",
         "obligations.FiscalAuthorizationHold",
         "obligations.FiscalHoldMember",
+        "obligations.FiscalEffectiveChange",
         # AXR1-023's support-grant ledger.
         "tenants.SupportGrant",
         "authz.UserCapabilityGrant",
@@ -657,6 +658,8 @@ class _ParentProbe:
         born with the cross-tenant parent.
         """
         overrides: dict[str, object] = {column: beta_parent.pk}
+        if model._meta.db_table == "obligations_fiscaleffectivechange":
+            overrides["sequence"] = 2
         if model._meta.db_table == "cycles_evidencerequest":
             overrides["kind"] = "comprovante"
         if model._meta.db_table == "integrations_authorityrecord":

@@ -100,6 +100,7 @@ SWEEP_LABELS: Final = frozenset(
         # test_fiscal_documents.py and tests/integrations/test_capture_sync.py.
         "obligations.FiscalAuthorizationHold",
         "obligations.FiscalHoldMember",
+        "obligations.FiscalEffectiveChange",
         "tenants.AccountExport",
         "tenants.AccountExportAttempt",
         "tenants.BillingAccount",
