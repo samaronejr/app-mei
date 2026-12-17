@@ -5208,7 +5208,11 @@ def _conflict_continues(
         assert [queued[:3] for queued in done.queued] == [retry]
         if comparator in {"request_digest", "operation"}:
             _exhaust(world, rec, report, done.queued)
+        else:
+            _redelivered(world, rec, done.queued)
     _foreign_intent_stays(world, rec, report, step, (row, None, pair, planned))
+    if comparator == "request_digest":
+        _evidence_cuts(world, rec, report, step, row)
 
 
 def _authority_lost(world: ReportWorld, patch: pytest.MonkeyPatch, cause: str) -> str:
@@ -5728,6 +5732,12 @@ def _r1_subcuts(world: ReportWorld, monkeypatch: pytest.MonkeyPatch) -> None:
         lambda patch: _absence_excludes(world, patch),
         lambda patch: _stale_protocol(world, patch),
         lambda patch: _valid_inserts(world, patch),
+        lambda patch: _legacy_report(world, patch),
+        lambda patch: _preclaim(world, patch, "final"),
+        lambda patch: _preclaim(world, patch, "step"),
+        lambda patch: _preclaim(world, patch, "paid"),
+        lambda patch: _preclaim(world, patch, "identity"),
+        lambda patch: _reserve_exits(world, patch),
     ]
     for cut in cuts:
         with monkeypatch.context() as patch:
@@ -5770,3 +5780,559 @@ def _foreign_intent_stays(
         planned.reply_wait_ms,
     )
     assert rec.trace[-1].target == row.pk
+
+
+# E-3b1R W2 (review v2 :638-661), additive to W1: the reserve invocation's cleanup
+# and isolation, the existing-key preclaim, the planning evidence and one redelivery.
+EXITS: Final = ("success", "existing", "denial", "error", "interruption", "busy")
+SEEDS: Final = (
+    "exact",
+    "no-bound",
+    "no-required",
+    "bad-key",
+    "bad-intent",
+    "two-slots",
+    "wrong-slot",
+)
+
+
+def _limit(value: str | None = None) -> str:
+    """This backend's lock_timeout, set first when a session value is given."""
+    with connection.cursor() as cursor:
+        if value is not None:
+            cursor.execute("SELECT set_config('lock_timeout', %s, false)", [value])
+        cursor.execute("SHOW lock_timeout")
+        return str(cursor.fetchone()[0])
+
+
+def _guards(
+    seen: list[tuple[int, str, tuple[object, ...]]], report: UUID | None = None
+) -> int:
+    """How many guard statements ran: the report's NOWAIT fence, of one or any."""
+    table = f'"{FiscalSituationReport._meta.db_table}"'
+    return sum(
+        sql.endswith(f"OF {table} NOWAIT")
+        and (report is None or report.hex in {str(b).replace("-", "") for b in binds})
+        for _, sql, binds in seen
+    )
+
+
+def _twin(row: ProviderCall, request: CallRequest, *, raw: bool) -> str:
+    """Insert, and always undo, one more row of exactly the planned identity."""
+    with tenant_context(row.tenant_id):
+        twin = ProviderCall.objects.get(pk=row.pk)
+    twin.pk, twin.request_key = uuid4(), request.request_key
+    twin.request_digest = request.request_digest
+    twin.business_effect_key = request.business_effect_key
+    result = "refused"
+    with suppress(Exception), tenant_context(row.tenant_id):
+        twin.save_base(raw=raw, force_insert=True)
+        result = "inserted"
+        raise LookupError  # undone: the twin was never a reservation
+    return result
+
+
+@contextmanager
+def _held_report(report: FiscalSituationReport) -> Iterator[None]:
+    gate = Gate("report-holder", pause=True)
+
+    def hold() -> None:
+        with tenant_context(report.tenant_id):
+            rows = FiscalSituationReport.objects.select_for_update(no_key=True)
+            rows.get(pk=report.pk)
+            gate.hit("held")
+
+    holder = Session("report-holder", hold)
+    holder.start()
+    try:
+        assert gate.reached.wait(E3B1R_WAIT), holder.outcome
+        yield
+    finally:
+        gate.go.set()
+        holder.join(30)
+        assert (holder.is_alive(), holder.outcome) == (False, RETURNED)
+
+
+def _in_scope(
+    world: ReportWorld,
+    trace: _Trace,
+    planned: CallRequest,
+    nested: tuple[UUID, Any],
+) -> tuple[int, int]:
+    """Inside the active invocation, before its insert: an unrelated save, a raw
+    fixture and a copied context meet no guard, and a nested invocation spends
+    its own capability, leaving the outer one for the outer insert."""
+    from contextvars import copy_context  # noqa: PLC0415 - additive below W1
+
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    key, mark = _sha("e3b1r-in-scope"), len(trace.seen)
+    decoy = call_protocol.reserve(
+        tenant, world.link.pk, CallRequest("SP-SIT-P", key, key, key)
+    )
+    raw = _twin(decoy, planned, raw=True)
+    copy_context().run(_twin, decoy, planned, raw=False)
+    quiet = (_guards(trace.seen[mark:]), decoy.state, raw)
+    assert quiet == (0, CallState.RESERVED, "inserted")
+    mark = len(trace.seen)
+    mod._run(tenant, *nested)
+    return _guards(trace.seen[mark:], nested[0]), _guards(trace.seen[mark:])
+
+
+class _Reserving:
+    """S's own reserve, watched on this backend: its ceiling at every entry and,
+    when armed, one in-scope probe first or one fault raised in its place."""
+
+    def __init__(self, world: ReportWorld, patch: pytest.MonkeyPatch) -> None:
+        mod = sitfis_support.sitfis()
+        self.world, self.trace = world, _Trace("MainThread")
+        self.entered: list[str] = []
+        self.faults: list[BaseException] = []
+        self.scoped: list[CallRequest] = []
+        self.seen: list[tuple[object, ...]] = []
+        self.nested: tuple[UUID, Any] = (uuid4(), None)
+        reserve = mod.reserve
+
+        def reserved(*args: Any) -> ProviderCall:  # noqa: ANN401
+            self.entered.append(_limit())
+            if self.scoped:
+                planned = self.scoped.pop()
+                self.seen.append(_in_scope(world, self.trace, planned, self.nested))
+            if self.faults:
+                raise self.faults.pop()
+            row: ProviderCall = reserve(*args)
+            return row
+
+        patch.setattr(mod, "reserve", reserved)
+
+    def arm(self, exit_: str, request: CallRequest) -> None:
+        """Script what this exit needs before its invocation runs."""
+        world = self.world
+        if exit_ == "existing":
+            call_protocol.reserve(world.tenant_id, world.link.pk, request)
+        if exit_ == "success":
+            self.scoped.append(request)
+            world.script(sitfis_support.protocol_reply())
+        if exit_ in {"success", "existing"}:
+            world.script(sitfis_support.protocol_reply())
+        if exit_ == "error":
+            self.faults.append(RuntimeError(exit_))
+        if exit_ == "interruption":
+            self.faults.append(SystemExit())
+
+    def run(
+        self,
+        exit_: str,
+        report: FiscalSituationReport,
+        step: Any,  # noqa: ANN401 - sitfis' private step
+    ) -> tuple[str, str, list[tuple[int, str, tuple[object, ...]]]]:
+        """Run the invocation to its exit: this backend's limit before and after."""
+        mod, strict = sitfis_support.sitfis(), exit_ == "busy"
+        original, start = _limit(), len(self.trace.seen)
+        try:
+            prior = _limit("1500ms") if strict else original
+            with (
+                override_settings(SERPRO_PAUSED=exit_ == "denial"),
+                _held_report(report) if strict else nullcontext(),
+                connection.execute_wrapper(self.trace),
+                suppress(Exception, SystemExit),
+            ):
+                mod._run(self.world.tenant_id, report.pk, step)
+            return prior, _limit(), self.trace.seen[start:]
+        finally:
+            _limit(original)
+
+
+def _exit_completes(
+    world: ReportWorld,
+    report: FiscalSituationReport,
+    exit_: str,
+    before: dict[str, object],
+) -> None:
+    """A fault, an interruption or a busy report is never an absence ending, and
+    the later lawful delivery starts clean on the same worker."""
+    if exit_ in {"error", "interruption", "busy"}:
+        assert _ending(world, report) == before, exit_
+        world.script(sitfis_support.protocol_reply())
+    if exit_ != "denial":
+        assert world.advance(report).state == "aguardando", exit_
+        world.clock.advance(seconds=30)
+        world.script(sitfis_support.report_reply())
+    ended = "falha" if exit_ == "denial" else "emitido"
+    assert world.advance(report).state == ended, exit_
+
+
+def _reserve_exits(world: ReportWorld, patch: pytest.MonkeyPatch) -> None:
+    """M025, M104, M106-M108, M110, M112-M125 (the conflict exit is D1's).
+
+    However the reserve invocation ends, this backend's own lock_timeout is back
+    and a stricter one was never raised; the next unrelated save, a raw fixture
+    and a plain twin of the planned identity then meet no guard.
+    """
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    watch = _Reserving(world, patch)
+    second: Any = _second_client
+    other = second(world)
+    sitfis_support._declare_sitfis(replace(world.termo, client=other))
+    with tenant_context(tenant):
+        inner = mod.request_situation_report(other)
+    watch.nested = (inner.pk, mod._decide(tenant, inner.pk))
+    for exit_ in EXITS:
+        report = world.request()
+        step = mod._decide(tenant, report.pk)
+        request, key = order._request(step), _sha(f"e3b1r-exit-{exit_}")
+        before, sent = _ending(world, report), len(world.gateway.requests)
+        watch.arm(exit_, request)
+        prior, restored, ran = watch.run(exit_, report, step)
+        mark = len(watch.trace.seen)
+        with connection.execute_wrapper(watch.trace):
+            decoy = call_protocol.reserve(
+                tenant, world.link.pk, CallRequest("SP-SIT-P", key, key, key)
+            )
+            twins = (_twin(decoy, request, raw=True), _twin(decoy, request, raw=False))
+        with tenant_context(tenant):
+            booked = ProviderCall.objects.filter(request_key=step.key).count()
+        # Restored on this backend; nothing after the exit meets the guard.
+        after = (restored, _guards(watch.trace.seen[mark:]), decoy.state)
+        assert after == (prior, 0, CallState.RESERVED), exit_
+        assert twins == (("refused" if booked else "inserted"),) * 2, exit_
+        if exit_ == "success":
+            watch.seen.append((_guards(ran, report.pk), _guards(ran)))
+        sends = len(world.gateway.requests) - sent
+        watch.seen.append((exit_, watch.entered[-1], booked, sends))
+        _exit_completes(world, report, exit_, before)
+    # The ceiling at each entry, one fence per lawful insert, and each booking.
+    assert watch.seen == [
+        (1, 1),
+        (1, 2),
+        ("success", "2s", 1, 2),
+        ("existing", "2s", 1, 1),
+        *((exit_, "2s", 0, 0) for exit_ in EXITS[2:5]),
+        ("busy", "1500ms", 0, 0),
+    ]
+
+
+def _set_digest(call: ProviderCall, value: str) -> None:
+    with tenant_context(call.tenant_id):
+        rows = ProviderCall.objects.filter(pk=call.pk)
+        assert rows.update(request_digest=value) == 1
+
+
+def _preclaim_cut(
+    world: ReportWorld,
+    cut: str,
+    report: FiscalSituationReport,
+    step: Any,  # noqa: ANN401 - sitfis' private step
+    call: ProviderCall,
+) -> None:
+    """What another worker commits between the existing return and the claim.
+
+    `final` is its access-loss ending, `step` its 204 applied, `paid` its paid
+    PDF finalized without the keeper. `identity` is a disclosed rewrite of the
+    row's digest: no real flow produces that row.
+    """
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    if cut == "identity":
+        _set_digest(call, _sha("e3b1r-outra-identidade"))
+        return
+    if cut == "final":
+        with tenant_context(tenant):
+            links = ClientProviderLink.objects.filter(pk=world.link.pk)
+            assert links.update(status=LinkStatus.REVOGADA) == 1
+        assert mod._decide(tenant, report.pk) is None
+        with tenant_context(tenant):
+            assert links.update(status=LinkStatus.ATIVA) == 1
+        return
+    ticket = call_protocol.claim(tenant, call.pk)
+    assert ticket is not None
+    if cut == "step":
+        world.script(sitfis_support.processing_204())
+        assert _owner_performs(world, report, step, ticket) == CallState.SUCCESS
+        assert mod._decide(tenant, report.pk) is None
+        return
+    world.script(sitfis_support.report_reply())
+    inner = mod.SerproAdapter(mod._transport(step.environment), step.parties, step.data)
+    adapter = mod.SitfisAdapter(inner, tenant, report.pk)
+    assert call_protocol.perform(ticket, adapter).state == CallState.SUCCESS
+
+
+def _preclaim(world: ReportWorld, patch: pytest.MonkeyPatch, cut: str) -> None:
+    """M126-M129: an existing return is decided afresh before any claim."""
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    rec, report, step, call = _reserved(world, patch)
+    reserve, after = mod.reserve, list[Any]()
+
+    def existing(*args: Any) -> ProviderCall:  # noqa: ANN401
+        row: ProviderCall = reserve(*args)
+        if not after:
+            after.append(None)
+            _preclaim_cut(world, cut, report, step, call)
+            after[:] = [len(rec.trace), _kept(tenant, call.pk)]
+            after.append(len(world.gateway.requests))
+        return row
+
+    patch.setattr(mod, "reserve", existing)
+    with suppress(Exception):
+        mod._run(tenant, report.pk, step)
+    mark, kept, sends = after
+    claims = [snap.label for snap in rec.trace[mark:] if snap.kind == "claim-entry"]
+    # The slot and the owner are as the cut left them, and nothing was sent.
+    assert (_kept(tenant, call.pk), len(world.gateway.requests)) == (kept, sends), cut
+    if cut == "identity":
+        _set_digest(call, call.request_digest)
+    if cut == "step":
+        world.clock.advance(seconds=5)
+    if cut in {"step", "identity"}:
+        world.script(sitfis_support.report_reply())
+    ended = "falha" if cut == "final" else "emitido"
+    assert world.advance(report).state == ended, cut
+    # No claim was even entered on the stale, paid or foreign return.
+    assert claims == [], cut
+
+
+def _legacy_report(world: ReportWorld, patch: pytest.MonkeyPatch) -> None:
+    """M133, M134: an untouched pre-upgrade report has no planning event.
+
+    Its own reserved rows still progress, and its paid private original, already
+    there when the delivery runs, is adopted once; nothing is backfilled.
+    """
+    mod, tenant, client = sitfis_support.sitfis(), world.tenant_id, world.termo.client
+    report = world.request()
+    keys = mod._call_keys(report)
+    rec = Recorder(patch, tenant, lambda: keys[1], lambda: _keyed(*keys))
+    args = (str(tenant), str(report.pk))
+
+    def deliver() -> str:
+        return sitfis_tasks._advance(*args)
+
+    with tenant_context(tenant):
+        parties = mod.termo_parties(world.link.connection_id, client.cnpj)
+    rows = []
+    for operation, key in (("SP-SIT-P", keys[0]), ("SP-SIT-R", keys[1])):
+        protocol = world.reload(report).protocol
+        data = {"protocoloRelatorio": protocol} if protocol else None
+        body = mod.build_request(operation, parties, data, environment="fake").body
+        request = CallRequest(operation, key, hashlib.sha256(body).hexdigest(), key)
+        # Reserved as the pre-upgrade worker did: S planned nothing, so no event.
+        rows.append(call_protocol.reserve(tenant, world.link.pk, request))
+        if operation == "SP-SIT-P":
+            world.script(sitfis_support.protocol_reply())
+            assert rec.run("protocol", deliver) == "aguardando"
+            world.clock.advance(seconds=30)
+    world.script(sitfis_support.report_reply())
+    with patch.context() as cut:
+        _die_finalizing(cut, firm=False, restored=True)
+        assert isinstance(rec.run("private commit", deliver), SystemExit)
+    assert rec.run("replay", _replay) == 1
+    original = world.reload(report)
+    assert (original.state, original.reply_call) == ("emitindo", str(rows[1].pk))
+    assert rec.run("adopt", deliver) == "emitido"
+    adopted = _pdf_rows(world)
+    assert rec.run("repeat", deliver) == "emitido"
+    with tenant_context(tenant):
+        calls = ProviderCall.objects.filter(request_key__in=keys).order_by("created_at")
+        made = list(calls.values_list("pk", "state", "attempts"))
+    assert made == [(row.pk, CallState.SUCCESS, 1) for row in rows]
+    paid = ("situacao_fiscal", str(rows[1].pk), "encontrado")
+    assert (_receipt_of(report), _pdf_rows(world)) == (paid, adopted)
+    assert (len(world.sent("/Apoiar")), len(world.sent("/Emitir"))) == (1, 1)
+    assert _events(world, report) == []
+
+
+def _redelivered(world: ReportWorld, rec: Recorder, queued: Any) -> None:  # noqa: ANN401
+    """M066, M070: the one captured retry is really delivered; it meets the same
+    conflict again and sends nothing."""
+    [(name, args, kwargs, eta, _)] = queued
+    task = sitfis_tasks.advance_situation_report_task
+    world.clock.current = eta
+    again = rec.run("redelivery", lambda: task(*args, **kwargs))
+    assert (name, type(again).__name__) == (task.name, "IntentConflictError"), again
+    assert world.sent("/Emitir") == []
+
+
+def _client_report(
+    world: ReportWorld, index: int
+) -> tuple[Any, ClientProviderLink, FiscalSituationReport]:
+    """One more admitted client of the same firm, with its own requested report."""
+    from apps.clients.models import ClientCompany  # noqa: PLC0415 - additive below W1
+    from apps.fiscal.validators import cnpj_check_digits  # noqa: PLC0415
+
+    termo, base = world.termo, f"{45_000_000 + index:08d}0001"
+    with tenant_context(world.tenant_id):
+        client = ClientCompany.objects.create(
+            tenant=termo.tenant,
+            legal_name=f"E3B1R {index}",
+            cnpj=base + cnpj_check_digits(base),
+            is_mei=True,
+        )
+        link = ClientProviderLink.objects.create(
+            tenant=termo.tenant,
+            client=client,
+            connection_id=termo.connection.pk,
+            provider_company_ref=f"synthetic-e3b1r-{index}",
+            status="ativa",
+        )
+    sitfis_support._declare_sitfis(replace(termo, client=client))
+    with tenant_context(world.tenant_id):
+        report = sitfis_support.sitfis().request_situation_report(client)
+    return client, link, report
+
+
+def _protocol_request(
+    world: ReportWorld, cnpj: str, link: ClientProviderLink, key: str
+) -> tuple[Any, CallRequest]:
+    """The real protocol request of one report: its parties and its wire digest."""
+    mod = sitfis_support.sitfis()
+    with tenant_context(world.tenant_id):
+        parties = mod.termo_parties(link.connection_id, cnpj)
+    body = mod.build_request("SP-SIT-P", parties, None, environment="fake").body
+    digest = hashlib.sha256(body).hexdigest()
+    return parties, CallRequest("SP-SIT-P", key, digest, key)
+
+
+def _seeded(world: ReportWorld, index: int, seed: str) -> None:
+    """M135-M140: planning evidence is used only when it is exactly one pair.
+
+    The events are seeded before any plan, by insert alone (the table is
+    append-only and nothing is rewritten). Only the exact pair lets the plan
+    through, on those rows; each other state fails closed before the reserve.
+    """
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    client, link, report = _client_report(world, index)
+    key = mod._call_keys(report)[0]
+    _, request = _protocol_request(world, client.cnpj, link, key)
+    bound = {
+        "v": "one",
+        "key_ref": _letters("sitfis-key-v1", tenant, report.pk, key),
+        "intent_ref": _letters(
+            "sitfis-intent-v1",
+            *(tenant, client.pk, report.pk, key, "SP-SIT-P", "v2"),
+            *(link.pk, request.request_digest, key),
+        ),
+    }
+    for name in ("key", "intent"):
+        if seed == f"bad-{name}":
+            bound[f"{name}_ref"] = bound[f"{name}_ref"][:-1] + "z"
+    slot = {"v": "one", "slot": "emission_a" if seed == "wrong-slot" else "protocol"}
+    rows = [(INTENT_BOUND, bound)] * (seed != "no-bound")
+    rows += [(INTENT_REQUIRED, slot)] * (
+        (seed != "no-required") + (seed == "two-slots")
+    )
+    with tenant_context(tenant):
+        for action, metadata in rows:
+            Event.objects.create(
+                tenant_id=tenant,
+                actor=None,
+                action=action,
+                object_type="FiscalSituationReport",
+                object_id=str(report.pk),
+                metadata=metadata,
+            )
+    seeded, sent = _events(world, report), len(world.sent("/Apoiar"))
+    if seed == "exact":
+        world.script(sitfis_support.protocol_reply())
+    with suppress(Exception):
+        mod.advance_situation_report(tenant, report.pk)
+    with tenant_context(tenant):
+        calls = ProviderCall.objects.filter(client_id=client.pk).count()
+        slots = ProviderReservation.objects.filter(client_id=client.pk).count()
+    made = (calls, slots, len(world.sent("/Apoiar")) - sent)
+    assert made == ((1, 1, 1) if seed == "exact" else (0, 0, 0)), seed
+    assert _events(world, report) == seeded, seed
+
+
+def _conflict_exit(
+    world: ReportWorld,
+    report: FiscalSituationReport,
+    step: Any,  # noqa: ANN401 - sitfis' private step
+    row: ProviderCall,
+) -> None:
+    """M118, M119: the conflict exit gives a stricter limit back too, and leaves
+    no capability behind for a twin of the planned identity."""
+    mod, trace = sitfis_support.sitfis(), _Trace("MainThread")
+    original, request = _limit(), order._request(step)
+    try:
+        prior = _limit("1500ms")
+        with suppress(Exception):
+            mod._run(world.tenant_id, report.pk, step)
+        restored = _limit()
+    finally:
+        _limit(original)
+    with connection.execute_wrapper(trace):
+        twins = (_twin(row, request, raw=True), _twin(row, request, raw=False))
+    assert (restored, _guards(trace.seen), twins) == (prior, 0, ("refused",) * 2)
+
+
+def _preassociated(
+    world: ReportWorld, rec: Recorder, report: FiscalSituationReport, row: ProviderCall
+) -> None:
+    """M155: a disclosed historical association of this report to the foreign
+    paid PDF (a direct rewrite; S no longer writes it) is never adopted."""
+    tenant, task = world.tenant_id, sitfis_tasks.advance_situation_report_task
+    with tenant_context(tenant):
+        [doc] = Document.objects.filter(acquisition_receipt_ref=str(row.pk))
+        reports = FiscalSituationReport.objects.filter(pk=report.pk)
+        assert reports.update(document=doc, reply_call=str(row.pk)) == 1
+    sends = len(world.gateway.requests)
+    rec.run("historical", lambda: task(str(tenant), str(report.pk)))
+    current = world.reload(report)
+    blank = ("situacao_fiscal", "", "incerto")
+    assert (current.state, _receipt_of(current)) == ("emitindo", blank)
+    assert len(world.gateway.requests) == sends
+
+
+def _journal_only(world: ReportWorld, index: int) -> None:
+    """M141: a call the restore rebuilt from the journal alone seeds nothing.
+
+    The call was sent with the bare SERPRO adapter, so its reply never reached
+    the report. The inherited restore fixture then drops every call row and the
+    real replay rebuilds this one below the advanced epoch: no event, no
+    association. It is neither legacy evidence nor a reason to end the report.
+    """
+    from tests.integrations.test_provider_restore import (  # noqa: PLC0415
+        restore_before_call,
+    )
+
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    client, link, report = _client_report(world, index)
+    key = mod._call_keys(report)[0]
+    parties, request = _protocol_request(world, client.cnpj, link, key)
+    row = call_protocol.reserve(tenant, link.pk, request)
+    ticket = call_protocol.claim(tenant, row.pk)
+    assert ticket is not None
+    world.script(sitfis_support.protocol_reply())
+    bare = mod.SerproAdapter(mod._transport("fake"), parties, None)
+    assert call_protocol.perform(ticket, bare).state == CallState.SUCCESS
+    restore_before_call()
+    assert _replay() >= 1
+    with tenant_context(tenant):
+        rebuilt = ProviderCall.objects.get(pk=row.pk)
+        assert rebuilt.execution_epoch < mod.current_epoch()
+    sends = len(world.gateway.requests)
+    with suppress(Exception):
+        mod.advance_situation_report(tenant, report.pk)
+    current = world.reload(report)
+    with tenant_context(tenant):
+        kept = ProviderCall.objects.get(pk=row.pk)
+    untouched = (current.state, current.protocol, current.reply_call)
+    assert untouched == ("solicitado", "", "")
+    assert _receipt_of(current) == ("situacao_fiscal", "", "incerto")
+    assert (_stored(kept), _events(world, report)) == (_stored(rebuilt), [])
+    assert len(world.gateway.requests) == sends
+
+
+def _evidence_cuts(
+    world: ReportWorld,
+    rec: Recorder,
+    report: FiscalSituationReport,
+    step: Any,  # noqa: ANN401 - sitfis' private step
+    row: ProviderCall,
+) -> None:
+    """D1's fresh worlds for the planning evidence, after its own conflict exit.
+
+    The journal-only cut is last: its restore fixture drops every call row.
+    """
+    _conflict_exit(world, report, step, row)
+    for index, seed in enumerate(SEEDS):
+        _seeded(world, index, seed)
+    _preassociated(world, rec, report, row)
+    _journal_only(world, len(SEEDS))
