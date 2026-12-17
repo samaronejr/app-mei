@@ -5738,6 +5738,8 @@ def _r1_subcuts(world: ReportWorld, monkeypatch: pytest.MonkeyPatch) -> None:
         lambda patch: _preclaim(world, patch, "paid"),
         lambda patch: _preclaim(world, patch, "identity"),
         lambda patch: _reserve_exits(world, patch),
+        lambda patch: _restored_before(world, patch),
+        lambda _patch: _mixed_slots(world),
     ]
     for cut in cuts:
         with monkeypatch.context() as patch:
@@ -6336,3 +6338,86 @@ def _evidence_cuts(
         _seeded(world, index, seed)
     _preassociated(world, rec, report, row)
     _journal_only(world, len(SEEDS))
+
+
+# E-3b1R W3 (review v2 :663-695), additive to W2: the limit is back before the
+# claim and the handler run, and a report may mix a legacy slot with a planned one.
+def _restored_before(world: ReportWorld, patch: pytest.MonkeyPatch) -> None:
+    """M114-M117: the reserve invocation's own exit restores this backend's limit.
+
+    The ceiling is in force at S's reserve; at the entry of S's claim (existing
+    key) and of the refusal handler (denial) the limit is the one from before.
+    """
+    mod, tenant = sitfis_support.sitfis(), world.tenant_id
+    seen: list[tuple[str, str, int]] = []
+
+    def watch(name: str) -> None:
+        real = getattr(mod, name)
+
+        def entered(*args: Any) -> Any:  # noqa: ANN401
+            seen.append((name, _limit(), connection.connection.info.backend_pid))
+            return real(*args)
+
+        patch.setattr(mod, name, entered)
+
+    for name in ("reserve", "claim", "_refused"):
+        watch(name)
+    prior, pid = _limit(), connection.connection.info.backend_pid
+    for exit_ in ("existing", "denial"):
+        report = world.request()
+        step = mod._decide(tenant, report.pk)
+        if exit_ == "existing":
+            call_protocol.reserve(tenant, world.link.pk, order._request(step))
+            world.script(sitfis_support.protocol_reply())
+        mark = len(seen)
+        with override_settings(SERPRO_PAUSED=exit_ == "denial"):
+            mod._run(tenant, report.pk, step)
+        after = "claim" if exit_ == "existing" else "_refused"
+        # Same backend: the ceiling inside the reserve, the prior limit after it.
+        assert prior != "2s"
+        assert seen[mark:] == [("reserve", "2s", pid), (after, prior, pid)], exit_
+        if exit_ == "existing":
+            assert world.advance(report).state == "aguardando"
+            world.clock.advance(seconds=30)
+            world.script(sitfis_support.report_reply())
+        ended = "falha" if exit_ == "denial" else "emitido"
+        assert world.advance(report).state == ended, exit_
+
+
+def _mixed_slots(world: ReportWorld) -> None:
+    """M133: a report in flight at the upgrade mixes a legacy and a planned slot.
+
+    Its protocol was reserved outside S and completes with no pair; S then plans
+    the emission. The events are exactly the emission's pair, the protocol slot is
+    never backfilled, and the report is emitted with one send per operation.
+    """
+    mod, tenant, client = sitfis_support.sitfis(), world.tenant_id, world.termo.client
+    report = world.request()
+    keys = mod._call_keys(report)
+    _, request = _protocol_request(world, client.cnpj, world.link, keys[0])
+    legacy = call_protocol.reserve(tenant, world.link.pk, request)
+    world.script(sitfis_support.protocol_reply())
+    assert world.advance(report).state == "aguardando"
+    unplanned = _events(world, report)
+    world.clock.advance(seconds=30)
+    step = mod._decide(tenant, report.pk)
+    assert (step.operation, step.key) == ("SP-SIT-R", keys[1])
+    planned = [event[:3] for event in _events(world, report)]
+    world.script(sitfis_support.report_reply())
+    assert world.advance(report).state == "emitido"
+    with tenant_context(tenant):
+        calls = ProviderCall.objects.filter(request_key__in=keys).order_by("created_at")
+        made = list(calls.values_list("request_key", "state", "attempts"))
+    assert made == [(key, CallState.SUCCESS, 1) for key in keys[:2]]
+    assert world.calls("SP-SIT-P")[-1].pk == legacy.pk
+    assert (len(world.sent("/Apoiar")), len(world.sent("/Emitir"))) == (1, 1)
+    protocol = _letters("sitfis-key-v1", tenant, report.pk, keys[0])
+    emission = [
+        event
+        for event in _expected_intent(world, report, step)
+        if protocol not in event[1] and '"slot": "protocol"' not in event[1]
+    ]
+    final = [event[:3] for event in _events(world, report)]
+    # Exactly the emission's pair, from its planning on; no protocol backfill.
+    assert (len(emission), unplanned) == (2, [])
+    assert (planned, final) == (emission, emission)
