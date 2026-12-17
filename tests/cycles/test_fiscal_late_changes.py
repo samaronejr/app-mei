@@ -1786,7 +1786,7 @@ def _approved_boundary(world: CaptureWorld, case: str) -> ActionProposal:
     ],
 )
 def test_fiscal_approval_boundaries(
-    world: CaptureWorld, settings: SettingsWrapper, tmp_path: Path, case: str
+    request: pytest.FixtureRequest, settings: SettingsWrapper, tmp_path: Path, case: str
 ) -> None:
     if case == "guide-unrelated":
         _guide_only(settings, tmp_path)
@@ -1794,24 +1794,24 @@ def test_fiscal_approval_boundaries(
     if case == "legacy-v1":
         _legacy()
         return
-    actor = world.setup.graph.actor
+    world: CaptureWorld = request.getfixturevalue("world")
     if case != "direct-unselected":
         world.ingest(version=3)
     p = _approved_boundary(world, case)
-    request = period(world.setup.cycle)
+    actor, req = world.setup.graph.actor, period(world.setup.cycle)
     with tenant_context(world.tenant_id):
         before = sealed(p)
         if case in {"duplicate-stale", "already-executed"}:
-            assert_pin(p, request)
+            assert_pin(p, req)
         else:
-            assert str(request.pk) not in str(p.input_spec)
+            assert str(req.pk) not in str(p.input_spec)
         prior = cut(FiscalDocument.objects.get())
     stale = case == "duplicate-stale"
     if stale:
         world.ingest(version=3)
     world.ingest(version=2 if stale else 4)
     with tenant_context(world.tenant_id):
-        assert world.setup.reload(request).version == request.version + int(not stale)
+        assert world.setup.reload(req).version == req.version + int(not stale)
         if stale or case == "direct-unselected":
             after = cut(prior.fiscal)
             assert after == prior
