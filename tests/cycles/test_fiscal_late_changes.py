@@ -1828,6 +1828,7 @@ def _legacy_unbound(world: CaptureWorld, request: pytest.FixtureRequest) -> None
     assert "fiscal_binding" not in json.loads(bytes(p.manifest_bytes))["payload"]
     with tenant_context(world.tenant_id):
         before = sealed(p)
+    _stays_executable(world, p, before)
     _drift(world, fiscal)
     _stays_executable(world, p, before)
 
