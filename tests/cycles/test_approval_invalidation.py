@@ -144,6 +144,13 @@ def test_fiscal_invalidation_policy(kind: ActionKind) -> None:
         before.canonical_bytes(), after.canonical_bytes(), context=context
     )
     assert [(r.code, r.impact) for r in reasons] == expected
+    damaged = replace(before, payload={**before.payload, "fiscal_binding": "zz"})
+    refused = compare_manifests(
+        before.canonical_bytes(), damaged.canonical_bytes(), context=context
+    )
+    assert [(r.code, r.impact) for r in refused] == [
+        ("manifest_invalid", Impact.INVALIDATE)
+    ]
 
 
 @pytest.mark.parametrize(("kind", "column"), KINDS)

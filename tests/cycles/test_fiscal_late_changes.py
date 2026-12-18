@@ -21,11 +21,12 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
-from apps.cycles.evidence import PORTAL_SERVABLE_STATES, DocumentIntake
+from apps.cycles.evidence import PORTAL_SERVABLE_STATES, DocumentIntake, RequestState
 from apps.cycles.fiscal_material import snapshot_rows
 from apps.cycles.models import ActionProposal, Approval, CycleEvent, EvidenceIndex
 from apps.cycles.records import Exception as CycleException
 from apps.cycles.services.approvals import DecisionResult, approve, propose, revalidate
+from apps.cycles.services.completion import propose_reopen
 from apps.cycles.services.proposed_transitions import propose_waiver
 from apps.cycles.services.publications import propose_withdrawal
 from apps.cycles.services.review import record_review
@@ -36,6 +37,7 @@ from apps.integrations.sync_models import SyncRun
 from apps.obligations.models import Document, FiscalDocument, FiscalRevision
 from tests.cycles.completion_fixtures import approved_completion
 from tests.cycles.document_fixtures import reviewed
+from tests.cycles.fiscal_review_fixtures import other_cycle
 from tests.cycles.join_guide_fixtures import review_input
 from tests.cycles.manifest_fixtures import FIRST, manifest_example
 from tests.cycles.test_approval_views import assert_pin, post_action, publication_author
@@ -1645,7 +1647,9 @@ def test_bound_period_refuses_changed_input(
         assert_refusal(owner, result, before)
 
 
-def direct(world: CaptureWorld, kind: str) -> tuple[ActionProposal, FiscalDocument]:
+def direct(
+    world: CaptureWorld, kind: str, *, money: bool = False
+) -> tuple[ActionProposal, FiscalDocument]:
     setup = world.setup
     intake, link = reviewed(setup, "nota.xml", nfe())
     ingest(setup, source="upload_cliente", payload=nfe(), version=1)
@@ -1667,10 +1671,14 @@ def direct(world: CaptureWorld, kind: str) -> tuple[ActionProposal, FiscalDocume
         assert intake.state in PORTAL_SERVABLE_STATES
         assert intake.document_id == artifact.document_id == link.document_id
         assert link.review_decision == "aceito"
-    proposal = post_action(world, action_kind=kind, document_links=[str(link.pk)])
+    field = "money" if money else "document_links"
+    choice = f"{link.pk}:valor_total" if money else str(link.pk)
+    proposal = post_action(world, action_kind=kind, **{field: [choice]})
     frozen = json.loads(bytes(proposal.manifest_bytes))
     assert not frozen["evidence"]
     assert [d["document_id"] for d in frozen["documents"]] == [str(link.document_id)]
+    assert bool(proposal.input_spec["document_links"]) != money
+    assert bool(frozen["money"]) == bool(proposal.input_spec["money"]) == money
     with tenant_context(world.tenant_id):
         owner = setup.graph.actor
         result = approve(owner, proposal.pk, expected_version=proposal.version)
@@ -1678,11 +1686,39 @@ def direct(world: CaptureWorld, kind: str) -> tuple[ActionProposal, FiscalDocume
         return result.proposal, fiscal
 
 
-@pytest.mark.parametrize("case", ["email-selected", "publication-selected"])
+def _refuse_recurrence(
+    world: CaptureWorld, first: ActionProposal, fiscal: FiscalDocument
+) -> None:
+    owner, cycle = world.setup.graph.actor, world.setup.cycle
+    root = record_in(world, fiscal, cycle, "aceito")
+    with tenant_context(world.tenant_id):
+        frozen = sealed(first)[0]
+    # Occurrence 2 is a distinct business intent, not a revision of the first.
+    links = first.input_spec["document_links"]
+    again = post_action(world, occurrence=2, document_links=links)
+    with tenant_context(world.tenant_id):
+        again = approve(owner, again.pk, expected_version=again.version).proposal
+        before, material = sealed(again), cut(fiscal).material
+    successor = record_in(world, fiscal, cycle, "rejeitado", root)
+    with tenant_context(world.tenant_id):
+        assert successor.supersedes_id == root.pk
+        assert cut(fiscal).material == material
+        assert sealed(first)[0] == frozen
+        result = revalidate(owner, again.pk, expected_version=again.version)
+        assert_refusal(owner, result, before)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["email-selected", "publication-selected", "money-selected", "decision-recurrence"],
+)
 def test_direct_fiscal_link_refuses_drift(world: CaptureWorld, case: str) -> None:
     kind = "email_notice" if case == "email-selected" else "client_publication"
-    proposal, fiscal = direct(world, kind)
+    proposal, fiscal = direct(world, kind, money=case == "money-selected")
     owner = world.setup.graph.actor
+    if case == "decision-recurrence":
+        _refuse_recurrence(world, proposal, fiscal)
+        return
     with tenant_context(world.tenant_id):
         before = sealed(proposal)
         head = fiscal.current_revision_id
@@ -1740,6 +1776,119 @@ def _legacy() -> None:
     assert ProposalInput.from_data(old).as_data() == old
     with pytest.raises(ValidationError):
         ProposalInput.from_data({**old, "period_summary": "damaged"})
+    email = {**old, "action_kind": "email_notice"}
+    withdrawal = {**old, "reason": "Retirada", "withdraw_publication_id": FIRST}
+    for stored in (email, withdrawal):
+        assert ProposalInput.from_data(stored).as_data() == stored
+        with pytest.raises(ValidationError):
+            ProposalInput.from_data({**stored, "period_summary": True})
+    with pytest.raises(ValidationError):
+        ProposalInput.from_data({**old, "fiscal_version": "v2"})
+
+
+PERIOD = "documentos_fiscais_do_periodo"
+
+
+def _drift(world: CaptureWorld, fiscal: FiscalDocument) -> None:
+    head = fiscal.current_revision_id
+    ingest(world.setup, binding=world.link, version=2, payload=nfe(total="1720.00"))
+    with tenant_context(world.tenant_id):
+        fiscal.refresh_from_db()
+        assert fiscal.current_revision_id != head
+
+
+def _stays_executable(
+    world: CaptureWorld, p: ActionProposal, before: tuple[object, ...]
+) -> None:
+    with tenant_context(world.tenant_id):
+        assert revalidate(world.setup.graph.actor, p.pk).executable
+        assert sealed(p) == before
+        assert not p.invalidation_reasons
+
+
+def _on_demand(world: CaptureWorld, request: pytest.FixtureRequest) -> None:
+    # No ingest: the completion proposal itself must create the private request.
+    setup = ready(world, request.getfixturevalue("settings"))
+    with tenant_context(world.tenant_id):
+        rows = world.setup.cycle.requests.filter(purpose=PERIOD)
+        assert not rows.exists()
+        proposal = approved_completion(setup)
+        assert rows.filter(state=RequestState.INTERNAL).count() == 1
+        assert_pin(proposal, rows.get())
+
+
+def _legacy_unbound(world: CaptureWorld, request: pytest.FixtureRequest) -> None:
+    patch: pytest.MonkeyPatch = request.getfixturevalue("monkeypatch")
+    with patch.context() as legacy:
+        # Stored as before the pin existed. The parent has no such name to replace.
+        target = "apps.cycles.services.approvals.fiscal_digest"
+        legacy.setattr(target, lambda *_: None, raising=False)
+        p, fiscal = direct(world, "client_publication")
+    assert "fiscal_version" not in p.input_spec
+    assert "fiscal_binding" not in json.loads(bytes(p.manifest_bytes))["payload"]
+    with tenant_context(world.tenant_id):
+        before = sealed(p)
+    _drift(world, fiscal)
+    _stays_executable(world, p, before)
+
+
+def _direct_historical(world: CaptureWorld, request: pytest.FixtureRequest) -> None:
+    first, fiscal = direct(world, "client_publication")
+    with tenant_context(world.tenant_id):
+        frozen = sealed(first)[0]
+    _drift(world, fiscal)
+    with tenant_context(world.tenant_id):
+        revalidate(world.setup.graph.actor, first.pk, expected_version=first.version)
+    # Occurrence 2 is a distinct business intent, not a revision of the first. Its
+    # link's document now belongs to a superseded revision, so nothing is bound.
+    links = first.input_spec["document_links"]
+    second = post_action(world, occurrence=2, document_links=links)
+    assert second.previous_id is None
+    assert "fiscal_version" not in second.input_spec
+    with tenant_context(world.tenant_id):
+        assert sealed(first)[0] == frozen
+
+
+def _reopen_unbound(world: CaptureWorld, request: pytest.FixtureRequest) -> None:
+    tenant, cycle = world.setup.graph.tenant, world.setup.cycle
+    # Closed before the capture flag, so no period request exists to be reused.
+    flags = list(tenant.features)
+    tenant.features = ["cycles_r1", "scan_required"]
+    tenant.save(update_fields=["features"])
+    setup = ready(world, request.getfixturevalue("settings"))
+    actor = setup.graph.actor
+    with tenant_context(world.tenant_id):
+        closing = approved_completion(setup)
+        assert execute(actor, closing.pk, expected_version=closing.version).executed
+    tenant.features = flags
+    tenant.save(update_fields=["features"])
+    with tenant_context(world.tenant_id):
+        cycle.refresh_from_db()
+        scope, version = (cycle.pk,), cycle.version
+        p = propose_reopen(
+            actor, cycle.pk, reason="OK", affected_scope=scope, expected_version=version
+        )
+        assert not cycle.requests.filter(purpose=PERIOD).exists()
+        assert "fiscal_version" not in p.input_spec
+
+
+def _other_cycle_decision(world: CaptureWorld, request: pytest.FixtureRequest) -> None:
+    p, fiscal = direct(world, "client_publication")
+    peer = other_cycle(world)
+    with tenant_context(world.tenant_id):
+        before = sealed(p)
+    assert record_in(world, fiscal, peer, "aceito").cycle_id == peer.pk
+    _stays_executable(world, p, before)
+
+
+# Each of these states its own setup and never reaches the generic ingest tail.
+OWN_SETUP: dict[str, Callable[[CaptureWorld, pytest.FixtureRequest], None]] = {
+    "completion-on-demand": _on_demand,
+    "legacy-unbound": _legacy_unbound,
+    "direct-historical": _direct_historical,
+    "reopen-unbound": _reopen_unbound,
+    "other-cycle-decision": _other_cycle_decision,
+}
 
 
 def _approved_boundary(world: CaptureWorld, case: str) -> ActionProposal:
@@ -1783,6 +1932,7 @@ def _approved_boundary(world: CaptureWorld, case: str) -> ActionProposal:
         "legacy-v1",
         "waiver-unrelated",
         "withdrawal",
+        *OWN_SETUP,
     ],
 )
 def test_fiscal_approval_boundaries(
@@ -1795,6 +1945,9 @@ def test_fiscal_approval_boundaries(
         _legacy()
         return
     world: CaptureWorld = request.getfixturevalue("world")
+    if case in OWN_SETUP:
+        OWN_SETUP[case](world, request)
+        return
     if case != "direct-unselected":
         world.ingest(version=3)
     p = _approved_boundary(world, case)
@@ -1822,3 +1975,53 @@ def test_fiscal_approval_boundaries(
             assert revalidate(actor, p.pk).executable
         assert sealed(p) == before
         assert not p.invalidation_reasons
+
+
+@pytest.mark.parametrize("case", ["integer"])
+def test_opt_in_must_be_boolean(case: str) -> None:
+    # Untyped on purpose: the parent input has no opt-in field to name.
+    fields: dict[str, Any] = {
+        "action_kind": ActionKind.CLIENT_PUBLICATION,
+        "step_key": "notice",
+        "recipient_ids": (FIRST,),
+        "subject": "Guia",
+        "body": "Confira",
+    }
+    ProposalInput(**fields | {"period_summary": True}).validate()
+    with pytest.raises(ValidationError):
+        ProposalInput(**fields | {"period_summary": 1}).validate()
+
+
+PIN = "ab" * 32
+V1 = {"fiscal_version": "v1"}
+REFUSED = object()
+# Stored input, frozen payload, opt-in of the decoded input, expected result.
+PINS: dict[str, tuple[dict[str, str], object, bool, object]] = {
+    "unversioned-opt-in": ({}, {}, True, REFUSED),
+    "unversioned-stray-pin": ({}, {"fiscal_binding": PIN}, False, REFUSED),
+    "unversioned-non-object": ({}, [], False, REFUSED),
+    "versioned-no-pin": (V1, {}, False, REFUSED),
+    "versioned-non-hex": (V1, {"fiscal_binding": "zz" * 32}, False, REFUSED),
+    "versioned-short-hex": (V1, {"fiscal_binding": PIN[:-2]}, False, REFUSED),
+    "unversioned-clean": ({}, {}, False, None),
+    "versioned-valid": (V1, {"fiscal_binding": PIN}, False, PIN),
+}
+
+
+@pytest.mark.parametrize("case", list(PINS))
+def test_frozen_pin_integrity(case: str) -> None:
+    stored, payload, opt_in, expected = PINS[case]
+    # Resolved here, never at collection: the parent has no such module.
+    bindings = __import__(
+        "apps.cycles.effects.fiscal_bindings", fromlist=["frozen_digest"]
+    )
+    errors = __import__("apps.cycles.errors", fromlist=["ProposalIntegrityError"])
+    fields: dict[str, Any] = {"step_key": "notice", "period_summary": opt_in}
+    spec = ProposalInput(action_kind=ActionKind.CLIENT_PUBLICATION, **fields)
+    frozen = json.dumps({"payload": payload}).encode()
+    proposal = ActionProposal(input_spec=stored, manifest_bytes=frozen)
+    if expected is REFUSED:
+        with pytest.raises(errors.ProposalIntegrityError):
+            bindings.frozen_digest(proposal, spec)
+    else:
+        assert bindings.frozen_digest(proposal, spec) == expected

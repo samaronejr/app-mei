@@ -525,6 +525,12 @@ def test_executed_batch_preserves_receipt_on_drift(
         assert (result.executed, result.replayed) == (True, True)
         assert sealed(proposal) == before
         assert not proposal.invalidation_reasons
+        # A queued batch keeps its frozen pin: drift is never re-cut as fiscal here.
+        replay = revalidate(world.graph.actor, proposal.pk)
+        assert [reason.code for reason in replay.reasons] == [
+            "documents_changed",
+            "payload_changed",
+        ]
 
 
 def _key(*parts: JSONValue) -> str:
