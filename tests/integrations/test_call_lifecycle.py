@@ -5498,7 +5498,7 @@ def _valid_inserts(world: ReportWorld, patch: pytest.MonkeyPatch) -> None:
         row: ProviderCall = reserve(*args)
         with tenant_context(tenant):
             twin = ProviderCall.objects.get(pk=row.pk)
-        twin.pk = uuid4()
+        twin.pk, twin._state.adding = uuid4(), True  # a genuine insert, not a reload
         with suppress(Exception), tenant_context(tenant):
             twin.save(force_insert=True)
             twins.append("inserted")
@@ -5738,6 +5738,7 @@ def _r1_subcuts(world: ReportWorld, monkeypatch: pytest.MonkeyPatch) -> None:
         lambda patch: _preclaim(world, patch, "step"),
         lambda patch: _preclaim(world, patch, "paid"),
         lambda patch: _preclaim(world, patch, "identity"),
+        lambda patch: _preclaim(world, patch, "held"),
         lambda patch: _reserve_exits(world, patch),
         lambda patch: _restored_before(world, patch),
         lambda _patch: _mixed_slots(world),
@@ -5790,10 +5791,14 @@ def _foreign_intent_stays(
 
 # E-3b1R W2 (review v2 :638-661), additive to W1: the reserve invocation's cleanup
 # and isolation, the existing-key preclaim, the planning evidence and one redelivery.
-EXITS: Final = ("success", "existing", "denial", "error", "interruption", "busy")
+EXITS: Final = (
+    *("success", "existing", "denial", "error", "interruption"),
+    *("held", "busy"),  # the report held: under the default limit, then a stricter one
+)
 SEEDS: Final = (
     "exact",
     "no-bound",
+    "two-bound",
     "no-required",
     "bad-key",
     "bad-intent",
@@ -5828,6 +5833,7 @@ def _twin(row: ProviderCall, request: CallRequest, *, raw: bool) -> str:
     with tenant_context(row.tenant_id):
         twin = ProviderCall.objects.get(pk=row.pk)
     twin.pk, twin.request_key = uuid4(), request.request_key
+    twin._state.adding = True  # a genuine insert: a reloaded row is not one
     twin.request_digest = request.request_digest
     twin.business_effect_key = request.business_effect_key
     result = "refused"
@@ -5938,7 +5944,7 @@ class _Reserving:
             prior = _limit("1500ms") if strict else original
             with (
                 override_settings(SERPRO_PAUSED=exit_ == "denial"),
-                _held_report(report) if strict else nullcontext(),
+                _held_report(report) if exit_ in {"held", "busy"} else nullcontext(),
                 connection.execute_wrapper(self.trace),
                 suppress(Exception, SystemExit),
             ):
@@ -5956,7 +5962,7 @@ def _exit_completes(
 ) -> None:
     """A fault, an interruption or a busy report is never an absence ending, and
     the later lawful delivery starts clean on the same worker."""
-    if exit_ in {"error", "interruption", "busy"}:
+    if exit_ in {"error", "interruption", "held", "busy"}:
         assert _ending(world, report) == before, exit_
         world.script(sitfis_support.protocol_reply())
     if exit_ != "denial":
@@ -6012,7 +6018,7 @@ def _reserve_exits(world: ReportWorld, patch: pytest.MonkeyPatch) -> None:
         (1, 2),
         ("success", "2s", 1, 2),
         ("existing", "2s", 1, 1),
-        *((exit_, "2s", 0, 0) for exit_ in EXITS[2:5]),
+        *((exit_, "2s", 0, 0) for exit_ in EXITS[2:6]),
         ("busy", "1500ms", 0, 0),
     ]
 
@@ -6034,8 +6040,11 @@ def _preclaim_cut(
 
     `final` is its access-loss ending, `step` its 204 applied, `paid` its paid
     PDF finalized without the keeper. `identity` is a disclosed rewrite of the
-    row's digest: no real flow produces that row.
+    row's digest: no real flow produces that row. `held` commits nothing: the
+    caller has another session hold the row from here until the invocation ends.
     """
+    if cut == "held":
+        return
     mod, tenant = sitfis_support.sitfis(), world.tenant_id
     if cut == "identity":
         _set_digest(call, _sha("e3b1r-outra-identidade"))
@@ -6062,22 +6071,26 @@ def _preclaim_cut(
 
 
 def _preclaim(world: ReportWorld, patch: pytest.MonkeyPatch, cut: str) -> None:
-    """M126-M129: an existing return is decided afresh before any claim."""
+    """M126-M130: an existing return is decided afresh before any claim."""
+    from contextlib import ExitStack  # noqa: PLC0415 - additive below W1
+
     mod, tenant = sitfis_support.sitfis(), world.tenant_id
     rec, report, step, call = _reserved(world, patch)
-    reserve, after = mod.reserve, list[Any]()
+    reserve, after, holding = mod.reserve, list[Any](), ExitStack()
 
     def existing(*args: Any) -> ProviderCall:  # noqa: ANN401
         row: ProviderCall = reserve(*args)
         if not after:
             after.append(None)
+            if cut == "held":
+                holding.enter_context(_held_paid(call))
             _preclaim_cut(world, cut, report, step, call)
             after[:] = [len(rec.trace), _kept(tenant, call.pk)]
             after.append(len(world.gateway.requests))
         return row
 
     patch.setattr(mod, "reserve", existing)
-    with suppress(Exception):
+    with holding, suppress(Exception):
         mod._run(tenant, report.pk, step)
     mark, kept, sends = after
     claims = [snap.label for snap in rec.trace[mark:] if snap.kind == "claim-entry"]
@@ -6087,11 +6100,11 @@ def _preclaim(world: ReportWorld, patch: pytest.MonkeyPatch, cut: str) -> None:
         _set_digest(call, call.request_digest)
     if cut == "step":
         world.clock.advance(seconds=5)
-    if cut in {"step", "identity"}:
+    if cut in {"step", "identity", "held"}:
         world.script(sitfis_support.report_reply())
     ended = "falha" if cut == "final" else "emitido"
     assert world.advance(report).state == ended, cut
-    # No claim was even entered on the stale, paid or foreign return.
+    # No claim was even entered on the stale, paid, foreign or held return.
     assert claims == [], cut
 
 
@@ -6219,7 +6232,7 @@ def _seeded(world: ReportWorld, index: int, seed: str) -> None:
         if seed == f"bad-{name}":
             bound[f"{name}_ref"] = bound[f"{name}_ref"][:-1] + "z"
     slot = {"v": "one", "slot": "emission_a" if seed == "wrong-slot" else "protocol"}
-    rows = [(INTENT_BOUND, bound)] * (seed != "no-bound")
+    rows = [(INTENT_BOUND, bound)] * ((seed != "no-bound") + (seed == "two-bound"))
     rows += [(INTENT_REQUIRED, slot)] * (
         (seed != "no-required") + (seed == "two-slots")
     )
@@ -6252,20 +6265,24 @@ def _conflict_exit(
     step: Any,  # noqa: ANN401 - sitfis' private step
     row: ProviderCall,
 ) -> None:
-    """M118, M119: the conflict exit gives a stricter limit back too, and leaves
-    no capability behind for a twin of the planned identity."""
+    """M118, M119: the conflict exit gives the default limit and a stricter one
+    back, and leaves no capability behind for a twin of the planned identity."""
     mod, trace = sitfis_support.sitfis(), _Trace("MainThread")
     original, request = _limit(), order._request(step)
+    assert original != "2s"  # so a ceiling left behind would show
+    restored = []
     try:
-        prior = _limit("1500ms")
-        with suppress(Exception):
-            mod._run(world.tenant_id, report.pk, step)
-        restored = _limit()
+        for prior in (original, "1500ms"):
+            _limit(prior)
+            with suppress(Exception):
+                mod._run(world.tenant_id, report.pk, step)
+            restored.append(_limit())
     finally:
         _limit(original)
     with connection.execute_wrapper(trace):
         twins = (_twin(row, request, raw=True), _twin(row, request, raw=False))
-    assert (restored, _guards(trace.seen), twins) == (prior, 0, ("refused",) * 2)
+    assert restored == [original, "1500ms"]
+    assert (_guards(trace.seen), twins) == (0, ("refused",) * 2)
 
 
 def _preassociated(
