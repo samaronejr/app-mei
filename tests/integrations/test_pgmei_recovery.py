@@ -306,7 +306,11 @@ def test_sweep_owns_a_claim_whose_worker_died_before_sending(
     call = refresh(w, call)
     with tenant_context(w.tenant_id):
         reserved = ProviderBudget.objects.get().reserved
-    # Nothing was sent: the held reservation is released and the call is owned.
-    assert call.state == CallState.UNCERTAIN
-    assert reserved == 0
-    assert ownership(w, call) != []
+        budget = ProviderBudget.objects.get()
+    # Nothing was sent: the grant is revoked and counted once, and the same call
+    # stays reusable. Its reservation is released; nothing is uncertain or owned.
+    assert (call.state, call.abandoned_leases) == (CallState.RESERVED, 1)
+    assert (call.lease_owner, call.lease_until, call.attempts) == (None, None, 0)
+    assert (reserved, budget.known_liability, budget.uncertain_exposure) == (0, 0, 0)
+    assert ownership(w, call) == []
+    assert [row.pk for row in guide_calls(w)] == [call.pk]

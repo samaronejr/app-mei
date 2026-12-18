@@ -51,6 +51,45 @@ def test_every_client_and_firm_protocol_state_has_one_classification() -> None:
     assert set(pgmei.CALL_FINAL) == set(CallState.values)
 
 
+def _open_then_closed(
+    world: GuideWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    first: ProviderCall,
+    peer: FakeSerpro,
+) -> None:
+    """The revoked unsent grant (the CLAIMED arm): released, with no work and no
+    exposure, open and blocking while idle, closed under its fence at 120 s."""
+    call = first
+    with tenant_context(world.tenant_id):
+        budget = ProviderBudget.objects.get()
+        assert ProviderReservation.objects.get(call=call).state == "released"
+    assert (first.lease_owner, first.lease_until) == (None, None)
+    assert (budget.reserved, budget.uncertain_exposure) == (0, 0)
+    assert ownership(world, first) == []
+    # While it stays open nothing replaces it: seven more sweeps, a repeated
+    # settlement and another click leave the row, mint no key, send nothing.
+    sweep(world, days=7)
+    pgmei.settle_guide(world.tenant_id, call.pk)
+    for age in (0, 119):
+        clock = first.updated_at + timedelta(seconds=age)
+        monkeypatch.setattr(timezone, "now", lambda clock=clock: clock)
+        sweep(world)
+        blocked = obtain(world, peer.origin)
+        assert (blocked.code, blocked.call_id) == ("em_andamento", call.pk)
+        idle = refresh(world, call)
+        assert (idle.state, idle.fence, idle.version) == (
+            first.state,
+            first.fence,
+            first.version,
+        )
+    assert (len(guide_calls(world)), len(peer.requests)) == (1, 0)
+    # Aged 120 seconds from that revocation, it is closed under its fence.
+    clock = first.updated_at + timedelta(seconds=120)
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    sweep(world)
+    assert refresh(world, call).fence > first.fence
+
+
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
     "state", [state for state, final in pgmei.CALL_FINAL.items() if not final]
@@ -94,7 +133,15 @@ def test_abandoned_state_walk_releases_links_or_owns_without_a_second_bill(
         assert waiting.call_id == call.pk
         assert len(peer.requests) == (1 if state == CallState.RETRY else 0)
         expire_lease(world, call)
-        sweep(world, days=8)
+        if state == CallState.CLAIMED:
+            # The first sweep alone revokes the unsent grant and counts it once:
+            # the same call, reusable (the superseded arm, D-017).
+            sweep(world)
+            first = refresh(world, call)
+            assert (first.state, first.abandoned_leases) == (CallState.RESERVED, 1)
+            _open_then_closed(world, monkeypatch, first, peer)
+        else:
+            sweep(world, days=8)
         call = refresh(world, call)
         linked = links(world) == 1
         owned = bool(ownership(world, call)) and not linked
