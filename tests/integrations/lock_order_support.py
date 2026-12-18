@@ -335,27 +335,51 @@ Parent = tuple[str, tuple[str, ...], str | None]
 
 
 @cache
-def parents() -> dict[str, tuple[Parent, ...]]:
-    """The live schema's immediate foreign keys by child: each parent, its columns,
-    and the column that holds the parent row's id.
+def _checks() -> tuple[dict[str, tuple[Parent, ...]], ...]:
+    """The live schema's immediate foreign keys by child, in the order PostgreSQL
+    checks them: for an insert, then for an update.
 
+    Each key has an INSERT and an UPDATE check trigger, named with its own OID, and
+    a row's triggers fire in the byte order of their names. So the two orders can
+    differ, and neither is the order the catalog returns its rows in.
     A deferred key is checked at commit, outside the order (:2145 condition 4).
     """
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT c.conrelid::regclass::text, c.confrelid::regclass::text,"
             " array_agg(a.attname::text),"
-            " max(a.attname::text) FILTER (WHERE f.attname = 'id')"
+            " max(a.attname::text) FILTER (WHERE f.attname = 'id'),"
+            " (SELECT t.tgname::text FROM pg_trigger t WHERE t.tgconstraint = c.oid"
+            " AND t.tgfoid = '\"RI_FKey_check_ins\"'::regproc),"
+            " (SELECT t.tgname::text FROM pg_trigger t WHERE t.tgconstraint = c.oid"
+            " AND t.tgfoid = '\"RI_FKey_check_upd\"'::regproc)"
             " FROM pg_constraint c"
             " CROSS JOIN LATERAL unnest(c.conkey, c.confkey) AS k(child, parent)"
             " JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.child"
             " JOIN pg_attribute f ON f.attrelid = c.confrelid AND f.attnum = k.parent"
             " WHERE c.contype = 'f' AND NOT c.condeferred GROUP BY c.oid"
         )
+        rows = cursor.fetchall()
+    orders = []
+    for name in (4, 5):  # the INSERT check's name, then the UPDATE check's
         keys: dict[str, list[Parent]] = {}
-        for child, parent, columns, row in cursor.fetchall():
+        for _, child, parent, columns, row in sorted(
+            (each[name].encode(), *each[:4]) for each in rows
+        ):
             keys.setdefault(child, []).append((parent, tuple(columns), row))
-    return {child: tuple(found) for child, found in keys.items()}
+        orders.append({child: tuple(found) for child, found in keys.items()})
+    return tuple(orders)
+
+
+def parents() -> dict[str, tuple[Parent, ...]]:
+    """Each child's immediate parents in the order an insert locks them: each
+    parent, its columns, and the column that holds the parent row's id."""
+    return _checks()[0]
+
+
+def update_parents() -> dict[str, tuple[Parent, ...]]:
+    """The same keys in the order a re-checking update locks them."""
+    return _checks()[1]
 
 
 def position(table: str, values: list[object]) -> int:
@@ -445,9 +469,11 @@ class LockRecorder:
         """KEY SHARE on each immediate foreign key's parent whose columns are all set.
 
         An insert's absent column is NULL; a save's keeps its stored, set value,
-        which the recorder cannot read (STORED).
+        which the recorder cannot read (STORED). The save, which alone passes
+        `absent`, takes them in the update's order.
         """
-        for parent, columns, key in parents().get(table, ()):
+        checked = update_parents() if absent else parents()
+        for parent, columns, key in checked.get(table, ()):
             if all(row.get(column, absent) is not None for column in columns):
                 at, value = POSITIONS.get(parent, 0), row.get(key or "", absent)
                 held = (
