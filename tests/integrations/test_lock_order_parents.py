@@ -259,6 +259,9 @@ def test_parents_follow_the_trigger_order_whatever_the_catalog_returns(
     with arriving(turned):
         back = several(update_parents())
     assert (read, back) == (updates, updates)
+    # The accessor reads the same keys as parents() for every child, in any order.
+    keys = {c: Counter(found) for c, found in lock_order_support.parents().items()}
+    assert {c: Counter(found) for c, found in update_parents().items()} == keys
     # And synthetic rows are ordered by name, not number, not table or position,
     # and each event by its own trigger, whichever way they arrive.
     for case, (rows, first, second) in SUBCUTS.items():
