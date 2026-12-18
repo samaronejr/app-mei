@@ -200,6 +200,8 @@ jobs:
       # The wall-clock budget is deselected here and runs in the next step instead:
       # under coverage tracing and xdist load it measured the runner, not the scan.
       - name: Tests with coverage
+        env:
+          PYTEST_ADDOPTS: "-o junit_family=xunit1 --junitxml=junit-test-group1.xml"
         run: |
           uv run pytest tests/cycles tests/delivery tests/integrations \
             -n auto --dist loadfile \
@@ -213,6 +215,8 @@ jobs:
       # PR #113 measured 1.07 s for it inside the covered xdist run above, where the
       # same scan takes about 0.16 s on its own (AXRM-011 review 14).
       - name: Timing budgets without coverage
+        env:
+          PYTEST_ADDOPTS: "-o junit_family=xunit1 --junitxml=junit-test-privacy-timing.xml"
         run: uv run pytest tests/integrations/test_privacy_scan.py::test_repetitive_known_value_scan_completes_under_one_second -v
 
       # Asserted in the job, independently of the suite, because a roles.sql that
@@ -264,6 +268,8 @@ jobs:
       # rather than one line inside a 450-test summary. Overlapping with the full
       # run above is deliberate.
       - name: Isolation suite
+        env:
+          PYTEST_ADDOPTS: "-o junit_family=xunit1 --junitxml=junit-test-isolation.xml"
         run: uv run pytest tests/isolation/ -v -n auto --dist loadfile
 
       # A dedicated step for the same reason as the isolation suite above: the CNPJ
@@ -274,6 +280,8 @@ jobs:
       # filter, admin search, CSV export and re-import, so the step name in a red
       # build already says what class of thing broke.
       - name: CNPJ alfanumerico regression pack
+        env:
+          PYTEST_ADDOPTS: "-o junit_family=xunit1 --junitxml=junit-test-cnpj.xml"
         run: uv run pytest tests/regression/test_cnpj_alfanumerico.py -v
 
       - name: Upload coverage
@@ -291,6 +299,19 @@ jobs:
           path: coverage.xml
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload JUnit test
+        if: always() && hashFiles('junit-*.xml') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |-
+            junit-test-group1.xml
+            junit-test-privacy-timing.xml
+            junit-test-isolation.xml
+            junit-test-cnpj.xml
+          if-no-files-found: error
+          retention-days: 30
 
   test-rest:
     name: Tests outside cycles, delivery and integrations
@@ -397,6 +418,8 @@ jobs:
       # Every directory the `test` job selects is ignored here, and nothing else is.
       # The flags, the timing-budget deselect included, match that job's exactly.
       - name: Tests with coverage
+        env:
+          PYTEST_ADDOPTS: "-o junit_family=xunit1 --junitxml=junit-test-rest-complement.xml"
         run: |
           uv run pytest \
             --ignore=tests/cycles --ignore=tests/delivery --ignore=tests/integrations \
@@ -454,6 +477,15 @@ jobs:
           path: coverage.xml
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload JUnit test-rest
+        if: always() && hashFiles('junit-*.xml') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-test-rest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-test-rest-complement.xml
+          if-no-files-found: error
+          retention-days: 30
 
   browser:
     name: Browser + accessibility (Chromium, axe-core)
@@ -563,6 +595,8 @@ jobs:
       # Needs the runner's network to reach the Playwright CDN. If that is ever
       # blocked, the suite still runs locally and the gap is recorded (plan todo 3).
       - name: Browser suite (Chromium + axe-core)
+        env:
+          PYTEST_ADDOPTS: "-o junit_family=xunit1 --junitxml=junit-browser-full.xml"
         run: uv run playwright install --with-deps chromium && uv run pytest -m browser
 
       - name: Upload screenshots
@@ -573,6 +607,15 @@ jobs:
           path: browser-screenshots/
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload JUnit browser
+        if: always() && hashFiles('junit-*.xml') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-browser-${{ github.run_id }}-${{ github.run_attempt }}
+          path: junit-browser-full.xml
+          if-no-files-found: error
+          retention-days: 30
 
   container-smoke:
     name: Container smoke (/healthz from inside the stack)
