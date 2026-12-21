@@ -222,6 +222,12 @@ def _blocked_then_closed(
     assert closed.state != CallState.UNCERTAIN
     with tenant_context(world.tenant_id):
         budget = ProviderBudget.objects.get()
+        problems = world.cycle.exceptions.filter(
+            reason_code=pgmei.GUIDE_NOT_OBTAINED, state="aberta"
+        )
+        assert list(problems.values_list("subject_ref", flat=True)) == (
+            [closed.pk] if first.attempts else []
+        )
     assert (budget.known_liability, budget.uncertain_exposure) == (0, 0)
 
 

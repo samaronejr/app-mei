@@ -4905,6 +4905,54 @@ def test_e3b2_guide_lapsed_retry_keeps_the_first_401(
         queued={n: _again(world, second.call_id) for n in (1, 2)},
     )
 
+    # A separate day's first 401, with death before the retry claim. At 120 s
+    # it must be owned as uncertain, never cancelled like a revoked grant.
+    fresh, before, target = _unclaimed_retry(world, monkeypatch)
+    assert target != second.call_id
+    fresh.run("120 s", _delivered(world, target))
+    fresh.settle()
+    final = fresh.trace[-1]
+    assert final.calls[target]["state"] == CallState.UNCERTAIN
+    assert final.owned == frozenset({CLIENT_UNCERTAIN})
+    assert final.observations == before.observations
+    assert (final.slots, final.budgets) == (before.slots, before.budgets)
+    assert_call_invariants(
+        fresh.trace,
+        passes=[("raised", "Retry", "Retry in 6s"), ("returned", "resultado_incerto")],
+        sends=1,
+        queued={0: _again(world, target, 6)},
+        owned=frozenset({CLIENT_UNCERTAIN}),
+    )
+
+
+def _unclaimed_retry(
+    world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Recorder, Snapshot, UUID]:
+    """Death after the first 401, before any second grant or reservation."""
+    tomorrow = timezone.localdate() + timedelta(days=1)
+    monkeypatch.setattr(pgmei, "consolidation_day", lambda: tomorrow)
+    fresh, obtain = _guide(world, monkeypatch, Reply(status=401))
+    with monkeypatch.context() as cut:
+        cut.setattr(call_protocol, "claim", _die)
+        with pytest.raises(SystemExit):
+            obtain()
+    fresh.capture("death", "before retry claim")
+    before = fresh.trace[-1]
+    target = before.target
+    assert target is not None
+    row = before.calls[target]
+    assert (row["state"], row["attempts"]) == (CallState.RETRY, 1)
+    assert _observed(before) == [FIRST_401]
+    [attempt] = [v for k, v in before.observations.items() if k[0] == target]
+    assert attempt["billed"] == "nao"
+    assert _firm_slots(before, target) == [(1, "released", 320_000)]
+    now = sitfis_support.Clock(row["lease_until"] - timedelta(seconds=1))
+    monkeypatch.setattr(timezone, "now", now.now)
+    fresh.run("119 s", _delivered(world, target))
+    assert fresh.trace[-1].calls[target] == row
+    now.advance(seconds=1)
+    return fresh, before, target
+
 
 SCOPE: Final = ("tenant_id", "client_id", "operation", "request_key", "id")
 
