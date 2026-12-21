@@ -6,6 +6,7 @@ Warnings and a future execution window are distinct from invalidation.
 """
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
@@ -23,7 +24,7 @@ from apps.cycles.effects.manifest import (
 
 
 class Change(StrEnum):
-    """The ten rows in the exact-effect invalidation matrix."""
+    """The rows in the exact-effect invalidation matrix."""
 
     RECIPIENTS = "recipients_changed"
     DOCUMENTS = "documents_changed"
@@ -35,6 +36,7 @@ class Change(StrEnum):
     SOURCE_STALE = "source_stale"
     EXPIRY = "proposal_expired"
     BODY = "body_text_changed"
+    FISCAL = "documento_fiscal_alterado"
 
 
 class Impact(StrEnum):
@@ -89,6 +91,7 @@ _MATRIX: Final[dict[Change, tuple[Impact, Impact, Impact, Impact, Impact]]] = {
     Change.SOURCE_STALE: (_I, _W, _I, _N, _N),
     Change.EXPIRY: (_I, _I, _I, _I, _I),
     Change.BODY: (_I, _I, _N, _N, _N),
+    Change.FISCAL: (_I, _I, _I, _N, _I),
 }
 _COLUMNS: Final = {kind: index for index, kind in enumerate(ActionKind)}
 _FIELDS: Final = frozenset(field.name for field in fields(EffectManifestV1))
@@ -182,6 +185,18 @@ def _stale_source(data: Mapping[str, JSONValue], now: datetime) -> bool:
     )
 
 
+def _take_binding(data: Mapping[str, JSONValue]) -> str | None:
+    """Split a private pin from the freshly decoded payload, not the frozen bytes."""
+    payload = _object(data["payload"])
+    if "fiscal_binding" not in payload:
+        return None
+    value = _text(payload.pop("fiscal_binding"))
+    if not re.fullmatch("[0-9a-f]{64}", value):
+        msg = "Invalid fiscal binding"
+        raise ValueError(msg)
+    return value
+
+
 def _changes(
     before: Mapping[str, JSONValue],
     after: Mapping[str, JSONValue],
@@ -231,6 +246,7 @@ def compare_manifests(
         kind = ActionKind(_text(before["action_kind"]))
         _ = ActionKind(_text(after["action_kind"]))
         _ = utc_timestamp(context.now)
+        fiscal_changed = _take_binding(before) != _take_binding(after)
         reasons = list(assess_changes(kind, _changes(before, after, context)))
         extra_changes = {
             "manifest_identity_changed": any(
@@ -250,6 +266,8 @@ def compare_manifests(
         not_before = _time(after["not_before"])
         if not_before is not None and context.now < not_before:
             reasons.append(InvalidationReason("not_before", Impact.WAIT))
+        if fiscal_changed:
+            reasons.extend(assess_changes(kind, (Change.FISCAL,)))
     except (ValueError, KeyError, TypeError):
         return (InvalidationReason("manifest_invalid", Impact.INVALIDATE),)
     return tuple(reasons)

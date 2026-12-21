@@ -117,6 +117,7 @@ class ProposalInput:
     affected_scope: tuple[UUID, ...] = ()
     fiscal_document_ids: tuple[UUID, ...] = ()
     provider_link_id: UUID | None = None
+    period_summary: bool = False
 
     def validate(self) -> None:
         """Validate at the proposal boundary, before any persistent write."""
@@ -188,6 +189,15 @@ class ProposalInput:
             raise ValidationError(msg)
 
     def _validate_fiscal(self) -> None:
+        if not isinstance(self.period_summary, bool) or (
+            self.period_summary
+            and (
+                self.action_kind is not ActionKind.CLIENT_PUBLICATION
+                or self.withdraw_publication_id is not None
+            )
+        ):
+            msg = "O resumo fiscal exige uma publicação, sem retirada."
+            raise ValidationError(msg)
         if self.action_kind is ActionKind.FISCAL_MANIFESTATION:
             if not 1 <= len(self.fiscal_document_ids) <= MAX_FISCAL_BATCH or (
                 self.provider_link_id is None
@@ -248,6 +258,8 @@ class ProposalInput:
             "body": self.body,
             "reason": self.reason,
         }
+        if self.period_summary:
+            data["period_summary"] = True
         if self.withdraw_publication_id is not None:
             data["withdraw_publication_id"] = str(self.withdraw_publication_id)
         if self.supersedes_publication_id is not None:
@@ -283,7 +295,13 @@ class ProposalInput:
             "body",
             "reason",
         }
-        optional = {"completion_reasons", "reopen"}
+        if "period_summary" in data and data["period_summary"] is not True:
+            msg = "A seleção do resumo fiscal é inválida."
+            raise ValidationError(msg)
+        if "fiscal_version" in data and data["fiscal_version"] != "v1":
+            msg = "A versão dos dados fiscais é inválida."
+            raise ValidationError(msg)
+        optional = {"completion_reasons", "reopen", "period_summary", "fiscal_version"}
         if set(data) - optional not in (
             required,
             required | {"withdraw_publication_id"},
@@ -310,6 +328,7 @@ class ProposalInput:
             raise ValidationError(msg)
         result = cls(
             action_kind=ActionKind(_text(data["action_kind"])),
+            period_summary="period_summary" in data,
             step_key=_text(data["step_key"]),
             occurrence=occurrence,
             recipient_ids=_ids(data["recipients"]),

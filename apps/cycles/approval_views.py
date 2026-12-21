@@ -69,6 +69,9 @@ REASON_LABELS = {
     "recipient_ineligible": "Um destinatário não está mais autorizado.",
     "recipient_unavailable": "Um destinatário selecionado não está mais disponível.",
     "documents_changed": "Os documentos ou a revisão mudaram.",
+    "documento_fiscal_alterado": (
+        "Os dados fiscais mudaram. Confira os documentos e revise a proposta."
+    ),
     "document_not_reviewed": "Um documento não está mais verificado e aceito.",
     "document_unavailable": "Um documento selecionado não está mais disponível.",
     "evidence_changed": "A evidência selecionada mudou.",
@@ -233,6 +236,7 @@ def _redact_frozen(frozen: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         return frozen
     redacted = dict(payload)
+    redacted.pop("fiscal_binding", None)
     for field in REDACTED_PAYLOAD_FIELDS:
         if field in redacted:
             redacted[field] = (
@@ -482,6 +486,7 @@ def _revision_initial(
         raise MarkerConflict(CONFLICT_MESSAGE)
     return {
         **selected.as_data(),
+        "period_summary": selected.period_summary,
         "previous_id": previous.pk,
         "previous_version": previous.version,
         "money": [f"{item.link_id}:{item.field_name}" for item in selected.money],

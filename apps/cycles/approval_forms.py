@@ -8,6 +8,7 @@ from django import forms
 from django.utils import timezone
 
 from apps.clients.models import ClientContact
+from apps.core.flags import tenant_has
 from apps.cycles.effects.build import FISCAL_EFFECTS, NFE_KEY_LENGTH
 from apps.cycles.effects.inputs import MoneyBinding, ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
@@ -123,6 +124,14 @@ class ProposalForm(forms.Form):
         required=False,
         widget=forms.CheckboxSelectMultiple,
     )
+    period_summary = forms.BooleanField(
+        label="Publicar resumo fiscal do período",
+        required=False,
+        help_text=(
+            "Somente para publicação no portal. Se os dados fiscais mudarem, "
+            "será necessária uma nova aprovação. A solicitação continua interna."
+        ),
+    )
     observations = forms.MultipleChoiceField(
         label="Observações de fonte",
         required=False,
@@ -166,6 +175,8 @@ class ProposalForm(forms.Form):
     def set_choices(self, cycle: ServiceCycle, preferred_link: str = "") -> None:
         """Constrain selections to this already-authorized cycle and client."""
         self._set_fiscal_choices(cycle, preferred_link)
+        if not tenant_has(cycle.tenant_id, "document_capture"):
+            del self.fields["period_summary"]
         cast("forms.ChoiceField", self.fields["supersedes_publication_id"]).choices = [
             ("", "Sem publicação anterior"),
             *[
@@ -230,7 +241,8 @@ class ProposalForm(forms.Form):
         ]
         for field in self.fields.values():
             if not isinstance(
-                field.widget, (forms.CheckboxSelectMultiple, forms.HiddenInput)
+                field.widget,
+                (forms.CheckboxSelectMultiple, forms.HiddenInput, forms.CheckboxInput),
             ):
                 field.widget.attrs["class"] = "ui-field-input"
 
@@ -311,6 +323,14 @@ class ProposalForm(forms.Form):
                 "%Y-%m-%dT%H:%M"
             )
 
+    def clean(self) -> dict[str, object]:
+        """Reject an unavailable opt-in rather than publishing without its fence."""
+        data = super().clean() or {}
+        if self.data.get("period_summary") and "period_summary" not in self.fields:
+            msg = "O resumo fiscal não está disponível para esta empresa."
+            raise forms.ValidationError(msg)
+        return data
+
     def draft(self) -> ProposalDraft:
         """Return typed ids and rendered text after Django has validated the form."""
         data = self.cleaned_data
@@ -323,6 +343,7 @@ class ProposalForm(forms.Form):
         return ProposalDraft(
             ProposalInput(
                 action_kind=ActionKind(data["action_kind"]),
+                period_summary=data.get("period_summary", False),
                 step_key=data["step_key"],
                 occurrence=data["occurrence"],
                 recipient_ids=tuple(UUID(value) for value in data["recipients"]),
