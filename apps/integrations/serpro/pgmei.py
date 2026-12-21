@@ -59,6 +59,7 @@ from apps.cycles.models import CycleEvent, ServiceCycle
 from apps.cycles.services.cycle import OPEN_STATES, load_cycle
 from apps.cycles.services.exceptions import ExceptionReason
 from apps.integrations.authority import Problem, lock_client, raise_problem
+from apps.integrations.budget_models import ProviderReservation
 from apps.integrations.budget_pricing import BudgetDeniedError, microbrl
 from apps.integrations.budget_settlement import release
 from apps.integrations.call_contracts import (
@@ -71,7 +72,12 @@ from apps.integrations.call_contracts import (
 )
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.call_protocol import claim, perform, reserve
-from apps.integrations.call_state import lock_controls, uncertain
+from apps.integrations.call_state import (
+    Disposition,
+    dispose,
+    lock_controls,
+    uncertain,
+)
 from apps.integrations.models import (
     ClientProviderLink,
     IntegrationIssue,
@@ -743,27 +749,57 @@ def _lease_expired(call: ProviderCall) -> bool:
     )
 
 
-def _recover(tenant_id: UUID, call: ProviderCall) -> None:
-    """Release an unclaimed intent or own a call whose worker disappeared.
+def _lock_guide(call: ProviderCall) -> ProviderCall | None:
+    """Lock this guide's current row by its whole identity; None while it is held."""
+    return (
+        ProviderCall.objects.select_for_update(skip_locked=True, of=("self",))
+        .filter(
+            tenant_id=call.tenant_id,
+            client_id=call.client_id,
+            operation=OPERATION,
+            request_key=call.request_key,
+            pk=call.pk,
+        )
+        .first()
+    )
 
-    Same lock order as claim(): invalidate a never-claimed reservation and return
-    its budget in the same transaction. Every other abandoned non-final state is
-    AXRM-009 uncertain work. A definitive-401 RETRY is also owned, never resumed
-    automatically by this sweep; its settled unbilled attempt stays released.
-    The live protocol may still retry that 401 once under its fresh claim/fence.
+
+def _idle_unsent(call: ProviderCall) -> bool:
+    """Whether an idle open call holds nothing that was or could still be sent.
+
+    Either nobody ever claimed the handoff, or the grant of its next attempt was
+    revoked and its slot released. A definitive 401 nobody claimed again is
+    neither: its retry was never granted.
+    """
+    if call.fence == 0:
+        return call.attempts == 0 and call.dispatch_started_at is None
+    return (
+        call.state in {CallState.RESERVED, CallState.RETRY}
+        and ProviderReservation.objects.filter(
+            call=call, attempt_number=call.attempts + 1, state="released"
+        ).exists()
+    )
+
+
+def _recover(tenant_id: UUID, call_id: UUID) -> None:
+    """Dispose of a lapsed call on its current row, or leave it while it is held.
+
+    The shared disposition decides first, under its own controls and before any
+    guide lock: a grant that lapsed unsent is revoked, counted and left reusable
+    on the same call, or ended at the bound; a started one is uncertain. What it
+    leaves idle past its grace is the guide's to end, in claim()'s lock order: a
+    handoff nobody claimed, or a revoked grant nobody took again, is closed under
+    its fence with its budget returned; any other is AXRM-009 uncertain work, a
+    definitive-401 RETRY nobody claimed again included. Nothing here sends, claims
+    or mints a key, and the budget is the last lock of the transaction.
     """
     with tenant_context(tenant_id):
-        lock_controls(tenant_id, call.link_id)
-        locked = ProviderCall.objects.select_for_update().get(pk=call.pk)
-        locked.client = _lock_guide_client(locked.client_id)
-        if _lease_expired(locked):
-            locked.link = ClientProviderLink.objects.get(pk=locked.link_id)
-            if (
-                locked.fence == 0
-                and locked.lease_owner is None
-                and locked.attempts == 0
-                and locked.dispatch_started_at is None
-            ):
+        disposed = dispose(tenant_id, call_id)
+        locked = disposed.call
+        idle = disposed.kind in {Disposition.READY, Disposition.PENDING}
+        if locked is not None and idle and _lease_expired(locked):
+            locked.client = _lock_guide_client(locked.client_id)
+            if _idle_unsent(locked):
                 locked.fence += 1
                 locked.state = CallState.CANCELLED
                 locked.billed = "nao"
@@ -772,6 +808,8 @@ def _recover(tenant_id: UUID, call: ProviderCall) -> None:
                 locked.updated_at = locked.finalized_at
                 locked.version += 1
                 locked.save()
+                if locked.attempts:
+                    _own(locked, GUIDE_NOT_OBTAINED)
                 release(locked)
             else:
                 uncertain(locked)
@@ -1115,20 +1153,22 @@ def settle_guide(
 ) -> str:
     """Converge one guide call on a linked guide or owned work; never raise on it.
 
-    Every abandoned non-final call is released or owned under its fence, and a PDF
-    it already stored is adopted. No recovery path automatically sends anything.
+    Every abandoned non-final call is recovered, released or owned under its fence,
+    and a PDF it already stored is adopted. No recovery path automatically sends
+    anything. A call another transaction holds is never waited on: it is still in
+    progress. The recovery commits, its budget with it, before the outcome is read
+    again under fresh controls.
     """
     with tenant_context(tenant_id):
-        call = ProviderCall.objects.get(pk=call_id, operation=OPERATION)
-    if _lease_expired(call):
-        _recover(tenant_id, call)
+        seen = ProviderCall.objects.get(pk=call_id, operation=OPERATION)
+    if _lease_expired(seen):
+        _recover(tenant_id, call_id)
     with tenant_context(tenant_id):
-        lock_controls(tenant_id, call.link_id)
-        call = ProviderCall.objects.select_for_update().get(
-            pk=call_id, operation=OPERATION
-        )
-        call.client = _lock_guide_client(call.client_id)
-        if not CALL_FINAL[call.state]:
+        lock_controls(tenant_id, seen.link_id)
+        call = _lock_guide(seen)
+        if call is not None:
+            call.client = _lock_guide_client(call.client_id)
+        if call is None or not CALL_FINAL[call.state]:
             return "em_andamento"
         if call.state in REFUSED_CODES:
             if call.state == CallState.AUTHORITY:
