@@ -35,7 +35,7 @@ from uuid import UUID, uuid4
 import pytest
 from celery.app.task import Task
 from django.contrib import admin
-from django.db import connection
+from django.db import DatabaseError, connection
 from django.db.models import F
 from django.test import RequestFactory, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -45,6 +45,7 @@ from apps.audit.models import Event
 from apps.clients.models import Engagement
 from apps.core.tenancy import tenant_context
 from apps.cycles import models as cycle_models
+from apps.cycles.evidence import EvidenceLink
 from apps.cycles.models import CycleState, ExceptionInternal, ServiceCycle
 from apps.cycles.models import Exception as CycleException
 from apps.cycles.openers import fallback_owner
@@ -57,11 +58,13 @@ from apps.integrations import (
     firm_calls,
     provider_replay,
 )
+from apps.integrations import tasks as guide_tasks
 from apps.integrations.authority import head_record, revoke_authority
 from apps.integrations.budget import BUDGET_LOCK
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.call_contracts import CallRequest, StaleClaimError
 from apps.integrations.call_models import CallState, FirmProviderCall, ProviderCall
+from apps.integrations.call_models import FirmProviderCallAttempt as FirmAttempt
 from apps.integrations.call_models import ProviderCallAttempt as ClientAttempt
 from apps.integrations.models import (
     AuthorityRecord,
@@ -89,6 +92,7 @@ from apps.integrations.serpro.models import (
     FirmIntegrationIssue,
     PaymentQuery,
 )
+from apps.integrations.serpro.models import FirmProviderReservation as FirmSlot
 from apps.integrations.serpro.termo_state import termo_head, termo_in_force
 from apps.integrations.serpro.work import PROC_MISSING, UNCERTAIN, firm_block
 from apps.obligations.models import (
@@ -4520,6 +4524,937 @@ def test_e3b1_sitfis_live_protocol_default_deadline(
             rows.update(**{key: getattr(report, key) for key in fields})
 
 
+# E-3b2 (:405-428, :1508-1600): the guide's lapsed grant is recovered, not owned as
+# uncertain; its third lapse is the bound's one ending; a held call is never waited
+# on; a recorded paid guide outlives lost access; two firm-termo cells.
+GUIDE_TASK: Final = guide_tasks.obtain_das_guide_task.name
+
+
+def _delivered(world: GuideWorld, call_id: UUID | None = None) -> Callable[[], object]:
+    """One worker delivery of the guide task, as the broker hands it over.
+
+    The task's own `__call__` runs, and its request is the worker's: not a direct
+    call, so `retry` queues the continuation it raises (tasks.py:20-72, :422).
+    """
+    task = guide_tasks.obtain_das_guide_task
+    args = (str(world.tenant_id), str(world.owner.pk), str(world.cycle.pk))
+    kwargs = {} if call_id is None else {"call_id": str(call_id)}
+    push = task.push_request
+
+    def worker(*given: object, **request: object) -> None:
+        push(*given, **{"called_directly": False, "id": str(uuid4()), **request})
+
+    def deliver() -> object:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(task, "push_request", worker)
+            return task(*args, **kwargs)
+
+    return deliver
+
+
+def _again(world: GuideWorld, call_id: UUID, countdown: int = 5) -> list[Any]:
+    """The continuation an unfinished delivery queues: the same call, never a key."""
+    args = (str(world.tenant_id), str(world.owner.pk), str(world.cycle.pk))
+    return [(GUIDE_TASK, args, {"call_id": str(call_id)}, None, countdown)]
+
+
+def _guide_state(ticket: Claim) -> tuple[object, ...]:
+    """What a disposition leaves of the grant: the call, its slot and the budget."""
+    call, slot = _receipt_call(ticket), _slot(ticket)
+    with tenant_context(ticket.tenant_id):
+        budget = ProviderBudget.objects.get()
+    return (
+        *(call.state, call.abandoned_leases, call.attempts),
+        *(call.lease_owner, call.lease_until, call.dispatch_started_at),
+        slot.state,
+        (budget.reserved, budget.known_liability, budget.uncertain_exposure),
+    )
+
+
+def _idle_in_grace(
+    recorder: Recorder,
+    settle: Callable[[], object],
+    ticket: Claim,
+    now: sitfis_support.Clock,
+) -> None:
+    """A revocation restarts the idle grace: with no new grant nothing lapses again,
+    at once or 119 seconds on, and the dead worker's ticket is fenced."""
+    idle = _stored(_receipt_call(ticket))
+    assert idle["fence"] == ticket.fence + 1
+    recorder.run("idle", settle)
+    now.advance(seconds=119)
+    recorder.run("idle at 119 s", settle)
+    assert _stored(_receipt_call(ticket)) == idle
+    with pytest.raises(StaleClaimError):
+        call_protocol.begin_io(ticket)
+
+
+def _untouched_handoff(
+    world: GuideWorld,
+    click: Callable[[], object],
+    patch: pytest.MonkeyPatch,
+    now: sitfis_support.Clock,
+) -> None:
+    """Another day's handoff nobody claimed keeps its own grace: unchanged at 119
+    seconds, due at 120, cancelled and released without ever holding a lease."""
+    tomorrow = timezone.localdate() + timedelta(days=1)
+    with tenant_context(world.tenant_id):
+        earlier = set(ProviderCall.objects.values_list("pk", flat=True))
+    with patch.context() as cut:
+        cut.setattr(pgmei, "consolidation_day", lambda: tomorrow)
+        cut.setattr(pgmei, "claim", _die)
+        with pytest.raises(SystemExit):
+            click()
+    with tenant_context(world.tenant_id):
+        handoff = ProviderCall.objects.exclude(pk__in=earlier).get(operation="SP-DAS")
+    untouched = _stored(handoff)
+    assert (handoff.state, handoff.fence, handoff.lease_until) == (
+        CallState.RESERVED,
+        0,
+        None,
+    )
+    now.current = handoff.updated_at + timedelta(seconds=119)
+    assert pgmei.settle_guide(world.tenant_id, handoff.pk) == "em_andamento"
+    with tenant_context(world.tenant_id):
+        assert _stored(ProviderCall.objects.get(pk=handoff.pk)) == untouched
+    now.advance(seconds=1)
+    assert pgmei.settle_guide(world.tenant_id, handoff.pk) == "cancelada"
+    with tenant_context(world.tenant_id):
+        ended = ProviderCall.objects.get(pk=handoff.pk)
+        kept = ProviderReservation.objects.get(call=ended)
+    assert (ended.state, ended.abandoned_leases, kept.state) == (
+        CallState.CANCELLED,
+        0,
+        "released",
+    )
+
+
+def test_e3b2_guide_lapsed_claim_reuses_its_identity(
+    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a real SP-DAS grant whose worker died before its dispatch start.
+    world = guide_world
+    recorder, click = _guide(world, monkeypatch, pgmei_support.das_reply())
+    first = _receipt_grant(recorder, click, monkeypatch)
+    now = sitfis_support.Clock(timezone.now())
+    monkeypatch.setattr(timezone, "now", now.now)
+    settle = _delivered(world, first.call_id)
+    granted, held = _receipt_call(first), _slot(first)
+    assert (granted.state, held.state) == (CallState.CLAIMED, "reserved")
+    # A lease still running decides, whatever the row's age says.
+    aged = {"updated_at": now.now() - timedelta(days=1)}
+    with tenant_context(world.tenant_id):
+        ProviderCall.objects.filter(pk=first.call_id).update(
+            **aged, lease_until=now.now() + timedelta(seconds=60)
+        )
+    live = _stored(_receipt_call(first))
+    recorder.run("live", settle)
+    assert _stored(_receipt_call(first)) == live
+    # When the lease runs out and the bound delivery settles that exact call.
+    _expire_grant(first)
+    recorder.run("first lapse", settle)
+    lapsed = _guide_state(first)
+    # Then the grant is revoked and counted once, its slot released, and the same
+    # call stays reusable: nothing was sent, so nothing is uncertain (G1's red).
+    free = (None, None, None, "released", (0, 0, 0))
+    assert lapsed == (CallState.RESERVED, 1, 0, *free)
+    # Head only from here. The version advanced on the same key and slot.
+    revoked, slot = _receipt_call(first), _slot(first)
+    assert (revoked.request_key, revoked.version > granted.version) == (
+        granted.request_key,
+        True,
+    )
+    assert (slot.pk, slot.microbrl) == (held.pk, held.microbrl)
+    _idle_in_grace(recorder, settle, first, now)
+    # A second real grant reserves the same slot again; its lapse is counted twice.
+    second = _receipt_grant(recorder, click, monkeypatch)
+    assert (second.call_id, second.fence, second.owner != first.owner) == (
+        first.call_id,
+        first.fence + 2,
+        True,
+    )
+    assert (_slot(second).pk, _slot(second).state) == (held.pk, "reserved")
+    with tenant_context(world.tenant_id):
+        ProviderCall.objects.filter(pk=first.call_id).update(**aged)
+    _expire_grant(second)
+    recorder.run("second lapse", settle)
+    assert _guide_state(second) == (CallState.RESERVED, 2, 0, *free)
+    _idle_in_grace(recorder, settle, second, now)
+    with pytest.raises(StaleClaimError):
+        call_protocol.begin_io(first)
+    # No settlement claimed or sent. A later authorized click of the same day
+    # sends once and settles that same call.
+    assert [snap.label for snap in recorder.trace if snap.kind == "send"] == []
+    assert recorder.trace[-1].owned == frozenset()
+    clicked = recorder.run("click", click)
+    assert isinstance(clicked, pgmei.GuideOutcome)
+    assert (clicked.code, clicked.call_id) == ("guia_existente", first.call_id)
+    paid = _guide_state(second)
+    assert (*paid[:3], *paid[6:]) == (
+        *(CallState.SUCCESS, 2, 1),
+        *("known", (0, held.microbrl, 0)),
+    )
+    _untouched_handoff(world, click, monkeypatch, now)
+    recorder.settle()
+    waits = {1: 65, 2: 5, 3: 5, 4: 5, 6: 5, 7: 5, 8: 5}
+    retried = ("raised", "Retry", "Retry in 5s")
+    assert_call_invariants(
+        recorder.trace,
+        passes=[
+            GRANT_DIED,
+            ("raised", "Retry", "Retry in 65s"),
+            *[retried] * 3,
+            GRANT_DIED,
+            *[retried] * 3,
+            ("returned", clicked),
+        ],
+        sends=1,
+        queued={n: _again(world, first.call_id, wait) for n, wait in waits.items()},
+    )
+
+
+def _guide_owner(world: GuideWorld, call_id: UUID) -> tuple[object, ...]:
+    """The one piece of work a refused guide leaves, and no fallback beside it."""
+    with tenant_context(world.tenant_id):
+        work = CycleException.objects.get(subject_ref=call_id)
+        return (
+            *(work.cycle_id, work.reason_code, work.state, work.owner_id),
+            work.review_on,
+            IntegrationIssue.objects.count(),
+        )
+
+
+def test_e3b2_guide_third_lapse_has_one_cycle_owner(
+    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two real grants of one guide call, each dead before its dispatch start
+    # and each recovered by the shared disposition, as a claim presents it.
+    world = guide_world
+    recorder, click = _guide(world, monkeypatch, pgmei_support.das_reply())
+    for lapse in (1, 2):
+        prior = _receipt_grant(recorder, click, monkeypatch)
+        _expire_grant(prior)
+        _present_lapse(prior, "claim")
+        assert _guide_state(prior)[:2] == (CallState.RESERVED, lapse)
+    # And a third real grant of that call, dead the same way, its lease run out.
+    third = _receipt_grant(recorder, click, monkeypatch)
+    granted, held = _receipt_call(third), _slot(third)
+    assert (granted.state, granted.abandoned_leases, held.state) == (
+        CallState.CLAIMED,
+        2,
+        "reserved",
+    )
+    _expire_grant(third)
+    settle = _delivered(world, third.call_id)
+    # When the public settlement alone meets the third lapse.
+    with LockRecorder().transactions() as phases:
+        result = recorder.run("third lapse", settle)
+    ended = _receipt_call(third)
+    # Then the bound ends that call: failed at the limit, counted three times,
+    # never uncertain (G2's red).
+    assert (ended.state, ended.provider_code, ended.abandoned_leases) == (
+        CallState.FAILED,
+        "limite_pre_despacho",
+        3,
+    )
+    # Head only from here. The same call and key, no lease, its slot released once
+    # and nothing debited.
+    assert result == "guia_nao_obtida"
+    assert (ended.pk, ended.request_key, ended.lease_owner, ended.lease_until) == (
+        granted.pk,
+        granted.request_key,
+        None,
+        None,
+    )
+    assert (ended.attempts, *_guide_state(third)[6:]) == (0, "released", (0, 0, 0))
+    assert (_slot(third).pk, _slot(third).version) == (held.pk, held.version + 1)
+    # One open problem on the original cycle, its subject the call, for the cycle's
+    # owner to review today; no fallback issue.
+    owned = (world.cycle.pk, pgmei.GUIDE_NOT_OBTAINED, "aberta", world.owner.pk)
+    assert _guide_owner(world, third.call_id) == (*owned, timezone.localdate(), 0)
+    # The budget was released and committed before fresh controls, the call, the
+    # client and that work were taken; nothing is locked after the budget.
+    assert [fault for phase in phases for fault in conform(phase)] == []
+    released = [i for i, phase in enumerate(phases) if _budget_locked(phase)]
+    worked = [
+        i
+        for i, phase in enumerate(phases)
+        if any(lock.table == CycleException._meta.db_table for lock in phase)
+    ]
+    assert len(released) == len(worked) == 1
+    assert released[0] < worked[0]
+    assert [lock.position for lock in phases[worked[0]] if lock.position][:5] == [
+        *(1, 2, 3, 4),
+        6,
+    ]
+    # A repeated settlement and a click of the same day change nothing and send
+    # nothing: no second request, no document.
+    rows = _kept(world.tenant_id, third.call_id), _guide_owner(world, third.call_id)
+    assert recorder.run("repeat", settle) == "guia_nao_obtida"
+    clicked = recorder.run("click", click)
+    assert isinstance(clicked, pgmei.GuideOutcome)
+    assert (clicked.code, clicked.call_id) == ("guia_nao_obtida", third.call_id)
+    assert rows == (
+        _kept(world.tenant_id, third.call_id),
+        _guide_owner(world, third.call_id),
+    )
+    with tenant_context(world.tenant_id):
+        assert ProviderCall.objects.count() == 1
+        assert not Document.objects.filter(
+            acquisition_receipt_ref=str(third.call_id)
+        ).exists()
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[
+            *[GRANT_DIED] * 3,
+            *[("returned", "guia_nao_obtida")] * 2,
+            ("returned", clicked),
+        ],
+        sends=0,
+        owned=frozenset({NOT_OBTAINED}),
+    )
+
+
+def _budget_locked(phase: list[Any]) -> bool:
+    return any(lock.mode == "ADVISORY" for lock in phase)
+
+
+FIRST_ATTEMPT: Final = (
+    *("attempts", "http_status", "provider_code", "response_digest"),
+    *("x_request_tag", "billed", "settled_microbrl", "request_key"),
+)
+
+
+def test_e3b2_guide_lapsed_retry_keeps_the_first_401(
+    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a guide whose first send met a complete 401, and whose worker died
+    # after the real second grant, before its second dispatch start.
+    world = guide_world
+    recorder, click = _guide(world, monkeypatch, Reply(status=401))
+    second = _receipt_grant(recorder, click, monkeypatch, send_first=True)
+    granted, first_slot, held = _receipt_call(second), _slot(second), _slot(second, 2)
+    assert (granted.state, granted.attempts) == (CallState.CLAIMED, 1)
+    assert (first_slot.state, held.state) == ("released", "reserved")
+    assert _observed(recorder.trace[-1]) == [FIRST_401]
+    journal = recorder.trace[-1].observations
+    settle = _delivered(world, second.call_id)
+    # When that second grant's lease runs out and the public settlement meets it.
+    _expire_grant(second)
+    recorder.run("lapsed retry", settle)
+    lapsed = _receipt_call(second)
+    # Then the same call is a retry again, counted once: not uncertain, not
+    # cancelled, its one permitted retry still to use (G5's red).
+    assert (lapsed.state, lapsed.abandoned_leases, lapsed.attempts) == (
+        CallState.RETRY,
+        1,
+        1,
+    )
+    # Head only from here. The first attempt stands field for field, unbilled, its
+    # slot untouched; only the current grant was revoked, its slot released once.
+    assert [getattr(lapsed, name) for name in FIRST_ATTEMPT] == [
+        getattr(granted, name) for name in FIRST_ATTEMPT
+    ]
+    assert (lapsed.fence, lapsed.lease_owner, lapsed.lease_until) == (
+        second.fence + 1,
+        None,
+        None,
+    )
+    assert _stored(_slot(second)) == _stored(first_slot)
+    assert _stored(_slot(second, 2)) == {
+        **_stored(held),
+        "state": "released",
+        "version": held.version + 1,
+    }
+    assert _guide_state(second)[7] == (0, 0, 0)
+    # Nothing resends it: a repeated settlement leaves the row, journal and wire.
+    idle = _stored(lapsed)
+    recorder.run("idle", settle)
+    assert _stored(_receipt_call(second)) == idle
+    assert recorder.trace[-1].observations == journal
+    assert recorder.trace[-1].owned == frozenset()
+
+    # A later authorized click uses that one retry: the second slot is booked
+    # again once, sent once, and the same call is settled.
+    def retry() -> object:
+        with FakeSerpro((pgmei_support.das_reply(),)) as peer:
+            return pgmei.obtain_das_guide(
+                world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
+            )
+
+    clicked = recorder.run("click", retry)
+    assert isinstance(clicked, pgmei.GuideOutcome)
+    assert (clicked.code, clicked.call_id) == ("guia_existente", second.call_id)
+    paid = _receipt_call(second)
+    assert (paid.state, paid.attempts, paid.abandoned_leases) == (
+        CallState.SUCCESS,
+        2,
+        1,
+    )
+    assert _stored(_slot(second)) == _stored(first_slot)
+    assert (_slot(second, 2).pk, _slot(second, 2).state) == (held.pk, "known")
+    assert _guide_state(second)[7] == (0, held.microbrl, 0)
+    recorder.settle()
+    assert {key: recorder.trace[-1].observations[key] for key in journal} == journal
+    retried = ("raised", "Retry", "Retry in 5s")
+    assert_call_invariants(
+        recorder.trace,
+        passes=[GRANT_DIED, retried, retried, ("returned", clicked)],
+        sends=2,
+        queued={n: _again(world, second.call_id) for n in (1, 2)},
+    )
+
+    # A separate day's first 401, with death before the retry claim. At 120 s
+    # it must be owned as uncertain, never cancelled like a revoked grant.
+    fresh, before, target = _unclaimed_retry(world, monkeypatch)
+    assert target != second.call_id
+    fresh.run("120 s", _delivered(world, target))
+    fresh.settle()
+    final = fresh.trace[-1]
+    assert final.calls[target]["state"] == CallState.UNCERTAIN
+    assert final.owned == frozenset({CLIENT_UNCERTAIN})
+    assert final.observations == before.observations
+    assert (final.slots, final.budgets) == (before.slots, before.budgets)
+    assert_call_invariants(
+        fresh.trace,
+        passes=[("raised", "Retry", "Retry in 6s"), ("returned", "resultado_incerto")],
+        sends=1,
+        queued={0: _again(world, target, 6)},
+        owned=frozenset({CLIENT_UNCERTAIN}),
+    )
+
+
+def _unclaimed_retry(
+    world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Recorder, Snapshot, UUID]:
+    """Death after the first 401, before any second grant or reservation."""
+    tomorrow = timezone.localdate() + timedelta(days=1)
+    monkeypatch.setattr(pgmei, "consolidation_day", lambda: tomorrow)
+    fresh, obtain = _guide(world, monkeypatch, Reply(status=401))
+    with monkeypatch.context() as cut:
+        cut.setattr(call_protocol, "claim", _die)
+        with pytest.raises(SystemExit):
+            obtain()
+    fresh.capture("death", "before retry claim")
+    before = fresh.trace[-1]
+    target = before.target
+    assert target is not None
+    row = before.calls[target]
+    assert (row["state"], row["attempts"]) == (CallState.RETRY, 1)
+    assert _observed(before) == [FIRST_401]
+    [attempt] = [v for k, v in before.observations.items() if k[0] == target]
+    assert attempt["billed"] == "nao"
+    assert _firm_slots(before, target) == [(1, "released", 320_000)]
+    now = sitfis_support.Clock(row["lease_until"] - timedelta(seconds=1))
+    monkeypatch.setattr(timezone, "now", now.now)
+    fresh.run("119 s", _delivered(world, target))
+    assert fresh.trace[-1].calls[target] == row
+    now.advance(seconds=1)
+    return fresh, before, target
+
+
+SCOPE: Final = ("tenant_id", "client_id", "operation", "request_key", "id")
+
+
+class _CallLocks(Gate):
+    """Each locking SELECT of the call table a thread runs: whether it can wait,
+    the columns that scope it, its binds, and the SQLSTATE it ended in, if any."""
+
+    def __init__(self) -> None:
+        super().__init__("call-locks")
+        self.found: list[tuple[str, tuple[str, ...], tuple[str, ...], str]] = []
+        self.of_self: list[bool] = []
+
+    def __call__(
+        self,
+        execute: Callable[..., object],
+        sql: str,
+        params: object,
+        many: bool,
+        context: object,
+    ) -> object:
+        if not re.search(lock_on(ProviderCall), sql, re.DOTALL):
+            return execute(sql, params, many, context)
+        table = ProviderCall._meta.db_table
+        kind = "skip" if sql.rstrip().endswith("SKIP LOCKED") else "wait"
+        columns = tuple(name for name in SCOPE if f'"{table}"."{name}" = %s' in sql)
+        given = params if isinstance(params, list | tuple) else ()
+        binds = tuple(str(value) for value in given)
+        self.of_self.append(f'FOR UPDATE OF "{table}" SKIP LOCKED' in sql)
+        try:
+            value = execute(sql, params, many, context)
+        except DatabaseError as error:
+            state = str(getattr(error.__cause__, "sqlstate", ""))
+            self.found.append((kind, columns, binds, state))
+            raise
+        self.found.append((kind, columns, binds, ""))
+        return value
+
+    def waited(self) -> list[tuple[str, tuple[str, ...], tuple[str, ...], str]]:
+        """The locks that waited for the row, or could have."""
+        return [lock for lock in self.found if lock[0] == "wait" or lock[3]]
+
+    def scoped(self, call: ProviderCall) -> bool:
+        """Whether a lock named the consumer's whole identity, OF its own table."""
+        want = {call.tenant_id, call.client_id, call.operation, call.request_key}
+        binds = {str(value) for value in (*want, call.pk)}
+        return any(
+            columns == SCOPE and own and binds <= set(bound)
+            for (_, columns, bound, _), own in zip(
+                self.found, self.of_self, strict=True
+            )
+        )
+
+
+def _guide_rows(world: GuideWorld) -> tuple[Any, ...]:
+    """Every row a guide settlement could write: call, money, work, guide, client."""
+    with tenant_context(world.tenant_id):
+        tables: tuple[Any, ...] = (ProviderCall, ProviderReservation, ProviderBudget)
+        tables += (UsageRecord, CycleException, ExceptionInternal, IntegrationIssue)
+        tables += (Document, type(world.termo.client))
+        return tuple(list(m.objects.order_by("pk").values()) for m in tables)
+
+
+def test_e3b2_guide_busy_yields_without_writing(
+    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a guide call whose grant is still live, and another session holding
+    # exactly that call row.
+    world = guide_world
+    recorder, click = _guide(world, monkeypatch, pgmei_support.das_reply())
+    ticket = _receipt_grant(recorder, click, monkeypatch)
+    now = sitfis_support.Clock(timezone.now())
+    monkeypatch.setattr(timezone, "now", now.now)
+    with tenant_context(world.tenant_id):
+        ProviderCall.objects.filter(pk=ticket.call_id).update(
+            lease_until=now.now() + timedelta(seconds=60)
+        )
+    call, before = _receipt_call(ticket), _guide_rows(world)
+    holder, held = page_cells._hold(call)
+    locks, unchanged = _CallLocks(), list[bool]()
+
+    def settle() -> None:
+        with connection.execute_wrapper(locks):
+            recorder.run("held", _delivered(world, call.pk))
+        unchanged.append(_guide_rows(world) == before)
+        assert held.fired == "page"
+        assert not held.go.is_set()
+
+    # When the public settlement meets the held row.
+    skip = page_cells._skip_gate()
+    ends = edge((holder, held), settle, skip)
+    assert ends == {"actor": RETURNED, "page-holder": RETURNED}
+    assert all(str(call.pk) in binds for _, _, binds, _ in locks.found), locks.found
+    # Then no lock of the call waited for it: the blocked statement, its binds
+    # and its lock-not-available are what the base records here (G3's red).
+    assert locks.waited() == []
+    # Head only from here. It yielded while the row was held, at a nonwaiting
+    # lock of that tenant's call, and where it named the consumer's identity it
+    # named all of it, OF its own table.
+    assert (skip.fired, unchanged) == ("skip", [True])
+    assert all({"tenant_id", "id"} <= set(columns) for _, columns, _, _ in locks.found)
+    assert all(
+        columns == SCOPE and own
+        for (_, columns, _, _), own in zip(locks.found, locks.of_self, strict=True)
+        if "request_key" in columns
+    ), locks.found
+    assert _guide_rows(world) == before
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[GRANT_DIED, ("raised", "Retry", "Retry in 65s")],
+        sends=0,
+        queued={1: _again(world, call.pk, 65)},
+    )
+
+
+def test_e3b2_guide_disposes_only_after_fresh_recheck(
+    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a settlement that has read a lapsed unsent grant and not yet taken
+    # any control: paused at that first unlocked read.
+    world = guide_world
+    recorder, click = _guide(world, monkeypatch, pgmei_support.das_reply())
+    lost = _receipt_grant(recorder, click, monkeypatch)
+    _expire_grant(lost)
+    call, held = _receipt_call(lost), _slot(lost)
+    now = sitfis_support.Clock(timezone.now())
+    monkeypatch.setattr(timezone, "now", now.now)
+    table = ProviderCall._meta.db_table
+    unlocked = rf'FROM "{table}" WHERE (?:(?! FOR (?:UPDATE|NO KEY|SHARE|KEY)).)*$'
+    read = Gate("loser", {"discovered": ("after", unlocked)}, pause=True)
+    locks = _CallLocks()
+    settle = _delivered(world, call.pk)
+    loser = Session("loser", lambda: recorder.run("loser", settle), read, locks)
+    loser.start()
+    try:
+        assert read.reached.wait(10)
+        assert locks.found == []
+        # When a real claim recovers that grant and commits, and a separate claim
+        # then commits a new grant of the same call.
+        assert call_protocol.claim(world.tenant_id, call.pk) is None
+        assert _guide_state(lost)[:2] == (CallState.RESERVED, 1)
+        assert (_slot(lost).pk, _slot(lost).state) == (held.pk, "released")
+        winner = call_protocol.claim(world.tenant_id, call.pk)
+        assert winner is not None
+        assert (winner.call_id, winner.fence, winner.owner != lost.owner) == (
+            call.pk,
+            lost.fence + 2,
+            True,
+        )
+        assert (_slot(winner).pk, _slot(winner).state) == (held.pk, "reserved")
+        fresh = _guide_rows(world)
+    finally:
+        # Only now does the paused settlement go on.
+        read.go.set()
+        loser.join(30)
+    assert loser.outcome == RETURNED
+    assert all(str(call.pk) in binds for _, _, binds, _ in locks.found), locks.found
+    # Then the loser took no waiting lock of the call on its way: the base's two
+    # blocking statements and their binds are what is recorded here (G4's red).
+    assert locks.waited() == []
+    # Head only from here. It locked the consumer's whole identity without
+    # waiting, read the live winner, and wrote, released and sent nothing.
+    assert locks.scoped(call), locks.found
+    assert _guide_rows(world) == fresh
+    assert _guide_state(winner)[:2] == (CallState.CLAIMED, 1)
+    # The winner's own ticket still starts its dispatch.
+    assert call_protocol.begin_io(winner).claim == winner
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[GRANT_DIED, ("raised", "Retry", "Retry in 125s")],
+        sends=0,
+        queued={1: _again(world, call.pk, 125)},
+    )
+
+
+LOST: Final = {
+    # loss: what a fresh request of the same actor meets once only that is gone
+    "link": "sem_vinculo_serpro",
+    "termo": "termo_ausente",
+    "actor": "acesso_negado",
+}
+
+
+def _lose_guide_access(
+    world: GuideWorld, patch: pytest.MonkeyPatch, settings: SettingsWrapper, loss: str
+) -> None:
+    """Remove one thing a new guide needs, and show a fresh request now meets it.
+
+    The scanner is no admission gate: its loss is shown at an ingestion
+    (`_unstored_guide`), never as a refused request.
+    """
+    with tenant_context(world.tenant_id):
+        if loss == "link":
+            ClientProviderLink.objects.filter(pk=world.link.pk).update(
+                status=LinkStatus.REVOGADA, version=F("version") + 1
+            )
+        elif loss == "termo":
+            head = termo_head(world.link.connection_id)
+            assert head is not None
+            assert head.valid_until is not None
+            expired = head.valid_until + timedelta(days=1)
+            patch.setattr(timezone, "localdate", lambda: expired)
+        elif loss == "actor":
+            seat = Membership.objects.filter(user=world.owner)
+            assert seat.update(role=TenantRole.STAFF_ACCOUNTANT) == 1
+        else:
+            settings.CLAMAV_ENABLED = False
+    if loss in LOST:
+        assert _delivered(world)() == LOST[loss]
+
+
+def _unstored_guide(world: GuideWorld, patch: pytest.MonkeyPatch) -> None:
+    """Another day's emission sent with the scanner off: billed, not stored, owned
+    as uncertain and never sent again. It is no stored success to adopt."""
+    tomorrow = timezone.localdate() + timedelta(days=1)
+    patch.setattr(pgmei, "consolidation_day", lambda: tomorrow)
+    with tenant_context(world.tenant_id):
+        earlier = set(ProviderCall.objects.values_list("pk", flat=True))
+        links = EvidenceLink.objects.count()
+    with FakeSerpro((pgmei_support.das_reply(),)) as peer:
+        clicks = [
+            pgmei.obtain_das_guide(
+                world.owner, world.tenant_id, world.cycle.pk, origin=peer.origin
+            )
+            for _ in range(2)
+        ]
+        assert len(peer.requests) == 1
+    with tenant_context(world.tenant_id):
+        call = ProviderCall.objects.exclude(pk__in=earlier).get()
+        assert {click.call_id for click in clicks} == {call.pk}
+        assert (call.state, call.http_status, call.provider_code, call.billed) == (
+            CallState.UNCERTAIN,
+            200,
+            "guia_nao_armazenada",
+            "sim",
+        )
+        refs = str(call.pk)
+        assert not Document.objects.filter(acquisition_receipt_ref=refs).exists()
+        assert IntegrationIssue.objects.filter(evidence_refs=[refs]).count() == 1
+        assert EvidenceLink.objects.count() == links
+
+
+@pytest.mark.parametrize("loss", ["link", "termo", "actor", "scanner"])
+def test_e3b2_guide_recorded_original_precedes_lost_access(
+    guide_world: GuideWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: SettingsWrapper,
+    loss: str,
+) -> None:
+    # Given a real paid 200: the private guide stored and the call finalized a
+    # success, both committed, and the worker dead before any projection.
+    world = guide_world
+    recorder, click = _guide(world, monkeypatch, pgmei_support.das_reply())
+    with monkeypatch.context() as cut:
+        _die_finalizing(cut, firm=False, restored=False)
+        assert isinstance(recorder.run("paid", click), SystemExit)
+    target = recorder.trace[-1].target
+    assert target is not None
+    paid = _kept(world.tenant_id, target)
+    with tenant_context(world.tenant_id):
+        call = ProviderCall.objects.get(pk=target)
+        guide = Document.objects.values().get(acquisition_receipt_ref=str(target))
+        assert not EvidenceLink.objects.exists()
+    assert (call.state, call.http_status, call.billed) == (
+        CallState.SUCCESS,
+        200,
+        "sim",
+    )
+    assert (guide["sha256"], guide["portal_visible"]) == (
+        hashlib.sha256(pgmei_support.GUIDE_PDF).hexdigest(),
+        False,
+    )
+    assert _firm_slots(recorder.trace[-1], target) == [(1, "known", 320_000)]
+    # And only this access gone before the next pass.
+    _lose_guide_access(world, monkeypatch, settings, loss)
+    projected: list[tuple[object, ...]] = []
+    project = pgmei._settle_success
+
+    def seen(row: ProviderCall, cycle_id: UUID | None, actor: User | None) -> str:
+        projected.append((row.pk, cycle_id, actor))
+        return project(row, cycle_id, actor)
+
+    monkeypatch.setattr(pgmei, "_settle_success", seen)
+
+    def settle() -> str:
+        return pgmei.settle_guide(world.tenant_id, target)
+
+    # When the settlement that sends nothing, the daily sweep's, meets that call.
+    assert recorder.run(loss, settle) == "guia_obtida"
+    # Then the recorded guide is linked once, firm-only, in the open cycle, for
+    # the person who asked for it; the call, its one billed slot and the stored
+    # document stand, and nothing was sent, bought or scanned again.
+    with tenant_context(world.tenant_id):
+        [link] = EvidenceLink.objects.select_related("request")
+        assert (link.document_id, link.submitted_by_id, link.request.cycle_id) == (
+            guide["id"],
+            world.owner.pk,
+            world.cycle.pk,
+        )
+        assert link.request.state == pgmei.FIRM_ONLY_STATE
+        stored = Document.objects.filter(acquisition_origin="provedor_federal")
+        assert list(stored.values()) == [guide]
+    assert (_kept(world.tenant_id, target), projected) == (
+        paid,
+        [(target, None, None)],
+    )
+    adopted = _guide_rows(world)
+    assert recorder.run("repeat", settle) == "guia_obtida"
+    with tenant_context(world.tenant_id):
+        assert [row.pk for row in EvidenceLink.objects.all()] == [link.pk]
+    assert _guide_rows(world) == adopted
+    if loss == "scanner":
+        _unstored_guide(world, monkeypatch)
+    recorder.settle()
+    assert_call_invariants(
+        recorder.trace,
+        passes=[GRANT_DIED, *[("returned", "guia_obtida")] * 2],
+        sends=1,
+    )
+
+
+def _firm_rows(world: World) -> tuple[Any, ...]:
+    """Every firm-side row a termo submission could write."""
+    with tenant_context(world.termo.tenant.pk):
+        tables: tuple[Any, ...] = (FirmProviderCall, FirmAttempt, FirmSlot)
+        tables += (FirmAuthorization, ProviderConnection, FirmIntegrationIssue)
+        tables += (ProviderReservation, ProviderBudget)
+        return tuple(list(m.objects.order_by("pk").values()) for m in tables)
+
+
+def _held_firm(tenant: UUID, call_id: UUID) -> tuple[Session, Gate]:
+    gate = Gate("firm-holder", pause=True)
+
+    def hold() -> None:
+        with tenant_context(tenant):
+            FirmProviderCall.objects.select_for_update().get(pk=call_id)
+            gate.hit("held")
+
+    return Session("firm-holder", hold), gate
+
+
+def _held_claim(world: World, call_id: UUID, locked: str) -> tuple[object, ...]:
+    """A real firm claim of a call another session holds: what it returned, the
+    nonwaiting lock it met and whether every firm row stayed as it was."""
+    tenant, before = world.termo.tenant.pk, _firm_rows(world)
+    holder, held = _held_firm(tenant, call_id)
+    claims: list[object] = []
+    stable: list[bool] = []
+
+    def claim() -> None:
+        claims.append(firm_calls.firm_claim(tenant, call_id))
+        stable.append(_firm_rows(world) == before)
+        assert held.fired == "held"
+        assert not held.go.is_set()
+
+    skipped = Gate("MainThread", {"skip": ("after", locked)})
+    ends = edge((holder, held), claim, skipped)
+    assert ends == {"actor": RETURNED, "firm-holder": RETURNED}
+    return claims, skipped.fired, stable
+
+
+def test_e3b2_termo_busy_claim_yields_without_writing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the public termo submission paused after its committed reservation,
+    # before its own claim.
+    tenant = world.termo.tenant.pk
+    sends = len(world.sent("/Apoiar"))
+    recorder, submit = _termo(world, monkeypatch, Reply(reset=True))
+    results: list[CallResult] = []
+    public = submit_termo
+
+    def submitted(actor: User, firm: UUID, sent: TermoSubmission) -> CallResult:
+        results.append(public(actor, firm, sent))
+        return results[-1]
+
+    monkeypatch.setitem(globals(), "submit_termo", submitted)
+    entry = Gate("wrapper", pause=True)
+    entry.at(monkeypatch, termo_writer, "firm_claim", "claim")
+    locked = lock_on(FirmProviderCall) + r".*SKIP LOCKED"
+    yielded = Gate("wrapper", {"skip": ("after", locked)})
+    wrapper = Session("wrapper", lambda: recorder.run("submit", submit), yielded)
+    wrapper.start()
+    holder, held = None, None
+    try:
+        assert entry.reached.wait(30)
+        with tenant_context(tenant):
+            reserved = FirmProviderCall.objects.get(state=CallState.RESERVED)
+        before = _firm_rows(world)
+        # When that reserved row is held at a real claim's entry and exit, then
+        # the claim yields at its nonwaiting lock and writes nothing.
+        assert _held_claim(world, reserved.pk, locked) == ([None], "skip", [True])
+        # And once a real competitor has claimed that call and committed its
+        # grant, the same holds for the wrapper's own claim and return.
+        ticket = firm_calls.firm_claim(tenant, reserved.pk)
+        assert ticket is not None
+        granted = _firm_rows(world)
+        holder, held = _held_firm(tenant, reserved.pk)
+        holder.start()
+        assert held.reached.wait(30)
+        entry.go.set()
+        wrapper.join(30)
+        kept = (_firm_rows(world) == granted, held.fired, held.go.is_set())
+    finally:
+        entry.go.set()
+        if held is not None and holder is not None:
+            held.go.set()
+            holder.join(30)
+        wrapper.join(30)
+    assert (wrapper.outcome, yielded.fired) == (RETURNED, "skip")
+    assert kept == (True, "held", False)
+    # The wrapper's result is transient: nothing uncertain is stored, no work is
+    # opened, and the firm slot is the one zero-price reservation.
+    assert [
+        (result.state, result.http_status, result.provider_code, result.billed)
+        for result in results
+    ] == [(CallState.UNCERTAIN, None, "claim_indisponivel", "nao")]
+    assert _firm_rows(world) == granted
+    live = recorder.trace[-1]
+    assert (live.calls[reserved.pk]["state"], _firm_slots(live, reserved.pk)) == (
+        CallState.CLAIMED,
+        [(1, "reserved", 0)],
+    )
+    # After the release the competitor's ticket goes on: one submission, no send.
+    assert firm_calls.firm_begin_io(ticket).claim == ticket
+    recorder.settle()
+    with tenant_context(tenant):
+        assert FirmProviderCall.objects.filter(pk=reserved.pk).count() == 1
+        assert list(FirmIntegrationIssue.objects.order_by("pk").values()) == before[5]
+    assert len(world.sent("/Apoiar")) == sends
+    assert_call_invariants(
+        recorder.trace, passes=[("returned", CallState.UNCERTAIN)], sends=0
+    )
+
+
+def test_e3b2_termo_lost_actor_preserves_recorded_submission(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a genuine manual termo submission SERPRO accepted, and its submitter
+    # since without the permission to manage integrations; nothing else changed.
+    tenant, connection = world.termo.tenant.pk, world.termo.connection.pk
+    recorder, submit = _termo(world, monkeypatch, pagtoweb_support.termo_reply())
+    assert recorder.run("submit", submit) == CallState.SUCCESS
+    sends = len(world.sent("/Apoiar"))
+    assert access(world, TenantRole.STAFF_ACCOUNTANT) == TenantRole.OWNER
+    with tenant_context(tenant):
+        version = ProviderConnection.objects.get(pk=connection).version
+        accepted = FirmAuthorization.objects.order_by("-created_at", "-pk").first()
+        events = list(Event.objects.order_by("pk").values())
+    assert accepted is not None
+    before = _firm_rows(world)
+    opened: list[tuple[object, ...]] = []
+    document = termo_writer._locked_document
+
+    def locked(actor: User, submission: TermoSubmission) -> object:
+        opened.append(
+            (
+                *(actor.pk, submission.connection_id, submission.document_id),
+                *(submission.expected_version, submission.automatic),
+            )
+        )
+        return document(actor, submission)
+
+    def reserved(*args: object) -> Never:
+        pytest.fail(f"the recovery reserved a call: {args}")
+
+    monkeypatch.setattr(termo_writer, "_locked_document", locked)
+    monkeypatch.setattr(termo_writer, "firm_reserve", reserved)
+
+    def recover() -> None:
+        termo_writer.recover_procurador(tenant, connection, world.termo.parties)
+
+    # When the broker's recovery resubmits for the recorded submitter.
+    recorder.run("recover", recover)
+    recorder.settle()
+    # Then it is refused at the permission, as an automatic submission of that
+    # same person, document and fresh version, before any reservation; the
+    # accepted termo and every recorded row stand, and nothing is sent or opened.
+    assert opened == [
+        (
+            *(world.termo.actor.pk, connection, accepted.signed_document_id),
+            *(version, True),
+        )
+    ]
+    assert _firm_rows(world) == before
+    with tenant_context(tenant):
+        assert list(Event.objects.order_by("pk").values()) == events
+        head = termo_head(connection)
+    assert head is not None
+    assert (head.pk, len(world.sent("/Apoiar"))) == (accepted.pk, sends)
+    assert_call_invariants(
+        recorder.trace,
+        passes=[
+            ("returned", CallState.SUCCESS),
+            ("raised", "PermissionDenied", ""),
+        ],
+        sends=1,
+    )
+
+
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
@@ -4547,7 +5482,28 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-3b2", "E-3c", "F", "G"})
+LATER: Final = frozenset({"E-3c", "F", "G"})
+# E-3b2's eight cells: the witness, and the parameter that answers the cell.
+E3B2: Final[dict[tuple[str, str], tuple[Callable[..., None], str]]] = {
+    ("lease-expiry", "guide"): (test_e3b2_guide_lapsed_claim_reuses_its_identity, ""),
+    ("busy", "guide"): (test_e3b2_guide_busy_yields_without_writing, ""),
+    **{
+        (f"{loss}-lost", "guide"): (
+            test_e3b2_guide_recorded_original_precedes_lost_access,
+            loss,
+        )
+        for loss in ("link", "termo", "actor")
+    },
+    ("scanner-off", "guide"): (
+        test_e3b2_guide_recorded_original_precedes_lost_access,
+        "scanner",
+    ),
+    ("busy", "termo"): (test_e3b2_termo_busy_claim_yields_without_writing, ""),
+    ("actor-lost", "termo"): (
+        test_e3b2_termo_lost_actor_preserves_recorded_submission,
+        "",
+    ),
+}
 CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     (
         "busy",
@@ -4626,22 +5582,33 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
     ("termo-lost", "termo"): "N/A: the call is the termo's own submission",
     ("scanner-off", "page"): "N/A: a page stores no document",
     ("scanner-off", "termo"): "N/A: a termo reply stores no document",
+    **{cell: witness for cell, (witness, _) in E3B2.items()},
 }
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
-    assert frozenset({"E-3b2", "E-3c", "F", "G"}) == LATER
+    assert frozenset({"E-3c", "F", "G"}) == LATER
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
     assert len(grid) == 100
     deferred = {"lease-expiry", "busy", "link-lost", "termo-lost"}
     deferred.update({"actor-lost", "scanner-off"})
     assert {cut for cut, part in CUTS.items() if part == "E-3b2"} == deferred
-    assert {cell for cell in grid if CELLS.get(cell, CUTS[cell[0]]) == "E-3b2"} == {
+    assert set(E3B2) == {
         *((cut, "guide") for cut in deferred),
         ("busy", "termo"),
         ("actor-lost", "termo"),
     }
+    # E-3b2 answers each of its eight cells with its own witness and, where the
+    # witness has arms, the collected arm that is the cell; none stays deferred.
+    assert {cell for cell in grid if CELLS.get(cell, CUTS[cell[0]]) == "E-3b2"} == set()
+    for cell, (witness, arm) in E3B2.items():
+        marks = getattr(witness, "pytestmark", [])
+        arms = [value for mark in marks for value in mark.args[1]]
+        assert (CELLS[cell] is witness, arm in arms if arm else not arms) == (
+            True,
+            True,
+        ), cell
     assert set(CELLS) <= grid
     # Then each cell is a witness that ends with the shared check, N/A with its
     # reason, or a later part.

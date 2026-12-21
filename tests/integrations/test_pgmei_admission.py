@@ -172,6 +172,65 @@ class HookFailureError(RuntimeError):
     """An unexpected domain-hook failure must not be swallowed by any caller."""
 
 
+def _revoked_once(world: GuideWorld, call: ProviderCall, first: ProviderCall) -> None:
+    """What one sweep left of a real grant that lapsed unstarted: the same call
+    under a new fence, its lease cleared and a first 401 kept; seven more sweeps
+    then change nothing."""
+    assert (first.pk, first.fence > call.fence) == (call.pk, True)
+    assert (first.lease_owner, first.lease_until) == (None, None)
+    assert first.http_status == (401 if first.attempts else None)
+    sweep(world, days=7)
+    [idle] = guide_calls(world)
+    assert (idle.state, idle.fence, idle.version) == (
+        first.state,
+        first.fence,
+        first.version,
+    )
+
+
+def _blocked_then_closed(
+    world: GuideWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    first: ProviderCall,
+    peer: FakeSerpro,
+) -> None:
+    """The next day's click is blocked while that call stays open, at once and
+    119 seconds after the revocation; aged 120 seconds it is closed under its
+    fence, never as uncertain, the first released attempt still not charged."""
+    sent = len(peer.requests)
+    for age in (0, 119):
+        clock = first.updated_at + timedelta(seconds=age)
+        monkeypatch.setattr(timezone, "now", lambda clock=clock: clock)
+        sweep(world)
+        blocked = obtain(world, peer.origin)
+        assert (blocked.code, blocked.call_id) == ("em_andamento", first.pk)
+        [idle] = guide_calls(world)
+        assert (idle.state, idle.fence, idle.abandoned_leases) == (
+            first.state,
+            first.fence,
+            1,
+        )
+    assert len(peer.requests) == sent
+    clock = first.updated_at + timedelta(seconds=120)
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    sweep(world)
+    [closed] = guide_calls(world)
+    assert (pgmei.CALL_FINAL[closed.state], closed.fence > first.fence) == (
+        True,
+        True,
+    )
+    assert closed.state != CallState.UNCERTAIN
+    with tenant_context(world.tenant_id):
+        budget = ProviderBudget.objects.get()
+        problems = world.cycle.exceptions.filter(
+            reason_code=pgmei.GUIDE_NOT_OBTAINED, state="aberta"
+        )
+        assert list(problems.values_list("subject_ref", flat=True)) == (
+            [closed.pk] if first.attempts else []
+        )
+    assert (budget.known_liability, budget.uncertain_exposure) == (0, 0)
+
+
 @pytest.mark.parametrize(("phase", "state", "attempts"), PHASES)
 def test_hook_exception_propagates_and_its_rolled_back_phase_remains_recoverable(
     guide_world: GuideWorld,
@@ -202,12 +261,26 @@ def test_hook_exception_propagates_and_its_rolled_back_phase_remains_recoverable
         for call in calls:
             assert (call.state, call.attempts) == (state, attempts)
             expire_lease(world, call)
-        sweep(world, days=8)
+        # A real grant that lapsed unstarted (the two dispatch phases) is first
+        # revoked and counted once by one sweep: the same call, reusable.
+        granted = phase in {"dispatch", "retry-dispatch"}
+        sweep(world, days=1 if granted else 8)
+        first = None
+        if granted:
+            [first] = guide_calls(world)
+            assert (first.state, first.abandoned_leases, first.attempts) == (
+                CallState.RETRY if attempts else CallState.RESERVED,
+                1,
+                attempts,
+            )
+            _revoked_once(world, call, first)
         with tenant_context(world.tenant_id):
             assert ProviderBudget.objects.get().reserved == 0
             assert not ProviderReservation.objects.filter(state="reserved").exists()
         assert links(world) == 0
         next_day(monkeypatch)
+        if first is not None:
+            _blocked_then_closed(world, monkeypatch, first, peer)
         assert obtain(world, peer.origin).code == "guia_obtida"
         assert len(peer.requests) == attempts + 1
 
