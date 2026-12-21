@@ -1693,6 +1693,7 @@ def _refuse_recurrence(
     root = record_in(world, fiscal, cycle, "aceito")
     with tenant_context(world.tenant_id):
         frozen = sealed(first)[0]
+        initial = revalidate(owner, first.pk)
     # Occurrence 2 is a distinct business intent, not a revision of the first.
     links = first.input_spec["document_links"]
     again = post_action(world, occurrence=2, document_links=links)
@@ -1706,6 +1707,7 @@ def _refuse_recurrence(
         assert sealed(first)[0] == frozen
         result = revalidate(owner, again.pk, expected_version=again.version)
         assert_refusal(owner, result, before)
+        assert initial.proposal.invalidation_reasons == [FISCAL]
 
 
 @pytest.mark.parametrize(
@@ -1882,6 +1884,22 @@ def _other_cycle_decision(world: CaptureWorld, request: pytest.FixtureRequest) -
     _stays_executable(world, p, before)
 
 
+def _unselected_linked(world: CaptureWorld, request: pytest.FixtureRequest) -> None:
+    setup, raw = world.setup, nfe().replace(KEY.encode(), key(2).encode())
+    _, spare = reviewed(setup, "outra.xml", raw)
+    ingest(setup, source="upload_cliente", payload=raw, version=1)
+    p, fiscal = direct(world, "client_publication")
+    with tenant_context(world.tenant_id):
+        other = FiscalDocument.objects.exclude(pk=fiscal.pk).get()
+        held = revision_of(other).artifacts.values_list("document_id", flat=True)
+        assert spare.document_id in held
+        assert p.input_spec["document_links"] != [str(spare.pk)]
+        assert len(p.input_spec["document_links"]) == 1
+        before = sealed(p)
+    assert record_in(world, other, setup.cycle).cycle_id == setup.cycle.pk
+    _stays_executable(world, p, before)
+
+
 # Each of these states its own setup and never reaches the generic ingest tail.
 OWN_SETUP: dict[str, Callable[[CaptureWorld, pytest.FixtureRequest], None]] = {
     "completion-on-demand": _on_demand,
@@ -1889,6 +1907,7 @@ OWN_SETUP: dict[str, Callable[[CaptureWorld, pytest.FixtureRequest], None]] = {
     "direct-historical": _direct_historical,
     "reopen-unbound": _reopen_unbound,
     "other-cycle-decision": _other_cycle_decision,
+    "unselected-linked": _unselected_linked,
 }
 
 

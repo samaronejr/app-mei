@@ -350,8 +350,10 @@ def test_period_summary_revision_preserves_selection(
     world.ingest()
     with tenant_context(world.tenant_id):
         old = cycle.requests.get(purpose=RequestPurpose.PERIOD_FISCAL_DOCUMENTS)
-    first = post_action(world, period_summary="on", evidence_requests=[str(old.pk)])
+    ids = [str(old.pk), str(world.setup.request.pk)]
+    first = post_action(world, period_summary="on", evidence_requests=ids)
     assert_pin(first, old)
+    assert_pin(first, world.setup.request)
     frozen = bytes(first.manifest_bytes)
     author = world.setup.firm(world.setup.graph.staff)
     with CaptureQueriesContext(connection) as queries:

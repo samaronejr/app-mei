@@ -396,10 +396,10 @@ def _supersede_authority(world: CienciaWorld, status: str, *, evidence: bool) ->
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("case", ["pending-ineligible"])
+@pytest.mark.parametrize("case", ["pending-ineligible", "last-ineligible"])
 def test_changed_ciencia_refuses_before_effect(world: CienciaWorld, case: str) -> None:
     proposal = world.proposal()
-    selected = world.documents[0]
+    selected = world.documents[0 if case == "pending-ineligible" else -1]
     revision = selected.current_revision_id
     assert str(selected.pk) in proposal.input_spec["fiscal_documents"]
     ingest(
