@@ -24,7 +24,10 @@ constraints force the shape:
 because `AdminTenantMiddleware` is inert on this host.
 """
 
+from django.templatetags.static import static
 from django.urls import include, path
+from django.utils.functional import lazy
+from django.views.generic import RedirectView
 
 from apps.core.views import healthz, readyz, versionz
 from apps.cycles.cycle_views import portal_cycle_detail
@@ -69,6 +72,8 @@ urlpatterns = [
     path("healthz", healthz, name="healthz"),
     path("readyz", readyz, name="readyz"),
     path("versionz", versionz, name="versionz"),
+    # The same mapping as `config.urls`: a portal host is dispatched to this tree only.
+    path("favicon.ico", RedirectView.as_view(url=lazy(static, str)("favicon.svg"))),
     path("accounts/", include("allauth.urls")),
     path("pagamentos/", portal_payments, name="portal-payments"),
     path("documentos/", portal_documents, name="portal-documents"),

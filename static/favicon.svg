@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- brand-700 from assets/css/app.css, as on a primary button: a file served alone has no theme. -->
+  <rect width="32" height="32" rx="6" fill="oklch(0.42 0.08 200)"/>
+  <path fill="none" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M9 16.5l5 5 9-10.5"/>
+</svg>

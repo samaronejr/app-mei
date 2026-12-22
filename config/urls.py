@@ -1,7 +1,10 @@
 """Root URL configuration."""
 
 from django.contrib import admin
+from django.templatetags.static import static
 from django.urls import include, path
+from django.utils.functional import lazy
+from django.views.generic import RedirectView
 
 from apps.core.dashboard import dashboard_view
 from apps.core.search_views import search_view
@@ -12,6 +15,9 @@ urlpatterns = [
     path("healthz", healthz, name="healthz"),
     path("readyz", readyz, name="readyz"),
     path("versionz", versionz, name="versionz"),
+    # Browsers ask for this path unprompted. The icon's name is looked up on each
+    # request: under manifest storage it exists only once `collectstatic` has run.
+    path("favicon.ico", RedirectView.as_view(url=lazy(static, str)("favicon.svg"))),
     # The tenant root. On the platform host there is no firm to show a portfolio
     # for, and the view 404s rather than inventing one.
     path("", dashboard_view, name="dashboard"),
