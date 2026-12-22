@@ -7,9 +7,11 @@ from datetime import date
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import pytest
 from django.templatetags.static import static
+from django.test import Client
 from playwright.sync_api import APIResponse, Locator, Page, expect
 from pytest_django.fixtures import SettingsWrapper
 from pytest_django.live_server_helper import LiveServer
@@ -18,7 +20,7 @@ from apps.accounts.models import User
 from apps.clients.models import ClientAssignment, Engagement, TaxProfile
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import Exception as CycleException
-from apps.cycles.models import PlaybookVersion, ServiceCycle
+from apps.cycles.models import PlaybookVersion, ServiceCycle, TaskState
 from apps.cycles.openers import CERTIFICATE_EXPIRING
 from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.exceptions import ACTIVE_STATES, open_exception
@@ -59,8 +61,19 @@ TASKS: Final = """() => {
         [r.left + scrollX, r.right + scrollX, r.top + scrollY, r.bottom + scrollY];
     const list = document.querySelector("section[aria-labelledby='graph-title'] > ul");
     const cell = el => {
+        const clips = [];
+        for (let a = el; a !== list.parentElement; a = a.parentElement) {
+            const s = getComputedStyle(a);
+            if (s.clipPath !== 'none' || (a !== el &&
+                    `${s.overflowX} ${s.overflowY}` !== 'visible visible'))
+                clips.push(a.tagName);
+        }
+        el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+        const r = el.getBoundingClientRect();
         range.selectNodeContents(el);
-        return {tag: el.tagName, box: edges(el.getBoundingClientRect()),
+        return {tag: el.tagName, box: edges(r), clips,
+            hit: el.contains(document.elementFromPoint(
+                (r.left + r.right) / 2, (r.top + r.bottom) / 2)),
             parts: [...range.getClientRects()].filter(r => r.width && r.height)
                 .map(edges),
             local: [el.scrollWidth, el.clientWidth],
@@ -137,6 +150,11 @@ def test_favicon(live_firm: Firms, open_page: OpenPage) -> None:
         for chain, body in zip(chains, bodies, strict=True)
     ]
     assert [chain[-1].status for chain in chains] == [200, 200], f"{seen} {noise}"
+    # A streamed redirect looks the same over HTTP, so ask Django for the response.
+    host = urlsplit(live.url("", portal=True)).netloc
+    reply = Client(HTTP_HOST=host).get("/favicon.ico", follow=False)
+    assert (reply.status_code, reply.get("Location")) == (302, target), str(reply)
+    assert reply.streaming is False, str(reply)
     authored = (Path(__file__).parents[2] / "static" / "favicon.svg").read_bytes()
     for (site, origin), chain, body in zip(sites, chains, bodies, strict=True):
         assert [hop.status for hop in chain] == [302, 200], str(seen)
@@ -176,6 +194,8 @@ def _readable(frame: Seen, *, inline: bool) -> None:
             assert field or cell["parts"], str(cell)
             assert field or cell["local"][0] <= cell["local"][1], str(cell)
             assert all(start <= a <= b <= end for a, b, *_ in cell["parts"]), str(cell)
+            assert not cell["clips"], str(cell)
+            assert cell["hit"] or cell["tag"] not in CONTROLS, str(cell)
         boxes = [cell["box"] for cell in row["cells"]]
         assert not any(
             a[0] < b[1] and b[0] < a[1] and a[2] < b[3] and b[2] < a[3]
@@ -229,7 +249,7 @@ def test_cycle_tasks(
         row.get_by_label("Motivo para dispensa").press_sequentially(REASON)
     frames.append(_frame(staff.page))
     for row in rows.all():
-        # Forced, so a hidden control fails the `usable` assertion, not this wait.
+        # Forced for collection only: a hidden control then fails `usable`, not a wait.
         row.get_by_label("Próximo estado da tarefa").select_option(index=1, force=True)
     frames.append(_frame(staff.page))
     staff.page.reload()
@@ -239,6 +259,12 @@ def test_cycle_tasks(
     assert all(scroll <= client for scroll, client in pairs), f"{pairs} {spills}"
     for frame in frames:
         _readable(frame, inline=viewport == "desktop")
+    for control in rows.locator("select, input[name=reason], button").all():
+        control.click(trial=True)
+    for row in rows.all():
+        row.get_by_label("Próximo estado da tarefa").select_option(TaskState.WAIVED)
+    chosen = rows.locator("select").evaluate_all("selects => selects.map(s => s.value)")
+    assert chosen == [TaskState.WAIVED] * 8, str(chosen)
     shown = [row["text"] for row in frames[-1]["rows"]]
     for text, (key, lines) in zip(shown, facts.items(), strict=True):
         assert all(line in text for line in lines), f"{key} {lines} {text!r}"
