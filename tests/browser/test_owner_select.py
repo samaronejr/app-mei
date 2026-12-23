@@ -68,13 +68,13 @@ STATE = """async (form, token) => {
     const owners = [...form.elements].filter(e => e.name === 'owner_id');
     const group = form.querySelector('fieldset'), legend = group?.firstElementChild;
     const radios = [...(group?.querySelectorAll('input') ?? [])];
-    const active = document.activeElement, ring = getComputedStyle(active);
+    const active = document.activeElement, focusCss = getComputedStyle(active);
     return {marks, root: [root.scrollWidth, root.clientWidth],
         picked: owners.flatMap(e => e.tagName === 'SELECT'
             ? [...e.selectedOptions].map(o => [o.value, o.text]) : e.checked
             ? [[e.value, [...e.labels].map(l => l.innerText.trim()).join()]] : []),
         focus: [active.getAttribute('value'), dialog.contains(active),
-            ring.outlineStyle !== 'none' && parseFloat(ring.outlineWidth) > 0],
+            focusCss.outlineStyle !== 'none' && parseFloat(focusCss.outlineWidth) > 0],
         sent: new FormData(form).getAll('owner_id'), fields: owners.length,
         refused: form.refused ??= (form.addEventListener('invalid',
             e => form.refused.push(e.target.value), true), []),
