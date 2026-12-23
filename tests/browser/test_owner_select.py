@@ -20,12 +20,15 @@ from tests.ui.factories import Firm, add_member, assign
 pytestmark = pytest.mark.browser
 
 EVENT = ["type", "aggregate_type", "aggregate_id", "tenant_id", "actor_id", "payload"]
-# `marks`: each painted copy of the token in the form (never an <option>), read at rest.
+# `marks`: each painted copy of the token in the form (never an <option>).
+# `steady`: the pose held for two frames, and still holds once everything is measured.
 STATE = """async (form, token) => {
     const dialog = form.closest('dialog'), root = document.documentElement;
     const shown = {visibilityProperty: true, opacityProperty: true};
     const pose = () => JSON.stringify([scrollX, scrollY, innerWidth, innerHeight,
-        dialog.scrollTop, dialog.getBoundingClientRect(), document.activeElement.id]);
+        [...document.querySelectorAll('*')].filter(el => el.contains(dialog)
+            || dialog.contains(el)).map(el => [el === document.activeElement,
+            el.scrollLeft, el.scrollTop, el.getBoundingClientRect()])]);
     await document.fonts.ready;
     let still = 0, last = pose();
     for (let frame = 0; frame < 90 && still < 2; frame++) {
@@ -66,8 +69,7 @@ STATE = """async (form, token) => {
     const group = form.querySelector('fieldset'), legend = group?.firstElementChild;
     const radios = [...(group?.querySelectorAll('input') ?? [])];
     const active = document.activeElement, ring = getComputedStyle(active);
-    return {marks, steady: [still === 2, last === pose()],
-        root: [root.scrollWidth, root.clientWidth],
+    return {marks, root: [root.scrollWidth, root.clientWidth],
         picked: owners.flatMap(e => e.tagName === 'SELECT'
             ? [...e.selectedOptions].map(o => [o.value, o.text]) : e.checked
             ? [[e.value, [...e.labels].map(l => l.innerText.trim()).join()]] : []),
@@ -89,13 +91,15 @@ STATE = """async (form, token) => {
                 && e.offsetWidth * e.offsetHeight > 0 && e.checkVisibility(shown)];
         }),
         checks: radios.map(e => [e.checked, e.defaultChecked]),
-        missing: radios.map(e => e.validity.valueMissing)};
+        missing: radios.map(e => e.validity.valueMissing),
+        steady: [still === 2, last === pose()]};
 }"""
 
 
 def _painted(seen: Seen, token: str) -> None:
-    """The token is painted once, every character of it, inside every box it sits in."""
+    """At rest, the token is painted once, each character inside every box around it."""
     marks = seen["marks"]
+    assert seen["steady"] == [True, True], f"not at rest: {seen['steady']}"
     painted = [[mark["text"], sum(map(bool, mark["chars"]))] for mark in marks]
     assert painted == [[token, len(token)]], f"{seen['picked']} painted {marks}"
     assert not marks[0]["out"], str(marks[0])
@@ -162,6 +166,7 @@ class Scene:
     def census(self, roster: list[User], saved: User | None) -> None:
         """One required radio per eligible member, in order; only `saved` is checked."""
         seen, nobody = self.state(roster[0].email), saved is None
+        assert seen["steady"] == [True, True], f"not at rest: {seen['steady']}"
         assert seen["legend"] == [1, "LEGEND", "Responsável", True], str(seen)
         fixed = ["radio", "owner_id", True, False, True, True]
         rows = [[*fixed[:2], str(m.pk), *fixed[2:], m.email, True] for m in roster]
@@ -181,7 +186,7 @@ class Scene:
             self.form.get_by_role("button", name="Atribuir", exact=True).click()
         new = self.sent[before:]
         assert len(new) == 1, [post.url for post in new]
-        body, answer = parse_qs(new[0].post_data or ""), new[0].response()
+        body = parse_qs(new[0].post_data or "", keep_blank_values=True)
         action = reverse("cycle-exception-action", args=[self.problem.pk])
         urls = [new[0].url, landing.value.url, page.url]
         paths = [urlsplit(url)._replace(scheme="", netloc="").geturl() for url in urls]
@@ -189,7 +194,8 @@ class Scene:
         assert paths == [f"{action}?origem={self.origin}", there, self.target], paths
         want = {"action": ["assign"], "expected_version": [str(version)]}
         want |= {"origin": [self.origin], "owner_id": [str(member.pk)]}
-        assert (len(body.pop("csrfmiddlewaretoken")), body) == (1, want), body
+        token, answer = body.pop("csrfmiddlewaretoken", []), new[0].response()
+        assert ([*map(bool, token)], body) == ([True], want), body
         assert answer is not None
         found = (answer.status, answer.headers.get("location"), landing.value.status)
         assert found == (302, self.target, 200), found
@@ -208,6 +214,7 @@ def _reads(scene: Scene, viewer: User, staff: User) -> None:
     for _ in range(12):
         if scene.state(staff.email)["focus"][0] != str(staff.pk):
             page.keyboard.press("Tab")
+    assert scene.chosen(staff)["focus"] == [str(staff.pk), True, True]
     for key, member in (("ArrowUp", viewer), ("ArrowDown", staff)):
         page.keyboard.press(key)
         assert scene.chosen(member)["focus"] == [str(member.pk), True, True]
@@ -221,9 +228,9 @@ def _reads(scene: Scene, viewer: User, staff: User) -> None:
         scene.enter()
         scene.census([viewer], None)
         scene.form.get_by_role("button", name="Atribuir", exact=True).click()
-        seen = scene.state(viewer.email)
-        heard = (seen["refused"], seen["missing"], scene.sent, scene.cut())
-        assert heard == ([str(viewer.pk)], [True], [], original), heard[:3]
+        at = scene.state(viewer.email)
+        heard = (at["steady"], at["refused"], at["missing"], scene.sent, scene.cut())
+        assert heard == ([True, True], [str(viewer.pk)], [True], [], original)
         scene.form.locator("fieldset label").click()
         scene.chosen(viewer)
         scene.leave(staff)
