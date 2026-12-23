@@ -66,6 +66,9 @@ __all__ = [
 FREE: Final = frozenset({"SP-TERMO", "SP-SIT-P"})
 COMPLETE_401: Final = "serpro_401"
 TERMO_EXPIRED: Final = "termo_expirado"
+TERMO_WIRE_REFUSALS: Final = frozenset(
+    {"codificacao_nao_permitida", "resposta_invalida", "resposta_excede_limite"}
+)
 # Every way the nested termo re-submission can refuse before or during its send.
 RECOVERY_REFUSALS: Final = (
     TransportFailure,
@@ -256,9 +259,20 @@ class SerproAdapter:
         self.response = None
         self.termo = None
         try:
-            self.response = self.transport.send(
-                dispatch.receipt.operation, self._request(dispatch)
-            )
+            request = self._request(dispatch)
+            try:
+                self.response = self.transport.send(dispatch.receipt.operation, request)
+            except TransportFailure as error:
+                # Only this send asked SERPRO: a 2xx reply it refused to read does not
+                # decide the termo. Preparing the request, the token broker included,
+                # asked nothing, and keeps the result below.
+                if (
+                    dispatch.receipt.operation == "SP-TERMO"
+                    and error.status in range(200, 300)
+                    and error.code in TERMO_WIRE_REFUSALS
+                ):
+                    return replace(error.result(), state=CallState.UNCERTAIN)
+                raise
             result = classify(dispatch.receipt.operation, self.response)
         except TransportFailure as error:
             return error.result()
