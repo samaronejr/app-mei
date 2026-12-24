@@ -18,13 +18,16 @@ from django.db import connection
 from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
+from apps.cycles.completion_checks import completion_items
 from apps.cycles.effects.executors import ExecutionResult, execute
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.manifest import ActionKind
 from apps.cycles.evidence import PORTAL_SERVABLE_STATES, DocumentIntake, RequestState
+from apps.cycles.evidence_index import capture_index, index_current
 from apps.cycles.fiscal_material import snapshot_rows
 from apps.cycles.models import ActionProposal, Approval, CycleEvent, EvidenceIndex
 from apps.cycles.records import Exception as CycleException
+from apps.cycles.services import approvals
 from apps.cycles.services.approvals import DecisionResult, approve, propose, revalidate
 from apps.cycles.services.completion import propose_reopen
 from apps.cycles.services.proposed_transitions import propose_waiver
@@ -35,7 +38,7 @@ from apps.integrations.focus.capture_wire import response_key
 from apps.integrations.serpro.pgmei import obtain_das_guide
 from apps.integrations.sync_models import SyncRun
 from apps.obligations.models import Document, FiscalDocument, FiscalRevision
-from tests.cycles.completion_fixtures import approved_completion
+from tests.cycles.completion_fixtures import CompletionSetup, approved_completion
 from tests.cycles.document_fixtures import reviewed
 from tests.cycles.fiscal_review_fixtures import other_cycle
 from tests.cycles.join_guide_fixtures import review_input
@@ -502,7 +505,6 @@ if TYPE_CHECKING:
 
     from apps.cycles.evidence import EvidenceRequest
     from apps.cycles.records import ServiceCycle
-    from tests.cycles.completion_fixtures import CompletionSetup
 
 
 def period(cycle: ServiceCycle) -> EvidenceRequest:
@@ -520,6 +522,9 @@ def _service(world: CaptureWorld, version: int = 1) -> FiscalDocument:
     payload = nfse()
     if version == 2:
         payload = payload.replace(b"2026-09-01", b"2026-10-01")
+    if version == 3:
+        ours, other = world.setup.graph.client.cnpj, world.setup.other_client.cnpj
+        payload = payload.replace(ours.encode(), other.encode())
     ingest(
         world.setup,
         version=version,
@@ -1645,6 +1650,80 @@ def test_bound_period_refuses_changed_input(
         fence = approve if pending else execute
         result = fence(owner, proposal.pk, expected_version=proposal.version)
         assert_refusal(owner, result, before)
+
+
+def _closing(world: CaptureWorld, state: str, *, indexed: bool) -> ActionProposal:
+    cycle, graph = world.setup.cycle, world.setup.graph
+    publication_author(world)
+    with tenant_context(world.tenant_id):
+        cycle.refresh_from_db()
+        cycle.state = "em_execucao"
+        cycle.save(update_fields=["state"])
+        if indexed:
+            capture_index(graph.actor, cycle.pk, expected_version=cycle.version)
+        # Every item the page would list now, justified one by one.
+        reasons = {item.key: "OK" for item in completion_items(cycle)}
+        setup = CompletionSetup(graph, cycle)
+        return approved_completion(setup, state=state, reasons=reasons, capture=False)
+
+
+@pytest.mark.parametrize("version", [2, 3], ids=["moved", "divergent"])
+@pytest.mark.parametrize("kind", ["summary", "concluido", "encerrado_com_pendencias"])
+def test_on_demand_request_binds_held_document(
+    world: CaptureWorld, kind: str, version: int
+) -> None:
+    owner, peer = world.setup.graph.actor, world.setup.cycle
+    _service(world)
+    # Captured before this cycle opened, so no refresh has created its request.
+    world.setup.cycle = cycle = other_cycle(world)
+    with tenant_context(world.tenant_id):
+        rows = cycle.requests.filter(purpose=PERIOD)
+        assert not rows.exists()
+    if kind != "encerrado_com_pendencias":
+        with tenant_context(world.tenant_id):
+            capture_index(owner, cycle.pk, expected_version=cycle.version)
+        p = post_action(world, period_summary="on")
+        with tenant_context(world.tenant_id):
+            if kind == "summary":
+                p = approve(owner, p.pk, expected_version=p.version).proposal
+            else:
+                approvals.cancel(owner, p.pk, expected_version=p.version)
+    if kind != "summary":
+        # One closing reuses the cancelled summary's request, the other creates it.
+        p = _closing(world, kind, indexed=kind == "concluido")
+    with tenant_context(world.tenant_id):
+        assert revalidate(owner, p.pk).executable
+        # Only the captures above: no publication, and no reuse, writes an index.
+        generations = {"summary": 1, "concluido": 2}.get(kind, 0)
+        assert cycle.evidence_indexes.count() == generations
+        cuts = [_checkpoint(row) for row in (period(peer), *rows)]
+        before = sealed(p)
+    _service(world, version)
+    with tenant_context(world.tenant_id):
+        result = execute(owner, p.pk, expected_version=p.version)
+        assert_refusal(owner, result, before)
+        # The capture writer cut the peer's period: an independent oracle.
+        assert cuts[0]["local"]
+        assert cuts == cuts[:1] * 2
+        assert rows.get().version == 2
+
+
+@pytest.mark.parametrize("state", ["concluido", "encerrado_com_pendencias"])
+def test_own_request_keeps_index_current(world: CaptureWorld, state: str) -> None:
+    _service(world)
+    world.setup.cycle = cycle = other_cycle(world)
+    if state != "concluido":
+        post_action(world)  # an open effect, so the page lists one item
+    p = _closing(world, state, indexed=True)
+    with tenant_context(world.tenant_id):
+        assert index_current(cycle)
+        events = CycleEvent.objects.filter(cycle=cycle, type="evidence.indexed")
+        log = [(e.payload["index_id"], e.payload["digest"], e.actor_id) for e in events]
+        indexes = cycle.evidence_indexes.values_list("pk", "digest", "created_by")
+        own = [(str(pk), digest, author) for pk, digest, author in indexes]
+        assert sorted(own) == sorted(log)
+        owner = world.setup.graph.actor
+        assert execute(owner, p.pk, expected_version=p.version).executed
 
 
 def direct(
