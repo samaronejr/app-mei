@@ -16,12 +16,10 @@
         <input type="hidden" name="action" value="assign">
         <input type="hidden" name="expected_version" value="{{ row.exception.version }}">
         <input type="hidden" name="origin" value="{{ origin }}">
-        <div>
-          <label class="ui-field-label" for="owner-{{ row.exception.pk }}">Responsável</label>
-          <select class="ui-field-input" id="owner-{{ row.exception.pk }}" name="owner_id" required>
-            {% for member in row.roster %}<option value="{{ member.user_id }}"{% if member.user_id == row.exception.owner_id %} selected{% endif %}>{{ member.user.get_full_name|default:member.user.email }}</option>{% endfor %}
-          </select>
-        </div>
+        <fieldset class="grid w-full min-w-0 grid-cols-1">
+          <legend class="ui-field-label">Responsável</legend>
+          {% for member in row.roster %}<label class="flex items-start gap-2 py-2" for="owner-{{ row.exception.pk }}-{{ member.user_id }}"><input class="mt-1 shrink-0" type="radio" id="owner-{{ row.exception.pk }}-{{ member.user_id }}" name="owner_id" value="{{ member.user_id }}" required{% if member.user_id == row.exception.owner_id %} checked{% endif %}><span class="min-w-0 break-words">{{ member.user.get_full_name|default:member.user.email }}</span></label>{% endfor %}
+        </fieldset>
         <button class="ui-btn ui-btn-quiet" type="submit">Atribuir</button>
       </form>
       {% endif %}
