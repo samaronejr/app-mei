@@ -14,12 +14,13 @@ from enum import StrEnum, auto
 from typing import Final
 
 from django.db.models import QuerySet
-from django.utils import formats
+from django.utils import formats, timezone
 
 from apps.accounts.models import User
 from apps.authz.services import can
 from apps.clients.models import ClientCompany
 from apps.core.flags import tenant_has
+from apps.core.templatetags.ptbr import BRT
 from apps.integrations.authority import (
     CAPTURE_FLAG,
     FEDERAL_FLAG,
@@ -112,7 +113,12 @@ class AuthorityPanel:
 
 
 def _date(value: dt.date | dt.datetime | None) -> str:
-    return formats.date_format(value, "d/m/Y") if value else ""
+    """Format a date for the firm, reading an instant in São Paulo local time."""
+    if not value:
+        return ""
+    if isinstance(value, dt.datetime):
+        value = timezone.localtime(value, BRT).date()
+    return formats.date_format(value, "d/m/Y")
 
 
 def _person(user: User | None) -> str:
