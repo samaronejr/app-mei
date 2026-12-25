@@ -4,6 +4,7 @@ from datetime import timedelta
 from html.parser import HTMLParser
 
 import pytest
+from django import forms
 from django.urls import reverse
 
 from apps.briefing import providers, queries
@@ -92,6 +93,13 @@ def _people(firm: Firm, chosen: str = "") -> list[Option]:
         (str(firm.accountant.pk), firm.accountant.email),
     ]
     return [(value, label, value == chosen) for value, label in options]
+
+
+def _choices(name: str) -> list[tuple[str, str]]:
+    field = BriefingFilterForm.base_fields[name]
+    assert isinstance(field, forms.ChoiceField)
+    assert isinstance(field.choices, list)
+    return [(str(value), str(label)) for value, label in field.choices]
 
 
 def test_plain_page_offers_everyone() -> None:
@@ -207,7 +215,7 @@ def test_an_invalid_person_is_refused_and_not_offered() -> None:
 
 def test_the_other_filters_are_unchanged() -> None:
     firm = _two_people()
-    query = {"servico": str(BriefingFilterForm.base_fields["servico"].choices[1][0])}
+    query = {"servico": _choices("servico")[1][0]}
 
     response = firm.as_owner().get(reverse("dashboard"), query)
 
@@ -216,6 +224,6 @@ def test_the_other_filters_are_unchanged() -> None:
     for name in ("escopo", "servico", "regime", "estado", "motivo", "fonte"):
         # Nothing is sent for the queue, so neither of its options is marked.
         assert drawn[name] == [
-            (str(value), str(label), str(value) == query.get(name, ""))
-            for value, label in BriefingFilterForm.base_fields[name].choices
+            (value, label, value == query.get(name, ""))
+            for value, label in _choices(name)
         ], name
