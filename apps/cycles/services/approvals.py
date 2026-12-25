@@ -54,6 +54,7 @@ from apps.cycles.effects.markers import MarkerState, Receipt, marker_state
 from apps.cycles.effects.stored import stored_input
 from apps.cycles.errors import IllegalTransition, MarkerConflict, VersionConflict
 from apps.cycles.evidence import RequestPurpose
+from apps.cycles.fiscal_period_inputs import _local
 from apps.cycles.models import (
     ActionProposal,
     Approval,
@@ -65,6 +66,7 @@ from apps.cycles.models import (
 from apps.cycles.services.cycle import (
     OPEN_STATES,
     check_version,
+    emit,
     require_enabled,
     tenant_id,
 )
@@ -508,11 +510,29 @@ def _select_period(scope: LockedScope, spec: ProposalInput) -> ProposalInput:
         if spec.period_summary:
             raise PermissionDenied
         return spec
+    from apps.cycles.completion_sources import lock_index_subjects  # noqa: PLC0415
+    from apps.cycles.evidence_index import freeze_index, index_current  # noqa: PLC0415
+
+    purpose = RequestPurpose.PERIOD_FISCAL_DOCUMENTS
+    creates = completion and not scope.cycle.requests.filter(purpose=purpose).exists()
+    if creates:
+        # Observation writers hold only the subject, so fence it before this read.
+        lock_index_subjects(scope.cycle, spec.observation_ids)
+    indexed = creates and index_current(scope.cycle)
     request = ensure_internal_request(
         scope.cycle,
-        RequestPurpose.PERIOD_FISCAL_DOCUMENTS,
-        initial_period_input={"local": {}, "shared": {}},
+        purpose,
+        initial_period_input={"local": _local(scope.cycle), "shared": {}},
     )
+    if indexed:
+        # This closing's own request may not outdate the index it was offered with.
+        index = freeze_index(scope.actor, scope.cycle)
+        emit(
+            scope.cycle,
+            scope.actor,
+            "evidence.indexed",
+            payload={"index_id": str(index.pk), "digest": index.digest},
+        )
     return replace(
         spec,
         evidence_request_ids=tuple(sorted({*spec.evidence_request_ids, request.pk})),
