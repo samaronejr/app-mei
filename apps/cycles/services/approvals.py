@@ -30,6 +30,7 @@ from apps.clients.models import (
     ClientContact,
     ClientStatus,
 )
+from apps.core.flags import tenant_row_has
 from apps.cycles.effects.build import (
     BuildError,
     ManifestContext,
@@ -37,18 +38,23 @@ from apps.cycles.effects.build import (
     initiation_capability,
     lock_sources,
 )
+from apps.cycles.effects.fiscal_bindings import fiscal_digest, frozen_digest
 from apps.cycles.effects.guards import dispatch_started
 from apps.cycles.effects.inputs import ProposalDraft, ProposalInput
 from apps.cycles.effects.invalidation import (
+    Change,
     Impact,
     InvalidationReason,
     RevalidationContext,
+    assess_changes,
     compare_manifests,
 )
 from apps.cycles.effects.manifest import ActionKind, EffectManifestV1
 from apps.cycles.effects.markers import MarkerState, Receipt, marker_state
 from apps.cycles.effects.stored import stored_input
 from apps.cycles.errors import IllegalTransition, MarkerConflict, VersionConflict
+from apps.cycles.evidence import RequestPurpose
+from apps.cycles.fiscal_period_inputs import _local
 from apps.cycles.models import (
     ActionProposal,
     Approval,
@@ -60,10 +66,12 @@ from apps.cycles.models import (
 from apps.cycles.services.cycle import (
     OPEN_STATES,
     check_version,
+    emit,
     require_enabled,
     tenant_id,
 )
 from apps.cycles.services.exceptions import open_exception
+from apps.cycles.services.requests import ensure_internal_request
 from apps.delivery.policy import BusinessIntent
 from apps.obligations.models import SourceObservation
 from apps.tenants.models import Tenant
@@ -375,7 +383,10 @@ def _invalidate(
 
 
 def _manifest(
-    scope: LockedScope, proposal: ActionProposal, spec: ProposalInput
+    scope: LockedScope,
+    proposal: ActionProposal,
+    spec: ProposalInput,
+    pin: str | None,
 ) -> tuple[EffectManifestV1, datetime]:
     if spec.action_kind is ActionKind.CYCLE_COMPLETION:
         from apps.cycles.completion_sources import lock_index_subjects  # noqa: PLC0415
@@ -412,24 +423,30 @@ def _manifest(
     return build_manifest(
         proposal,
         spec,
-        ManifestContext(scope.cycle, scope.tenant, sources, scope.authorities, now),
+        ManifestContext(
+            scope.cycle, scope.tenant, sources, scope.authorities, now, pin
+        ),
     ), now
 
 
 def _revalidate(
-    scope: LockedScope,
-    proposal: ActionProposal,
-    spec: ProposalInput,
-    decisions: tuple[Approval, ...],
+    locked: LockedProposal,
     *,
     decision_capability: str | None = None,
 ) -> DecisionResult:
+    scope, proposal, spec, decisions, marker, _receipt = locked
     if proposal.state in TERMINAL_STATES:
         return DecisionResult(
             proposal, (InvalidationReason("proposal_terminal", Impact.INVALIDATE),)
         )
+    # Already queued work keeps its existing per-key dispatch checks. Only
+    # unexecuted effects consume a fresh fiscal cut on this fence.
+    previous = frozen_digest(proposal, spec)
+    pin = previous
+    if previous is not None and marker is MarkerState.ABSENT:
+        pin = fiscal_digest(scope.cycle, spec)
     try:
-        live, now = _manifest(scope, proposal, spec)
+        live, now = _manifest(scope, proposal, spec, pin)
         reasons = compare_manifests(
             bytes(proposal.manifest_bytes),
             live.canonical_bytes(),
@@ -440,6 +457,8 @@ def _revalidate(
     except BuildError as error:
         now = timezone.now()
         reasons = (InvalidationReason(error.code, Impact.INVALIDATE),)
+        if pin != previous:
+            reasons += assess_changes(spec.action_kind, (Change.FISCAL,))
     if decision_capability is not None:
         # Source fences can block after the entry check. A snapshot describes
         # authority; it never grants authority that expired during that wait.
@@ -480,6 +499,44 @@ def _unstarted(proposal: ActionProposal) -> None:
     ):
         msg = "Este efeito já foi iniciado. Cancelar a proposta não desfaz a execução."
         raise IllegalTransition(msg)
+
+
+def _select_period(scope: LockedScope, spec: ProposalInput) -> ProposalInput:
+    """Only an authorized new proposal may create the firm's private request."""
+    completion = spec.action_kind is ActionKind.CYCLE_COMPLETION and not spec.reopen
+    if not spec.period_summary and not completion:
+        return spec
+    if not tenant_row_has(scope.tenant, "document_capture"):
+        if spec.period_summary:
+            raise PermissionDenied
+        return spec
+    from apps.cycles.completion_sources import lock_index_subjects  # noqa: PLC0415
+    from apps.cycles.evidence_index import freeze_index, index_current  # noqa: PLC0415
+
+    purpose = RequestPurpose.PERIOD_FISCAL_DOCUMENTS
+    creates = completion and not scope.cycle.requests.filter(purpose=purpose).exists()
+    if creates:
+        # Observation writers hold only the subject, so fence it before this read.
+        lock_index_subjects(scope.cycle, spec.observation_ids)
+    indexed = creates and index_current(scope.cycle)
+    request = ensure_internal_request(
+        scope.cycle,
+        purpose,
+        initial_period_input={"local": _local(scope.cycle), "shared": {}},
+    )
+    if indexed:
+        # This closing's own request may not outdate the index it was offered with.
+        index = freeze_index(scope.actor, scope.cycle)
+        emit(
+            scope.cycle,
+            scope.actor,
+            "evidence.indexed",
+            payload={"index_id": str(index.pk), "digest": index.digest},
+        )
+    return replace(
+        spec,
+        evidence_request_ids=tuple(sorted({*spec.evidence_request_ids, request.pk})),
+    )
 
 
 def _completion_inputs(
@@ -617,7 +674,7 @@ def propose(
         stored_input(previous)
     elif draft.previous_id is not None:
         raise Http404
-    spec = _completion_inputs(scope, spec, previous)
+    spec = _completion_inputs(scope, _select_period(scope, spec), previous)
     _require_validity(expires_at, not_before, timezone.now())
     proposal = ActionProposal(
         tenant=scope.tenant,
@@ -632,7 +689,10 @@ def propose(
         expires_at=expires_at,
         not_before=not_before,
     )
-    manifest, now = _manifest(scope, proposal, spec)
+    pin = fiscal_digest(scope.cycle, spec)
+    if pin is not None:
+        proposal.input_spec["fiscal_version"] = "v1"
+    manifest, now = _manifest(scope, proposal, spec, pin)
     # A fiscal batch's builder may shorten the validity to its legal window.
     expires_at = proposal.expires_at = manifest.expires_at
     _require_validity(expires_at, not_before, now)
@@ -668,11 +728,10 @@ def approve(
     self_approval_acknowledged: bool = False,
 ) -> DecisionResult:
     """Append one independent decision, or persist why its exact effects changed."""
-    scope, proposal, spec, decisions, _state, _receipt = _fenced_proposal(
-        actor, proposal_id, expected_version, _may_decide
-    )
+    locked = _fenced_proposal(actor, proposal_id, expected_version, _may_decide)
+    scope, proposal, spec, decisions, _state, _receipt = locked
     _awaiting(proposal)
-    result = _revalidate(scope, proposal, spec, decisions, decision_capability=APPROVE)
+    result = _revalidate(locked, decision_capability=APPROVE)
     if proposal.state == ProposalState.INVALIDATED:
         return result
     self_approval = proposal.initiator_id == scope.actor_id
@@ -801,7 +860,7 @@ def _live_result(locked: LockedProposal) -> DecisionResult:
     makes every structural refusal first.
     """
     scope, proposal, spec, decisions, state, _receipt = locked
-    result = replace(_revalidate(scope, proposal, spec, decisions), state=state)
+    result = replace(_revalidate(locked), state=state)
     if result.live:
         approved = [
             row for row in decisions if row.decision == ApprovalDecision.APPROVE

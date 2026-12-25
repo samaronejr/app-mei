@@ -59,6 +59,7 @@ from tests.cycles.manifest_fixtures import (
     THIRD,
     manifest_example,
 )
+from tests.cycles.test_fiscal_late_changes import FISCAL, assert_refusal, sealed
 from tests.integrations.capture_fixtures import START, key
 from tests.integrations.ciencia_fixtures import (
     CienciaWorld,
@@ -68,6 +69,7 @@ from tests.integrations.ciencia_fixtures import (
     register_ciencia,
 )
 from tests.obligations.fiscal_fixtures import summary
+from tests.obligations.test_fiscal_documents import ingest
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -393,8 +395,37 @@ def _supersede_authority(world: CienciaWorld, status: str, *, evidence: bool) ->
         )
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("case", ["pending-ineligible", "last-ineligible"])
+def test_changed_ciencia_refuses_before_effect(world: CienciaWorld, case: str) -> None:
+    proposal = world.proposal()
+    selected = world.documents[0 if case == "pending-ineligible" else -1]
+    revision = selected.current_revision_id
+    assert str(selected.pk) in proposal.input_spec["fiscal_documents"]
+    ingest(
+        world.capture.setup,
+        binding=world.capture.link,
+        version=101,
+        head_summary={**summary(), "chNFe": selected.document_key},
+        fiscal_state="cancelada",
+    )
+    with tenant_context(world.tenant_id):
+        selected.refresh_from_db()
+        assert selected.current_revision_id != revision
+        assert selected.fiscal_state == "cancelada"
+        before = sealed(proposal)
+        assert not Approval.objects.filter(proposal=proposal).exists()
+        result = approve(
+            world.graph.actor, proposal.pk, expected_version=proposal.version
+        )
+        proposal.refresh_from_db()
+        assert proposal.invalidation_reasons == ["fiscal_document_ineligible", FISCAL]
+        assert_refusal(world.graph.actor, result, before)
+    assert world.calls() == []
+
+
 INVALIDATED = {
-    "revision": ["documents_changed", "payload_changed"],
+    "revision": ["documents_changed", "payload_changed", "documento_fiscal_alterado"],
     "authority": ["ciencia_authority_missing"],
     "environment": ["fiscal_document_ineligible"],
     "binding": ["payload_changed"],
@@ -425,6 +456,7 @@ def test_execution_invalidates_changed_approved_inputs_before_queuing(
             ClientProviderLink.objects.filter(pk=link.pk).update(
                 provider_company_ref="1"
             )
+        before = sealed(proposal)
         result = outcome(
             lambda: execute(
                 world.graph.staff, proposal.pk, expected_version=proposal.version
@@ -432,7 +464,11 @@ def test_execution_invalidates_changed_approved_inputs_before_queuing(
         )
         assert isinstance(result, ExecutionResult), result
         assert (result.proposal.state, result.executed) == ("invalidada", False)
+        proposal.refresh_from_db()
+        assert proposal.invalidation_reasons == INVALIDATED[change]
         assert result.proposal.invalidation_reasons == INVALIDATED[change]
+        if change == "revision":
+            assert_refusal(world.graph.actor, result, before)
         assert not ActionExecution.objects.filter(proposal=proposal).exists()
         assert not OutboundMessage.objects.filter(proposal_id=proposal.pk).exists()
         events = CycleEvent.objects.filter(aggregate_id=proposal.pk)
@@ -464,6 +500,37 @@ def test_owner_revalidates_the_changed_focus_company_ref(world: CienciaWorld) ->
 # 22-07a: an approved batch is only queued, inside the execution transaction.
 
 REGISTRATION = b'{"tipo":"ciencia"}'
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("case", ["exact"])
+def test_executed_batch_preserves_receipt_on_drift(
+    world: CienciaWorld, case: str
+) -> None:
+    proposal = world.queued()
+    calls = world.calls()
+    assert len(calls) == len(world.documents) == 3
+    assert all(c.state == "na_fila" and not c.attempts for c in calls)
+    assert all(c.dispatch_started_at is None for c in calls)
+    assert {c.fiscal_revision_id for c in calls} == {
+        doc.current_revision_id for doc in world.documents
+    }
+    with tenant_context(world.tenant_id):
+        before = sealed(proposal)
+    world.ingest_summary(total="1700.25")
+    with tenant_context(world.tenant_id):
+        result = execute(
+            world.graph.staff, proposal.pk, expected_version=proposal.version
+        )
+        assert (result.executed, result.replayed) == (True, True)
+        assert sealed(proposal) == before
+        assert not proposal.invalidation_reasons
+        # A queued batch keeps its frozen pin: drift is never re-cut as fiscal here.
+        replay = revalidate(world.graph.actor, proposal.pk)
+        assert [reason.code for reason in replay.reasons] == [
+            "documents_changed",
+            "payload_changed",
+        ]
 
 
 def _key(*parts: JSONValue) -> str:

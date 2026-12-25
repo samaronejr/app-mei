@@ -126,6 +126,7 @@ class ManifestContext:
     sources: LiveSources
     authorities: dict[UUID, Authority]
     now: datetime
+    fiscal_binding: str | None = None
 
 
 def initiation_capability(kind: str) -> str:
@@ -712,6 +713,8 @@ def build_manifest(
         authorization["client_authority"] = binding.authority
         destination = binding.destination
         payload = {**binding.payload, "document_details": details}
+    if context.fiscal_binding is not None:
+        payload["fiscal_binding"] = context.fiscal_binding
     return EffectManifestV1(
         tenant_id=str(proposal.tenant_id),
         client_id=str(proposal.client_id),

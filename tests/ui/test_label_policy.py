@@ -87,6 +87,7 @@ PT_BR_LABELS: Final[frozenset[str]] = frozenset(
         "Prazo",
         "Próxima cobrança",
         "Publicação anterior revisada",
+        "Publicar resumo fiscal do período",
         "Razão social",
         "Receber resumo diário por e-mail",
         "Regime",
