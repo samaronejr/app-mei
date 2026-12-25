@@ -26,10 +26,11 @@ import inspect
 import json
 import re
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import replace
+from dataclasses import astuple, dataclass, replace
 from datetime import datetime, timedelta
 from multiprocessing import get_context
 from typing import TYPE_CHECKING, Any, Final, Never
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -56,7 +57,11 @@ from apps.integrations import (
     call_protocol,
     call_state,
     firm_calls,
+    provider_journal,
     provider_replay,
+    token_broker,
+    transport,
+    transport_wire,
 )
 from apps.integrations import tasks as guide_tasks
 from apps.integrations.authority import head_record, revoke_authority
@@ -85,6 +90,7 @@ from apps.integrations.operator_alerts import (
 from apps.integrations.platform_models import OperatorAlert, SerproPlatformHold
 from apps.integrations.serpro import authorization as termo_writer
 from apps.integrations.serpro import payments, pgmei, reauthentication, sitfis_tasks
+from apps.integrations.serpro.adapter import Parties, SerproAdapter, build_request
 from apps.integrations.serpro.authorization import TermoSubmission, submit_termo
 from apps.integrations.serpro.denials import DenialCause
 from apps.integrations.serpro.models import (
@@ -95,6 +101,8 @@ from apps.integrations.serpro.models import (
 from apps.integrations.serpro.models import FirmProviderReservation as FirmSlot
 from apps.integrations.serpro.termo_state import termo_head, termo_in_force
 from apps.integrations.serpro.work import PROC_MISSING, UNCERTAIN, firm_block
+from apps.integrations.transport import ProviderTransport
+from apps.integrations.transport_types import TransportFailure
 from apps.obligations.models import (
     Document,
     FederalConsultation,
@@ -104,11 +112,12 @@ from apps.obligations.models import (
 from apps.tenants.admin import MembershipAdmin
 from apps.tenants.billing_models import UsageRecord
 from apps.tenants.models import Membership, Tenant, TenantRole
-from tests.fakes.provider import Reply
+from tests.fakes.provider import Reply, ScriptedProvider, permitted_send, wire_window
 from tests.fakes.serpro import FakeSerpro
 from tests.integrations import pagtoweb_support, pgmei_support, sitfis_support
 from tests.integrations import test_call_lock_modes as modes
 from tests.integrations import test_call_lock_order as order
+from tests.integrations import test_lock_order_parents as catalog
 from tests.integrations import test_pagtoweb_locked_pages as page_cells
 from tests.integrations.abandoned_lease_worker import (
     CRASH_AFTER_WRITE,
@@ -126,15 +135,18 @@ from tests.integrations.lifecycle_support import (
 from tests.integrations.lock_order_support import (
     RETURNED,
     Gate,
+    Lock,
     LockRecorder,
     Session,
     conform,
     edge,
+    judge,
     lock_on,
     race,
 )
 from tests.integrations.pagtoweb_support import World, world
 from tests.integrations.pgmei_support import GuideWorld, _member, guide_world
+from tests.integrations.serpro_support import CONTRATANTE, FIRM
 from tests.integrations.sitfis_support import World as ReportWorld
 from tests.integrations.sitfis_support import _open_cycle, clock
 from tests.integrations.sitfis_support import world as report_world
@@ -142,7 +154,8 @@ from tests.integrations.test_pagtoweb_ownership import access
 from tests.integrations.test_serpro_denials import _second_client
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
+    from datetime import date
     from pathlib import Path
 
     from pytest_django.fixtures import SettingsWrapper
@@ -151,6 +164,7 @@ if TYPE_CHECKING:
     from apps.integrations.call_contracts import CallResult, Claim
     from apps.integrations.call_dispatch import Adapter, Dispatch
     from apps.integrations.firm_calls import FirmClaim, FirmDispatch
+    from apps.integrations.transport_types import JSONValue
 
 pytestmark = pytest.mark.django_db(transaction=True)
 __all__ = ["clock", "guide_world", "report_world", "world"]
@@ -5455,6 +5469,634 @@ def test_e3b2_termo_lost_actor_preserves_recorded_submission(
     )
 
 
+# E-3c: the peer's declaration and the adapter's decision are separate contracts.
+_PARTIES: Final = Parties(CONTRATANTE, FIRM, FIRM)
+_ENCODING: Final = "codificacao_nao_permitida"
+_SIZE: Final = "resposta_excede_limite"
+_DECLARED: Final = pytest.mark.parametrize(
+    ("status", "length", "code"),
+    [(200, "5242881", _SIZE), (299, "invalid", "resposta_invalida")],
+    ids=["oversize-200", "invalid-299"],
+)
+
+
+@_DECLARED
+def test_e3c_declared_boundary(status: int, length: str, code: str) -> None:
+    request = build_request("SP-TERMO", _PARTIES, {"xml": "PHRlcm1vLz4="})
+    reply = Reply(status, b"", (("Content-Length", length),), declared_length=False)
+    with FakeSerpro((reply,)) as peer, pytest.raises(TransportFailure) as caught:
+        permitted_send(
+            ProviderTransport("serpro", "fake", peer.origin), "SP-TERMO", request
+        )
+
+    assert [(r.method, r.path) for r in peer.requests] == [("POST", "/Apoiar")]
+    assert not peer.replies
+    # A reset or a later body read is not delivery to the declaration check.
+    frame = caught.traceback[-1].frame
+    assert frame.code.raw is transport_wire._check_declared.__code__
+    response = frame.f_locals["response"]
+    assert response.raw.headers.getlist("Content-Length") == [length]
+    assert (response.status_code, response.raw.tell()) == (status, 0)
+    assert astuple(caught.value.result()) == (
+        "falhou",
+        status,
+        code,
+        "desconhecido",
+        "",
+        None,
+        "",
+    )
+
+
+def _adapter_refusal(
+    operation: str, status: int | None, code: str
+) -> tuple[CallResult, bool, bool]:
+    """Synthetic dispatch only: inject the wire exception, never its result."""
+    transport = Mock(spec=ProviderTransport, environment="fake")
+    transport.send.side_effect = TransportFailure(code, status)
+    adapter = SerproAdapter(transport, _PARTIES, {"xml": "PHRlcm1vLz4="})
+    request = build_request(operation, _PARTIES, adapter.data, environment="fake")
+    dispatch = Mock()
+    dispatch.receipt.operation = operation
+    dispatch.receipt.attempt_id = uuid4()
+    dispatch.receipt.request_digest = hashlib.sha256(request.body).hexdigest()
+    result = adapter.send(dispatch)
+    transport.send.assert_called_once()
+    return result, adapter.response is None, adapter.termo is None
+
+
+@_DECLARED
+def test_e3c_declared_adapter(status: int, length: str, code: str) -> None:
+    result, empty, token_free = _adapter_refusal("SP-TERMO", status, code)
+    assert astuple(result) == ("incerta", status, code, "desconhecido", "", None, "")
+    assert empty
+    assert token_free
+
+
+@pytest.mark.parametrize(
+    ("operation", "status", "code", "state"),
+    [
+        ("SP-TERMO", 199, _ENCODING, "falhou"),
+        ("SP-TERMO", 300, _ENCODING, "falhou"),
+        ("SP-TERMO", 401, _ENCODING, "falhou"),
+        ("SP-TERMO", None, _ENCODING, "incerta"),
+        ("SP-TERMO", 200, "conexao_interrompida", "falhou"),
+        ("SP-SIT-P", 200, _ENCODING, "falhou"),
+    ],
+    ids=[
+        "below-199",
+        "above-300",
+        "outside-401",
+        "no-status",
+        "other-code-200",
+        "sit-p-200",
+    ],
+)
+def test_e3c_adapter_confinement(
+    operation: str, status: int | None, code: str, state: str
+) -> None:
+    result, empty, token_free = _adapter_refusal(operation, status, code)
+    assert astuple(result) == (state, status, code, "desconhecido", "", None, "")
+    assert empty
+    assert token_free
+
+
+# E-3c (review v2 :2256): the peer that failed decides the result, not its status
+# and code. Each row is the failing peer's reply and the adapter's result; F and U
+# are a wire failure's result, falhou or incerta, with no reply kept.
+_TOKENS: Final = Reply(
+    body=b'{"access_token":"synthetic","jwt_token":"synthetic","expires_in":60}'
+)
+_GZIP: Final = (("Content-Encoding", "gzip"),)
+_INVALID: Final = "resposta_invalida"
+# Named here, not in the test: a failing row's traceback echoes the test's source,
+# and no evidence may hold the request payload.
+_DADOS: Final[JSONValue] = {"xml": "PHRlcm1vLz4="}
+_Row = tuple[Reply, tuple[str | int | None, ...]]
+
+
+def _declaring(status: int, length: str) -> Reply:
+    return Reply(status, b"", (("Content-Length", length),), declared_length=False)
+
+
+def _streamed(size: int) -> Reply:
+    return Reply(body=b"x" * size, declared_length=False)
+
+
+def _f(status: int, code: str) -> tuple[str | int | None, ...]:
+    return ("falhou", status, code, "desconhecido", "", None, "")
+
+
+def _u(status: int | None, code: str) -> tuple[str | int | None, ...]:
+    return ("incerta", status, code, "desconhecido", "", None, "")
+
+
+# The broker client reads at most 65,536 bytes, the SERPRO send XML_LIMIT.
+_BROKER_ROWS: Final[dict[str, _Row]] = {
+    "broker-json-200": (Reply(body=b"{"), _f(200, _INVALID)),
+    "broker-gzip-200": (Reply(headers=_GZIP), _f(200, _ENCODING)),
+    "broker-length-200": (_declaring(200, "invalid"), _f(200, _INVALID)),
+    "broker-declared-299": (_declaring(299, "65537"), _f(299, _SIZE)),
+    "broker-stream-200": (_streamed(65537), _f(200, _SIZE)),
+    "broker-refused-500": (Reply(500), _u(None, "broker_recusado")),
+    "broker-shape-200": (Reply(body=b"[]"), _u(None, "broker_resposta_invalida")),
+    "broker-gzip-401": (Reply(401, headers=_GZIP), _f(401, _ENCODING)),
+}
+_PROVIDER_ROWS: Final[dict[str, _Row]] = {
+    "provider-gzip-401": (Reply(401, headers=_GZIP), _f(401, _ENCODING)),
+    # A complete reply is no wire failure: it is kept, and the termo parser refuses it.
+    "provider-json-200": (
+        Reply(body=b"{"),
+        ("incerta", 200, "resposta_termo_invalida", "nao", _sha("{"), None, ""),
+    ),
+    "provider-gzip-200": (Reply(headers=_GZIP), _u(200, _ENCODING)),
+    "provider-length-200": (_declaring(200, "invalid"), _u(200, _INVALID)),
+    "provider-declared-299": (_declaring(299, "5242881"), _u(299, _SIZE)),
+    "provider-stream-200": (_streamed(transport_wire.XML_LIMIT + 1), _u(200, _SIZE)),
+}
+
+
+@pytest.mark.parametrize("row", [*_BROKER_ROWS, *_PROVIDER_ROWS])
+def test_e3c_response_origin(monkeypatch: pytest.MonkeyPatch, row: str) -> None:
+    # Given production mode with the token broker and SERPRO as loopback peers, only
+    # the row's peer failing, and a firm-shaped SP-TERMO dispatch of the real envelope.
+    asked = row in _PROVIDER_ROWS
+    reply, expected = (_PROVIDER_ROWS if asked else _BROKER_ROWS)[row]
+    adapter = SerproAdapter(ProviderTransport("serpro", "producao"), _PARTIES, _DADOS)
+    envelope = build_request(
+        "SP-TERMO", _PARTIES, adapter.data, environment=adapter.transport.environment
+    )
+    ticket = firm_calls.FirmClaim(uuid4(), uuid4(), 1, uuid4(), 1)
+    receipt = provider_journal.FirmJournalRecord(
+        tenant_id=ticket.tenant_id,
+        authorization_id=uuid4(),
+        connection_id=uuid4(),
+        submission_id=ticket.call_id,
+        attempt_id=ticket.owner,
+        attempt_number=1,
+        fence=ticket.fence,
+        execution_epoch=ticket.execution_epoch,
+        operation="SP-TERMO",
+        operation_revision="v1",
+        operation_class="registration",
+        provider="serpro",
+        environment="producao",
+        request_key=_sha(row),
+        request_digest=hashlib.sha256(envelope.body).hexdigest(),
+        occurred_at=timezone.now(),
+    )
+    # A fresh synthetic secret per row, so that no evidence can hold it either.
+    monkeypatch.setenv("SERPRO_BROKER_SECRET", uuid4().hex)
+    with (
+        ScriptedProvider((_TOKENS,) if asked else (reply,)) as broker,
+        ScriptedProvider((reply,) if asked else ()) as serpro,
+    ):
+        monkeypatch.setattr(token_broker, "BROKER_URL", f"{broker.origin}/token")
+        monkeypatch.setitem(transport.ORIGINS, ("serpro", "producao"), serpro.origin)
+        # When the real adapter sends it once, inside one wire window.
+        with wire_window("serpro", "producao", "SP-TERMO"):
+            result = adapter.send(firm_calls.FirmDispatch(ticket, receipt))
+    # Then the broker was asked once, and SERPRO once only after the broker answered;
+    # only a complete reply is kept, never a token; and the result is the row's.
+    sent = [("POST", "/Apoiar")] if asked else []
+    assert [(r.method, r.path) for r in broker.requests] == [("POST", "/token")]
+    assert [(r.method, r.path) for r in serpro.requests] == sent
+    assert (adapter.response is not None, adapter.termo is not None) == (
+        bool(expected[4]),
+        False,
+    )
+    assert astuple(result) == expected
+
+
+_CALL: Final = FirmProviderCall._meta.db_table
+_ATTEMPT: Final = FirmAttempt._meta.db_table
+_ZERO: Final = FirmSlot._meta.db_table
+_ISSUE: Final = FirmIntegrationIssue._meta.db_table
+_BUDGET: Final = ProviderBudget._meta.db_table
+_CONNECTION: Final = ProviderConnection._meta.db_table
+_TENANT: Final = Tenant._meta.db_table
+
+
+@dataclass(frozen=True, slots=True)
+class _FirmSQL:
+    """SQL beside the lock trace, including ordinary saves that take no new lock."""
+
+    tx: int
+    pid: int
+    sql: str
+    binds: tuple[str | UUID | int | None, ...]
+
+    def bound(self, name: str) -> str | UUID | int | None:
+        [match] = re.finditer(rf'"{name}" = %s', self.sql)
+        return self.binds[self.sql[: match.start()].count("%s")]
+
+
+@contextmanager
+def _firm_trace() -> Iterator[tuple[list[list[Lock]], list[_FirmSQL]]]:
+    rows: list[_FirmSQL] = []
+    with LockRecorder().transactions() as transactions:
+
+        def record[T, C](
+            execute: Callable[..., T],
+            sql: str,
+            params: Sequence[str | UUID | int | None] | None,
+            many: bool,
+            context: C,
+        ) -> T:
+            if " FOR " in sql or sql.startswith(
+                (
+                    "SAVEPOINT",
+                    "RELEASE SAVEPOINT",
+                    "ROLLBACK",
+                    "UPDATE ",
+                    "INSERT INTO ",
+                    "DELETE ",
+                )
+            ):
+                pid = connection.connection.info.backend_pid
+                rows.append(
+                    _FirmSQL(len(transactions) - 1, pid, sql, tuple(params or ()))
+                )
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(record):
+            yield transactions, rows
+
+
+def _issue_lookup(row: _FirmSQL, call: FirmProviderCall) -> None:
+    assert (
+        row.bound("tenant_id"),
+        row.bound("connection_id"),
+        row.bound("reason"),
+    ) == (call.tenant_id, call.connection_id, UNCERTAIN)
+    assert '"state" IN (%s, %s)' in row.sql
+    assert row.binds[-2:] == ACTIVE_STATES
+    assert row.sql.endswith("FOR UPDATE")
+
+
+def _firm_parents(
+    phases: list[list[Lock]], call: FirmProviderCall, slot: FirmSlot
+) -> None:
+    """Compare ordered immediate FK identities with the independent trigger read."""
+    truth = catalog.live()
+    ids = {
+        "call_id": call.pk,
+        "connection_id": call.connection_id,
+        "authorization_id": call.authorization_id,
+        "budget_id": slot.budget_id,
+    }
+    for child in (_CALL, _ZERO, _ATTEMPT, _ISSUE):
+        events = [catalog.INSERTS]
+        if child == _CALL:
+            events.append(catalog.UPDATES)  # reserve saves the inserted row again
+        expected = []
+        for event in events:
+            for parent, columns, key in truth[event][child]:
+                assert key is not None
+                assert set(columns) == {"tenant_id", key}
+                expected.append((parent, "KEY SHARE", str(ids[key])))
+        assert [
+            (lock.table, lock.mode, lock.row)
+            for phase in phases
+            for lock in phase
+            if lock.via == child
+        ] == expected
+
+
+def _submission_order(
+    trace: tuple[list[list[Lock]], list[_FirmSQL]],
+    call: FirmProviderCall,
+    slot: FirmSlot,
+) -> None:
+    transactions, rows = trace
+    phases = [
+        tx for tx in transactions if any(k.table == _CALL and not k.via for k in tx)
+    ]
+    reserve, claim, begin, finalize = phases
+    assert [fault for tx in phases for fault in conform(tx)] == []
+    assert judge(finalize, controls=2) == []
+    _firm_parents(phases, call, slot)
+    tenant, conn, target = str(call.tenant_id), str(call.connection_id), str(call.pk)
+    controls = [
+        Lock(1, _TENANT, "NO KEY UPDATE", row=tenant),
+        Lock(2, _CONNECTION, "NO KEY UPDATE", row=conn),
+    ]
+    budget = Lock(10, "240110", "ADVISORY", row="")
+    assert [k for k in reserve if not k.via] == [
+        *controls,
+        Lock(4, _CALL, "UPDATE"),
+        Lock(4, _CALL, "INSERT", row=target),
+        budget,
+        Lock(10, _BUDGET, "UPDATE"),
+        Lock(10, _ZERO, "INSERT", row=str(slot.pk)),
+    ]
+    for phase in (claim, begin):
+        assert [k for k in phase if not k.via] == [
+            *controls,
+            Lock(4, _CALL, "UPDATE", wait=phase is begin, row=target),
+            budget,
+            Lock(10, _BUDGET, "UPDATE", row=str(slot.budget_id)),
+        ]
+    attempt = FirmAttempt.objects.get(call=call)
+    issue = FirmIntegrationIssue.objects.get(call=call)
+    assert [k for k in finalize if not k.via and k.position] == [
+        Lock(1, _TENANT, "SHARE", row=tenant),
+        Lock(2, _CONNECTION, "SHARE", row=conn),
+        Lock(4, _CALL, "UPDATE", row=target),
+        Lock(4, _ATTEMPT, "INSERT", row=str(attempt.pk)),
+        Lock(10, _ZERO, "UPDATE"),
+        Lock(11, _ISSUE, "UPDATE"),
+        Lock(11, _ISSUE, "INSERT", row=str(issue.pk)),
+    ]
+    [skip] = [r for r in rows if r.sql.endswith("SKIP LOCKED")]
+    assert transactions[skip.tx] is claim
+    assert skip.bound("id") == call.pk
+    _release_before_issue(
+        [r for r in rows if transactions[r.tx] is finalize], call, slot
+    )
+
+
+def _release_before_issue(
+    rows: list[_FirmSQL], call: FirmProviderCall, slot: FirmSlot
+) -> None:
+    assert len({row.pid for row in rows}) == 1
+    assert not any(row.sql.startswith("ROLLBACK") for row in rows)
+    inserted, saved, locked, released, lookup, opened = [
+        row
+        for row in rows
+        if any(f'"{table}"' in row.sql for table in (_CALL, _ATTEMPT, _ZERO, _ISSUE))
+        and not row.sql.startswith("SELECT 1 ")
+        and not re.search(lock_on(FirmProviderCall), row.sql)
+    ]
+    assert inserted.sql.startswith(f'INSERT INTO "{_ATTEMPT}"')
+    assert saved.sql.startswith(f'UPDATE "{_CALL}"')
+    assert saved.bound("id") == call.pk
+    assert (
+        saved.bound("lease_owner"),
+        saved.bound("fence"),
+        saved.bound("execution_epoch"),
+    ) == (call.x_request_tag, call.fence, call.execution_epoch)
+    assert locked.sql.endswith("FOR UPDATE")
+    assert (
+        locked.bound("tenant_id"),
+        locked.bound("call_id"),
+        locked.bound("attempt_number"),
+        locked.bound("state"),
+    ) == (call.tenant_id, call.pk, 1, "reserved")
+    assert released.sql.startswith(f'UPDATE "{_ZERO}"')
+    assert (
+        released.bound("id"),
+        released.bound("state"),
+        released.bound("microbrl"),
+    ) == (slot.pk, "released", 0)
+    _issue_lookup(lookup, call)
+    assert opened.sql.startswith(f'INSERT INTO "{_ISSUE}"')
+
+
+def _daily_order(
+    trace: tuple[list[list[Lock]], list[_FirmSQL]], call: FirmProviderCall
+) -> None:
+    transactions, rows = trace
+    assert [fault for tx in transactions for fault in conform(tx)] == []
+    [phase] = [tx for tx in transactions if any(k.table == _ISSUE for k in tx)]
+    assert phase == [
+        Lock(1, _TENANT, "SHARE", row=str(call.tenant_id)),
+        Lock(2, _CONNECTION, "SHARE", row=str(call.connection_id)),
+        Lock(4, _CALL, "KEY SHARE", row=str(call.pk)),
+        Lock(11, _ISSUE, "UPDATE"),
+    ]
+    [lookup] = [row for row in rows if f'"{_ISSUE}"' in row.sql]
+    assert transactions[lookup.tx] is phase
+    _issue_lookup(lookup, call)
+    assert not any(_ZERO in row.sql or _ATTEMPT in row.sql for row in rows)
+
+
+def _observe_submission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[str, CallResult, bool]], list[FirmDispatch]]:
+    """Keep the adapter return before RETRY coercion and the public return before
+    _termo projects its state. No provider body or token leaves the adapter.
+    """
+    seen: list[tuple[str, CallResult, bool]] = []
+    attempts: list[FirmDispatch] = []
+    send, record, public = (
+        SerproAdapter.send,
+        firm_calls.firm_record_result,
+        submit_termo,
+    )
+
+    def sent(adapter: SerproAdapter, dispatch: FirmDispatch) -> CallResult:
+        attempts.append(dispatch)
+        result = send(adapter, dispatch)
+        seen.append(("adapter", result, connection.in_atomic_block))
+        seen.append(("response", result, adapter.response is not None))
+        seen.append(("token", result, adapter.termo is not None))
+        return result
+
+    def recorded(dispatch: FirmDispatch, result: CallResult) -> None:
+        attempts.append(dispatch)
+        seen.append(("journal", result, connection.in_atomic_block))
+        record(dispatch, result)
+
+    def submitted(actor: User, firm: UUID, submission: TermoSubmission) -> CallResult:
+        result = public(actor, firm, submission)
+        seen.append(("public", result, connection.in_atomic_block))
+        return result
+
+    monkeypatch.setattr(SerproAdapter, "send", sent)
+    monkeypatch.setattr(firm_calls, "firm_record_result", recorded)
+    monkeypatch.setitem(globals(), "submit_termo", submitted)
+    return seen, attempts
+
+
+def _firm_identity(call: FirmProviderCall, recorder: Recorder, world: World) -> None:
+    seed, entry, grant, send, returned, settled = recorder.trace
+    assert [s.kind for s in recorder.trace] == [
+        "seed",
+        "claim-entry",
+        "claim-exit",
+        "send",
+        "pass",
+        "settle",
+    ]
+    assert seed.target is None
+    target = call.pk
+    assert [s.target for s in recorder.trace[1:]] == [target] * 5
+    assert entry.calls[target]["state"] == CallState.RESERVED
+    assert grant.calls[target]["state"] == CallState.CLAIMED
+    assert _firm_slots(send, target) == [(1, "reserved", 0)]
+    assert _firm_slots(settled, target) == [(1, "released", 0)]
+    [before], [after] = seed.budgets, settled.budgets
+    money = ("id", "reserved", "known_liability", "uncertain_exposure")
+    assert [before[k] for k in money] == [after[k] for k in money]
+    assert returned.calls[target] == settled.calls[target]
+    ticket = send.ticket
+    assert ticket is not None
+    tenant = world.termo.tenant.pk
+    assert (ticket.tenant_id, ticket.call_id, send.label) == (
+        tenant,
+        target,
+        "SP-TERMO",
+    )
+    assert (call.fence, call.execution_epoch, call.lease_owner, call.x_request_tag) == (
+        ticket.fence,
+        ticket.execution_epoch,
+        ticket.owner,
+        ticket.owner,
+    )
+    assert (grant.calls[target]["lease_owner"], grant.calls[target]["fence"]) == (
+        ticket.owner,
+        ticket.fence,
+    )
+    assert call.attempts == 1
+    assert call.dispatch_started_at == send.calls[target]["dispatch_started_at"]
+    assert call.finalized_at is not None
+    assert call.lease_until is not None
+    assert call.finalized_at < call.lease_until
+    [request] = world.sent("/Apoiar")
+    headers = {key.lower(): value for key, value in request.headers}
+    assert (request.method, headers["accept-encoding"], headers["x-request-tag"]) == (
+        "POST",
+        "identity",
+        ticket.owner.hex,
+    )
+    assert call.request_digest == hashlib.sha256(request.body).hexdigest()
+    assert call.request_key == _sha(
+        f"{call.authorization_id}:{world.termo.connection.pk}"
+    )
+    assert (
+        call.tenant_id,
+        call.connection_id,
+        call.authorization.signed_document_id,
+    ) == (tenant, world.termo.connection.pk, world.termo.document.pk)
+    assert (call.operation, call.operation_revision, call.operation_class) == (
+        "SP-TERMO",
+        "v1",
+        "registration",
+    )
+    assert (call.provider, call.environment) == ("serpro", "fake")
+    attempt = FirmAttempt.objects.get(call=call)
+    assert (
+        attempt.tenant_id,
+        attempt.attempt_id,
+        attempt.fence,
+        attempt.occurred_at,
+    ) == (tenant, ticket.owner, ticket.fence, call.dispatch_started_at)
+    assert (attempt.attempt_number, attempt.observation) == (1, "result")
+    assert_call_invariants(
+        recorder.trace,
+        passes=[("returned", CallState.UNCERTAIN)],
+        sends=1,
+        owned=frozenset({FIRM_UNCERTAIN}),
+    )
+
+
+def _accepted_head(world: World) -> tuple[UUID, UUID, datetime, date | None]:
+    conn = world.termo.connection.pk
+    head = termo_head(conn)
+    assert head is not None
+    assert head.status == "aceito"
+    assert termo_in_force(conn, timezone.localdate())
+    return head.pk, head.signed_document_id, head.submitted_at, head.valid_until
+
+
+def _owned_submission(
+    world: World, call: FirmProviderCall
+) -> tuple[UUID, tuple[UUID, UUID, datetime, date | None]]:
+    with tenant_context(call.tenant_id):
+        assert _termo_outcomes(call) == ["enviado"]
+        issue = _one_firm_issue(world, call.pk, UNCERTAIN)
+        assert FirmIntegrationIssue.objects.get(pk=issue).tenant_id == call.tenant_id
+        assert list(
+            Event.objects.filter(action=OPENED).values_list("object_id", flat=True)
+        ) == [str(issue)]
+        return issue, _accepted_head(world)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [_ENCODING, _SIZE],
+    ids=["gzip", "body-limit"],
+)
+def test_e3c_termo_wire_refusal_is_uncertain(
+    world: World, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    reply = (
+        Reply(headers=(("Content-Encoding", "gzip"),))
+        if code == _ENCODING
+        else Reply(body=b"x" * (transport_wire.XML_LIMIT + 1), declared_length=False)
+    )
+    tenant = world.termo.tenant.pk
+    with tenant_context(tenant):
+        prior = _accepted_head(world)
+        existing = set(FirmAuthorization.objects.values_list("pk", flat=True))
+    journal = provider_journal.read_firm(tenant)
+    recorder, submit = _termo(world, monkeypatch, reply)
+    seen, attempts = _observe_submission(monkeypatch)
+
+    with _firm_trace() as trace:
+        recorder.run("submit", submit)
+    recorder.settle()
+
+    records = provider_journal.read_firm(tenant)
+    new = [r for r in records if r not in journal]
+    [receipt] = [r for r in new if r.result is not None]
+    with tenant_context(tenant):
+        call = FirmProviderCall.objects.get(pk=receipt.submission_id)
+        attempt = FirmAttempt.objects.get(call=call)
+    expected = ("incerta", 200, code, "desconhecido", "", None, "")
+    projection = ("incerta", 200, code, "")
+    persisted = (
+        astuple(receipt.result) if receipt.result is not None else None,
+        (
+            attempt.outcome,
+            attempt.http_status,
+            attempt.provider_code,
+            attempt.response_digest,
+        ),
+        (call.state, call.http_status, call.provider_code, call.response_digest),
+    )
+    assert persisted == (expected, projection, projection)
+    assert [(name, flag) for name, _, flag in seen] == [
+        (name, False) for name in ("adapter", "response", "token", "journal", "public")
+    ]
+    assert astuple(seen[0][1]) == expected
+    assert astuple(seen[-1][1]) == expected
+    assert seen[0][1] == seen[-2][1] == seen[-1][1] == receipt.result
+    [start] = [r for r in new if r.result is None]
+    sent, recorded = attempts
+    assert sent is recorded
+    assert sent.claim == recorder.trace[3].ticket
+    assert replace(receipt, result=None) == start == sent.receipt
+    assert start == provider_journal.FirmJournalRecord.started(call)
+    assert [r for r in records if r not in new] == journal
+    with tenant_context(tenant):
+        _firm_identity(call, recorder, world)
+        assert set(
+            FirmAuthorization.objects.values_list("pk", flat=True)
+        ) == existing | {call.authorization_id}
+        slot = FirmSlot.objects.get(call=call)
+        assert (slot.tenant_id, slot.budget_id, slot.attempt_number, slot.version) == (
+            tenant,
+            ProviderBudget.objects.get().pk,
+            1,
+            2,
+        )
+        _submission_order(trace, call, slot)
+    issue, head = _owned_submission(world, call)
+    assert head == prior
+    frozen = _firm_rows(world)
+    for _ in range(2):
+        with _firm_trace() as daily:
+            open_exceptions_for_tenant(tenant)
+        _daily_order(daily, call)
+        assert _owned_submission(world, call) == (issue, prior)
+        assert _firm_rows(world) == frozen
+        assert provider_journal.read_firm(tenant) == records
+        assert not recorder.queued
+        assert len(world.sent("/Apoiar")) == 1
+
+
 CALLERS: Final = ("page", "receipt", "guide", "sitfis", "termo")
 CLIENTS: Final = CALLERS[:4]
 # Each cut and the part that answers it unless a cell below says otherwise, in the
@@ -5482,7 +6124,7 @@ CUTS: Final = {
     "pause-at-retry-claim": "F",
     "pause-at-retry-dispatch": "F",
 }
-LATER: Final = frozenset({"E-3c", "F", "G"})
+LATER: Final = frozenset({"F", "G"})
 # E-3b2's eight cells: the witness, and the parameter that answers the cell.
 E3B2: Final[dict[tuple[str, str], tuple[Callable[..., None], str]]] = {
     ("lease-expiry", "guide"): (test_e3b2_guide_lapsed_claim_reuses_its_identity, ""),
@@ -5587,7 +6229,7 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
-    assert frozenset({"E-3c", "F", "G"}) == LATER
+    assert frozenset({"F", "G"}) == LATER
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
     assert len(grid) == 100
