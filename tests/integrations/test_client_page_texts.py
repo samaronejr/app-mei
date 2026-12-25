@@ -2,10 +2,11 @@
 
 The authority section printed the UTC day of a stored moment: from 21:00 to midnight
 in Brasília, the next day. The payment history called a page sent from a start alone,
-and from an attempt with a stored proof that nothing had left.
+from an attempt proven never to have left, and from one without a recorded answer.
 """
 
 import re
+import socket
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -409,3 +410,33 @@ def test_a_page_that_did_leave_is_still_called_sent(
 ) -> None:
     history = _history(world, arrange, codes, requests=1)
     assert history.endswith(sentence), history
+
+
+def _connection_refused(world: World) -> UUID:
+    """The provider's port is bound and never listens, until the consultation ended."""
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1", 0))
+        origin = f"http://127.0.0.1:{bound.getsockname()[1]}"
+        with override_settings(SERPRO_FAKE_ORIGIN=origin):
+            return world.consult().pk
+
+
+def _connection_reset(world: World) -> UUID:
+    """The provider takes the whole request and cuts the connection unanswered."""
+    world.script(Reply(reset=True))
+    return world.consult().pk
+
+
+@pytest.mark.parametrize(
+    ("arrange", "requests"),
+    [
+        pytest.param(_connection_refused, 0, id="refused"),
+        pytest.param(_connection_reset, 1, id="reset"),
+    ],
+)
+def test_a_page_without_an_answer_is_not_called_sent(
+    world: World, arrange: Arrange, requests: int
+) -> None:
+    history = _history(world, arrange, ["conexao_interrompida"], requests)
+    assert "O resultado é incerto (registro conexao_interrompida)." in history
+    assert history.endswith(NOT_KNOWN), history
