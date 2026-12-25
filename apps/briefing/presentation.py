@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from http import HTTPStatus
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlencode
 from uuid import UUID
 
@@ -68,9 +68,15 @@ def briefing_view(
     owners = (
         [(str(identifier), label) for identifier, label in page.owners] if page else []
     )
-    form.fields["responsavel"].widget = forms.Select(
-        choices=[("", "Todos os responsáveis"), *owners]
-    )
+    chosen = form["responsavel"].value()
+    if chosen and "responsavel" not in form.errors and chosen not in dict(owners):
+        owners.append((chosen, "Responsável fora desta lista"))
+    person = form.fields["responsavel"]
+    person.widget = forms.Select()
+    cast("forms.ChoiceField", person).choices = [
+        ("", "Todos os responsáveis"),
+        *owners,
+    ]
     params = {key: value for key, value in data.items() if value}
     filter_query = urlencode(params)
     next_query = (
