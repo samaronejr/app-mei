@@ -23,6 +23,7 @@ from apps.core.flags import tenant_has
 from apps.core.tenancy import tenant_context
 from apps.integrations.authority import Admission
 from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
+from apps.integrations.call_unopened import UNOPENED_RESULT
 from apps.integrations.models import AuthorityStatus
 from apps.integrations.serpro.denials import (
     DenialCause,
@@ -232,6 +233,7 @@ class PageFact:
     billed: str
     refused: bool
     code: str = ""
+    unsure: bool = False
 
 
 # The budget's own refusal reasons, each stated exactly. A cap reason does not
@@ -256,6 +258,8 @@ LEGACY_QUOTA: Final = "cota_esgotada_parcial"
 QUOTA_LABEL: Final = "Recusada pelo controle de custos"
 # An attempt's definitive observation; replay may also leave a provisional one.
 DEFINITIVE: Final = "result"
+# An attempt recorded with one of these codes ended before its first byte.
+UNSENT: Final = frozenset({"dispatch_never_sent", UNOPENED_RESULT.provider_code})
 
 
 def _attempt_charge(rows: list[ProviderCallAttempt]) -> str:
@@ -276,17 +280,20 @@ def _attempt_charge(rows: list[ProviderCallAttempt]) -> str:
 def _fact(
     number: int, call: ProviderCall, attempts: list[ProviderCallAttempt]
 ) -> PageFact:
-    """Read one page: sent if its call started a dispatch or recorded any attempt.
+    """Read one page: sent if an attempt not proven unsent has a recorded answer.
 
     A retry's claim clears the call's dispatch start, so an earlier attempt
     (a 401, say) is still a send when the retry is then refused (AXRM-045).
     """
+    unsent = {row.attempt_id for row in attempts if row.provider_code in UNSENT}
+    kept = [row for row in attempts if row.attempt_id not in unsent]
     by_attempt: dict[object, list[ProviderCallAttempt]] = {}
-    for attempt in attempts:
+    for attempt in kept:
         by_attempt.setdefault(attempt.attempt_id, []).append(attempt)
     charges = [_attempt_charge(rows) for rows in by_attempt.values()]
-    if call.dispatch_started_at is not None:
-        charges.append(call.billed)
+    if call.dispatch_started_at is not None and call.x_request_tag not in unsent:
+        answered = call.x_request_tag in by_attempt
+        charges.append(call.billed if answered else "desconhecido")
     if "sim" in charges:
         billed = "sim"
     elif "desconhecido" in charges:
@@ -294,7 +301,9 @@ def _fact(
     else:
         billed = "nao"
     refused = call.state == CallState.QUOTA
-    return PageFact(number, bool(charges), billed, refused, call.provider_code)
+    sent = any(row.http_status for row in kept)
+    unsure = bool(charges) and not sent
+    return PageFact(number, sent, billed, refused, call.provider_code, unsure)
 
 
 def page_calls(queries: list[PaymentQuery]) -> dict[object, list[PageFact]]:
@@ -335,12 +344,17 @@ def _pages(numbers: list[int]) -> str:
 
 
 def page_facts(pages: list[PageFact]) -> str:
-    """State which pages were sent and billed, from the recorded page calls only.
+    """State which pages were sent and billed, and of which neither is known.
 
     A page is billed only when a call or attempt records a charge: a 204 or a
     401 is sent without one (AXRM-045).
     """
     sent = [page.number for page in pages if page.sent]
+    if unsure := [page.number for page in pages if page.unsure]:
+        was, s = ("foi", "") if len(unsure) == 1 else ("foram", "s")
+        known = f"{page_facts([p for p in pages if p.sent])} " if sent else ""
+        text = f"Não se sabe se {_pages(unsure)} {was} enviada{s} "
+        return f"{known}{text}nem se {was} cobrada{s}."
     if not sent:
         return "Nenhuma página foi enviada."
     billing = {page.number: page.billed for page in pages if page.sent}
@@ -537,7 +551,8 @@ def query_detail(
     """
     if query.state in ACTIVE_QUERY_STATES:
         active = "Consulta em andamento. A página é atualizada ao recarregar."
-        return f"{active} {page_facts(pages)}" if any(p.sent for p in pages) else active
+        known = any(page.sent or page.unsure for page in pages)
+        return f"{active} {page_facts(pages)}" if known else active
     if quota_refusal(query, pages):
         return f"{_quota_text(query, pages)} {page_facts(pages)}"
     detail = f"{_outcome(query)} {page_facts(pages)}"
