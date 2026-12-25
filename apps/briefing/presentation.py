@@ -73,6 +73,8 @@ def briefing_view(
         owners.append((chosen, "Responsável fora desta lista"))
     person = form.fields["responsavel"]
     person.widget = forms.Select()
+    # The shared field template reads the choices from the field. This is a plain
+    # identifier field, so they stay on it and do not reach its widget.
     cast("forms.ChoiceField", person).choices = [
         ("", "Todos os responsáveis"),
         *owners,
