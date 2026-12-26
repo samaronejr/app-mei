@@ -184,7 +184,9 @@ def test_an_empty_table_renders_the_empty_state_across_every_column() -> None:
         },
     )
 
-    assert 'colspan="3"' in html
+    after = html.split("</table>", 1)[1]
+    assert 'data-ui-state="empty"' in after.split("</div>", 1)[0]
+    assert "<td" not in html
     assert 'data-ui-state="empty"' in html
     assert "Nenhum ciclo." in html
 

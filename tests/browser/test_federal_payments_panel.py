@@ -14,6 +14,7 @@ from pytest_django.fixtures import SettingsWrapper
 from apps.accounts.models import User
 from apps.audit.models import Event
 from apps.core.tenancy import tenant_context
+from apps.integrations.authority import declare_authority
 from apps.integrations.models import ClientProviderLink, ProviderConnection
 from apps.integrations.serpro.models import PaymentQuery
 from apps.obligations.models import FederalConsultation, FederalPayment, Obligation
@@ -39,6 +40,16 @@ def _seed(live: LiveFirm) -> str:
         live.firm, legal_name="Cliente MEI demonstrativo", base="112223330003"
     )
     with tenant_context(tenant.pk):
+        # Only the consultation firm has authority; receipt-only firms do not.
+        if tenant.slug == "browser-pagtoweb":
+            declare_authority(
+                live.firm.owner,
+                company.pk,
+                service="pagtoweb",
+                code="00004",
+                valid_from=PERIOD,
+                expected_version=0,
+            )
         connection = ProviderConnection.objects.create(
             tenant=tenant, provider="serpro", environment="fake", status="ativa"
         )
