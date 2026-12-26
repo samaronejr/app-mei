@@ -31,7 +31,11 @@ def test_live_pause_overrides_prior_federal_health_before_the_next_sweep(
     serpro_paused: bool,
     previous: str,
 ) -> None:
-    names = ("schedule_payment_consultations", "schedule_situation_reports")
+    names = (
+        "schedule_payment_consultations",
+        "schedule_situation_reports",
+        "resume_federal_work",
+    )
     for name in names:
         SchedulerHeartbeat.objects.create(
             name=name,
@@ -45,12 +49,13 @@ def test_live_pause_overrides_prior_federal_health_before_the_next_sweep(
     jobs = [
         job
         for job in registered_jobs()
-        if job.name in {"federal-payments-monthly", "federal-sitfis-monthly"}
+        if job.name
+        in {"federal-payments-monthly", "federal-sitfis-monthly", "federal-resume-work"}
     ]
-    assert len(jobs) == 2
-    assert [job.last_error_code for job in jobs] == [expected, expected]
+    assert len(jobs) == len(names)
+    assert [job.last_error_code for job in jobs] == [expected] * len(names)
     response = _web(delivery, delivery.graph.actor).get("/gestao/automacoes/")
     assert response.status_code == 200
     assert response.content.decode().count('data-job-error="pausado"') == (
-        2 if expected == "pausado" else 0
+        len(names) if expected == "pausado" else 0
     )

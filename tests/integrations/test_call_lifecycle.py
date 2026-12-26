@@ -6119,12 +6119,12 @@ CUTS: Final = {
     "termo-lost": "E-3b2",
     "actor-lost": "E-3b2",
     "scanner-off": "E-3b2",
-    "pause-at-first-claim": "F",  # C9 and D2, a pause or a hold
-    "pause-at-first-dispatch": "F",
-    "pause-at-retry-claim": "F",
-    "pause-at-retry-dispatch": "F",
+    "pause-at-first-claim": "F-b",  # C9 and D2, a pause or a hold
+    "pause-at-first-dispatch": "F-c",
+    "pause-at-retry-claim": "F-b",
+    "pause-at-retry-dispatch": "F-c",
 }
-LATER: Final = frozenset({"F", "G"})
+LATER: Final = frozenset({"F-a2", "F-b", "F-c", "G"})
 # E-3b2's eight cells: the witness, and the parameter that answers the cell.
 E3B2: Final[dict[tuple[str, str], tuple[Callable[..., None], str]]] = {
     ("lease-expiry", "guide"): (test_e3b2_guide_lapsed_claim_reuses_its_identity, ""),
@@ -6229,7 +6229,7 @@ CELLS: Final[dict[tuple[str, str], Callable[..., None] | str]] = {
 
 
 def test_every_caller_and_cut_has_one_answer() -> None:
-    assert frozenset({"F", "G"}) == LATER
+    assert frozenset({"F-a2", "F-b", "F-c", "G"}) == LATER
     # Given the caller x cut grid (review :667; :1988, F-2 condition 2).
     grid = {(cut, caller) for cut in CUTS for caller in CALLERS}
     assert len(grid) == 100
