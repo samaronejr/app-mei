@@ -39,7 +39,7 @@ reach of a keyboard (axe: scrollable-region-focusable).
       </tr>
     </thead>
     <tbody>
-      {% for row in rows %}{% include row_template %}{% empty %}<tr><td colspan="{{ columns|length }}" class="whitespace-normal">{% include "partials/ui/state_empty.html" with title=empty_title message=empty_message only %}</td></tr>{% endfor %}
+      {% for row in rows %}{% include row_template %}{% endfor %}
     </tbody>
-  </table>
+  </table>{% if not rows %}{% include "partials/ui/state_empty.html" with title=empty_title message=empty_message only %}{% endif %}
 </div>
