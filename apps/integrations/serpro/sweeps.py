@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     from apps.core.tasks import PlatformTask
     from apps.integrations.serpro.pagtoweb import PaymentRange
 
-    Enqueue = Callable[[str, str, str], None]
+    Enqueue = Callable[[str, str, str], bool]
     Handoffs = tuple[Callable[[], bool], ...]
 
 logger = logging.getLogger(__name__)
@@ -276,8 +276,7 @@ class _Receipt:
             )
         if actor is None:
             return False
-        enqueue(str(self.tenant_id), str(self.payment_id), str(actor))
-        return True
+        return enqueue(str(self.tenant_id), str(self.payment_id), str(actor))
 
 
 def _receipts_for(client: ClientCompany, enqueue: Enqueue) -> Handoffs:
