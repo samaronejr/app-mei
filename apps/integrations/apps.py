@@ -78,5 +78,6 @@ class IntegrationsConfig(AppConfig):
         for module in (
             "apps.integrations.serpro.sitfis_qualification",
             "apps.integrations.serpro.sitfis_tasks",
+            "apps.integrations.serpro.tasks",
         ):
             importlib.import_module(module)
