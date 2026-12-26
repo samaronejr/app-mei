@@ -191,10 +191,13 @@
         The COLOUR chain stays written out beside it: Tailwind compiles only the class
         names it can find in the source.
       {% endcomment %}
+      {% if checklist %}<p class="mb-3 text-sm text-ink-600">{% translate "Itens a conferir no cadastro deste cliente. O programa não atualiza esta lista automaticamente; um item sem marcação não está registrado como conferido." %}</p>{% endif %}
       <ul class="checklist">
         {% for item in checklist %}
           <li class="flex flex-wrap items-center gap-2">
-            <span class="badge {% if item.status == 'done' %}badge-ok{% elif item.status == 'blocked' %}badge-late{% elif item.status == 'pending' %}badge-warn{% else %}badge-neutral{% endif %}">{{ item.status|situacao_onboarding }}</span>
+            {% if item.status != 'pending' %}
+              <span class="badge {% if item.status == 'done' %}badge-ok{% elif item.status == 'blocked' %}badge-late{% else %}badge-neutral{% endif %}">{{ item.status|situacao_onboarding }}</span>
+            {% endif %}
             <span {% if item.status == 'done' %}class="checklist-done"{% endif %}>{{ item.label }}</span>
             {% if item.status == 'blocked' %}
               <span class="text-xs text-ink-500">{{ item.blocked_reason }}</span>

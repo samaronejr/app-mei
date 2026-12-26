@@ -1007,19 +1007,19 @@ def test_the_workspace_obligation_table_states_all_five_words_in_portuguese(
 def test_the_workspace_checklist_states_every_onboarding_word_in_portuguese(
     portfolio: Portfolio,
 ) -> None:
-    """Four checklist items, four statuses, four badges -- read on one page.
-
-    The onboarding QUEUE fetches blocked items only, so it reaches one arm of a four-arm
-    chain. The workspace's checklist lists the client's items whatever their status,
-    which is the surface where the other three are rendered by something.
-    """
+    """Only explicit decisions carry badges; the seeded default is not a decision."""
     text, _ = _scan_surface(portfolio, _workspace(str(ClientStatus.ACTIVE)))
 
     assert BLOCKED_REASON in text, (
         f"{BLOCKED_REASON!r} is absent, so the checklist this case reads its badges "
         f"from is not on the page"
     )
-    missing = [word for word in ONBOARDING_STATUS_WORDS.values() if word not in text]
+    assert ONBOARDING_STATUS_WORDS[OnboardingStatus.PENDING] not in text
+    missing = [
+        word
+        for status, word in ONBOARDING_STATUS_WORDS.items()
+        if status != OnboardingStatus.PENDING and word not in text
+    ]
     assert missing == [], (
         f"the workspace checklist is missing {missing}; the fixture puts a different "
         f"status on each of its first four items, so a missing word is a badge that "

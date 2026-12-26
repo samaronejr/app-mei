@@ -21,7 +21,7 @@ from django.utils import timezone
 from apps.authz.services import can
 from apps.core.flags import tenant_has
 from apps.core.tenancy import tenant_context
-from apps.integrations.authority import Admission
+from apps.integrations.authority import Admission, authority_for
 from apps.integrations.call_models import CallState, ProviderCall, ProviderCallAttempt
 from apps.integrations.call_unopened import UNOPENED_RESULT
 from apps.integrations.models import AuthorityStatus
@@ -37,6 +37,7 @@ from apps.integrations.serpro.models import (
     PaymentQueryState,
     RefusedStage,
 )
+from apps.integrations.serpro.pagtoweb import PAGE_OPERATION
 from apps.integrations.serpro.payments import (
     CHECKS,
     FIRM_REFUSALS,
@@ -512,8 +513,9 @@ def _client_now(decision: AuthorityDecision) -> str:
         return "A procuração do cliente está em vigor agora; consulte novamente."
     record = decision.record
     if decision.reason == NOT_YET_IN_FORCE and record and record.valid_from:
+        action = "já foi verificada" if record.verified_by_id else "foi registrada"
         return (
-            "A procuração do cliente já foi verificada e vale a partir de "
+            f"A procuração do cliente {action} e vale a partir de "
             f"{record.valid_from:%d/%m/%Y}; consulte a partir dessa data."
         )
     if decision.reason == AuthorityStatus.VERIFICACAO_PENDENTE:
@@ -633,6 +635,7 @@ class FederalPaymentsPanel:
     matched: list[PaymentRow]
     unmatched: list[PaymentRow]
     may_run: bool
+    needs_authority: bool
     running: bool
     latest_id: str
     nonce: str
@@ -736,6 +739,8 @@ def federal_payments_panel(
     running = bool(queries) and queries[0].state in ACTIVE_QUERY_STATES
     calls_by_query = page_calls(queries)
     present = read_present(queries)
+    can_consult = may_run and not running
+    needs_authority = can_consult and not authority_for(client, PAGE_OPERATION).usable
     return FederalPaymentsPanel(
         period=period,
         queries=[
@@ -750,7 +755,8 @@ def federal_payments_panel(
         ],
         matched=[row for row in rows if row.payment.matched_obligation_id],
         unmatched=[row for row in rows if not row.payment.matched_obligation_id],
-        may_run=may_run and not running,
+        may_run=can_consult and not needs_authority,
+        needs_authority=needs_authority,
         running=running,
         latest_id=str(queries[0].pk) if queries else "",
         nonce=uuid4().hex,

@@ -19,7 +19,9 @@ that can ever wear `confirmed`.
   {% if item.state == 'unknown_scope' %}
     <p class="text-sm text-ink-600">Este serviço não declara quais obrigações acompanha.</p>
   {% else %}
-    <div class="mt-2 flex flex-wrap items-center gap-2">{% if item.state != 'manual' %}<span class="text-sm font-medium">Pagamento</span>{% endif %}{% include "partials/cycles/coverage_state.html" with state=item.state manual_label='Pagamento informado' only %}</div>
+    {% if item.state != 'unknown' or item.obligation_id %}
+      <div class="mt-2 flex flex-wrap items-center gap-2">{% if item.state != 'manual' %}<span class="text-sm font-medium">Pagamento</span>{% endif %}{% include "partials/cycles/coverage_state.html" with state=item.state manual_label='Pagamento informado' only %}</div>
+    {% endif %}
     {% if item.state == 'verified' %}
       <p class="text-sm text-ink-600">Verificação oficial dentro da validade.</p>
     {% elif item.state == 'manual' %}
@@ -32,6 +34,10 @@ that can ever wear `confirmed`.
       <p class="text-sm text-ink-600">A última tentativa de verificação falhou.</p>
     {% elif item.state == 'not_applicable' %}
       <p class="text-sm text-ink-600">O perfil fiscal desta competência não pede esta obrigação.</p>
+    {% elif item.state == 'unknown' and not item.obligation_id %}
+      <p class="text-sm text-ink-600">O programa não pôde identificar qual obrigação corresponde a este serviço nesta competência. Confira o perfil tributário e as obrigações.</p>
+    {% elif item.state == 'unknown' and item.head_id %}
+      <p class="text-sm text-ink-600">Nenhuma informação válida sobre o pagamento desta obrigação. O que foi registrado não serve como prova de pagamento.</p>
     {% else %}
       <p class="text-sm text-ink-600">Nenhuma fonte informou o pagamento desta obrigação.</p>
     {% endif %}

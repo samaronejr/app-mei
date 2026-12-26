@@ -80,7 +80,7 @@ STATUS_RENDER_SITES: Final[dict[str, RenderSite]] = {
         frozenset({"get_status_display"}),
     ),
     "cycles/workspace.html": RenderSite(
-        frozenset({"ONBOARDING_STATUS_LABELS"}),
+        frozenset(),
         frozenset({"get_status_display"}),
     ),
     "core/dashboard.html": RenderSite(

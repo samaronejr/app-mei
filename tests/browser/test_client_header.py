@@ -36,10 +36,9 @@ SHORT: Final = ("ana@example.test", "bia@example.test")
 LONG: Final = (f"{'w' * 47}@example.test", f"{'m' * 47}@example.test")
 NOBODY: Final = "Não atribuído"
 PROFILE_TEXT: Final = [
-    "Perfil e cobertura",
+    "Perfil tributário",
     "Regime: MEI",
     "Cadastro interno. Não é verificação oficial.",
-    "Cobertura de fontes: desconhecida. Autorizações não verificadas neste espaço.",
     "Validade do certificado digital",
     f"{EXPIRES:%d/%m/%Y}",
     "Informação de cadastro. Não é uma verificação do certificado.",

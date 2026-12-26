@@ -19,6 +19,7 @@ from apps.clients.models import ClientCompany
 from apps.core.templatetags.ptbr import competencia
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import Exception as CycleException
+from apps.integrations.authority import declare_authority
 from apps.integrations.models import ClientProviderLink, ProviderConnection
 from apps.integrations.serpro import payments as payment_services
 from apps.integrations.serpro.models import PaymentQuery
@@ -296,6 +297,15 @@ def test_control_the_consult_form_outside_the_table_is_accepted_with_csrf_enforc
     setup: PortalSetup,
 ) -> None:
     """The same click through the same session, on the panel's own form."""
+    with tenant_context(setup.graph.tenant.pk):
+        declare_authority(
+            setup.graph.actor,
+            setup.graph.client.pk,
+            service="pagtoweb",
+            code="00004",
+            valid_from=PERIOD,
+            expected_version=0,
+        )
     with mock.patch(
         "apps.integrations.serpro.tasks.run_payment_query_task.delay"
     ) as delay:
