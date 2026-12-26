@@ -537,12 +537,24 @@ def _population(firm: World) -> dict[UUID, list[Message]]:
     return members
 
 
+@pytest.fixture
+def second(world: World) -> World:
+    """Finish the other firm's setup sends before the process-wide wire recorder."""
+    return pagtoweb_support.admit(world.gateway)
+
+
+@pytest.fixture
+def second_payment(second: World) -> tuple[World, UUID]:
+    [payment] = modes._receipts(second, "DAS000000000046")
+    return second, payment
+
+
 def test_fa_each_firm_gets_a_bounded_turn_in_cursor_order(
+    second: World,
     receipt: Receipt,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     first = receipt.world
-    second = pagtoweb_support.admit(first.gateway)
     members = {w.termo.tenant.pk: _population(w) for w in (first, second)}
     members[first.termo.tenant.pk][first.termo.client.pk].append(receipt.message)
     advance = sweeps._advance
@@ -585,14 +597,13 @@ def test_fa_each_firm_gets_a_bounded_turn_in_cursor_order(
         assert [len(rows) for rows in decisions if rows] == [1] * len(expected)
         assert not [fault for phase in phases for fault in locks.conform(phase)]
     assert all(actual == expected_pk for actual, expected_pk in cursors)
+    assert not any(snap.kind == "send" for snap in receipt.rec.trace)
     receipt.rec.settle()
     assert_call_invariants(receipt.rec.trace, passes=[], sends=0, swept=receipt.call.pk)
 
 
-def _other(item: Receipt) -> tuple[ProviderCall, Message]:
+def _other(item: Receipt, firm: World, payment: UUID) -> tuple[ProviderCall, Message]:
     """Another enabled firm, before either loss of entitlement or delivery failure."""
-    firm = pagtoweb_support.admit(item.world.gateway)
-    [payment] = modes._receipts(firm, "DAS000000000046")
     args = _requests(firm, payment, item.rec)
     with pytest.MonkeyPatch.context() as cut:
         cut.setattr(payments, "claim", _stop)
@@ -604,10 +615,11 @@ def _other(item: Receipt) -> tuple[ProviderCall, Message]:
 
 
 def test_fa_a_failed_resume_never_stops_the_other_firms(
+    second_payment: tuple[World, UUID],
     receipt: Receipt,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    other, args = _other(receipt)
+    other, args = _other(receipt, *second_payment)
     ordered = [receipt.call.tenant_id, other.tenant_id]
     job = current_app.tasks[settings.CELERY_BEAT_SCHEDULE[RESUME]["task"]]
     monkeypatch.setattr(job, "tenant_ids", lambda: ordered)
@@ -633,6 +645,7 @@ def test_fa_a_failed_resume_never_stops_the_other_firms(
     assert not propagated
     assert captured == [failure]
     assert (_stamp().last_error_code, _stamp().last_success_at) == (sweeps.FAILED, None)
+    assert not any(snap.kind == "send" for snap in receipt.rec.trace)
     receipt.rec.settle()
     assert_call_invariants(receipt.rec.trace, passes=[], sends=0, swept=receipt.call.pk)
 
@@ -735,10 +748,11 @@ def test_fa_a_call_claimed_during_the_pass_is_left_alone(
 
 
 def test_fa_a_firm_without_federal_checks_is_not_swept(
+    second_payment: tuple[World, UUID],
     receipt: Receipt,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    disabled, _ = _other(receipt)
+    disabled, _ = _other(receipt, *second_payment)
     with tenant_context(receipt.call.tenant_id):
         client = _extra(receipt.world, 50, elsewhere=True)
         foreign, _ = _placed(client, receipt.world.termo.actor.pk)
@@ -754,6 +768,7 @@ def test_fa_a_firm_without_federal_checks_is_not_swept(
             assert lifecycle._stored(
                 ProviderCall.objects.get(pk=row.pk)
             ) == lifecycle._stored(row)
+    assert not any(snap.kind == "send" for snap in receipt.rec.trace)
     receipt.rec.settle()
     assert_call_invariants(receipt.rec.trace, passes=[], sends=0, swept=receipt.call.pk)
 
