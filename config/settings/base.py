@@ -842,6 +842,10 @@ CELERY_BEAT_SCHEDULE: dict[str, Any] = {
         "task": "apps.integrations.serpro.tasks.schedule_payment_consultations",
         "schedule": crontab(hour=6, minute=20),
     },
+    "federal-resume-work": {
+        "task": "apps.integrations.serpro.tasks.resume_federal_work",
+        "schedule": 300.0,
+    },
     # AXRM-015: a kept (paid, not yet applied) PAGTOWEB page is deleted once applied
     # or once its consultation ends; this sweep removes any left past retention.
     "purge-payment-pages": {

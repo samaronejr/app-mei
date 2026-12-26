@@ -71,6 +71,12 @@ def emit_payment_receipt_task(tenant_id: str, payment_id: str, actor_id: str) ->
     return call.state if call is not None else "recusada"
 
 
+@shared_task(base=PlatformTask, bind=True)
+def resume_federal_work(self: PlatformTask) -> int:
+    """Settle lapsed receipts and hand resumable ones back to their worker."""
+    return sweeps.sweep_receipts(self, emit_payment_receipt_task.delay)
+
+
 def scheduled_window(today: date) -> PaymentRange | None:
     """After the 20th, the previous competence month up to today (A6 SP-PAG)."""
     if today.day <= SCHEDULE_AFTER_DAY:
