@@ -35,6 +35,7 @@ JOB_LABELS: Final = {
     "record_usage": "Registro diário de uso",
     "schedule_payment_consultations": "Consulta mensal de pagamentos na Receita",
     "schedule_situation_reports": "Relatório mensal de situação fiscal na Receita",
+    "resume_federal_work": "Retomada de comprovantes de pagamento na Receita",
     "purge_payment_pages": "Retenção de páginas de pagamentos da Receita",
     "offboard_expired_engagements": "Encerramentos após o prazo",
     "queue_daily_summaries": "Resumo diário por e-mail",
@@ -48,7 +49,11 @@ JOB_LABELS: Final = {
 # AXRM-018: the federal sweeps are stood down by the platform switches themselves,
 # so the page says "Pausado" while a switch is on, whatever the last stamp says.
 PAUSE_AWARE: Final = frozenset(
-    {"schedule_payment_consultations", "schedule_situation_reports"}
+    {
+        "schedule_payment_consultations",
+        "schedule_situation_reports",
+        "resume_federal_work",
+    }
 )
 PAUSED_CODE: Final = "pausado"
 OUTCOME_LABELS: Final = {

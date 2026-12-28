@@ -20,7 +20,9 @@ from dataclasses import dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Final
 
+from celery import current_app
 from celery.app.task import Task
+from django.conf import settings
 from django.utils import timezone
 
 from apps.core.tenancy import tenant_context
@@ -117,6 +119,7 @@ class Recorder:
     aggregate: Callable[[], set[UUID]]
     trace: list[Snapshot] = field(default_factory=list)
     queued: list[Queued] = field(default_factory=list)
+    receipt_client: UUID | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         for site in CLAIMS:
@@ -176,6 +179,19 @@ class Recorder:
     def settle(self) -> None:
         self.capture("settle", "settle")
 
+    def sweep(self) -> None:
+        """Record only a completed invocation of the registered receipt sweep."""
+        name = settings.CELERY_BEAT_SCHEDULE["federal-resume-work"]["task"]
+        assert name == "apps.integrations.serpro.tasks.resume_federal_work"
+        start = len(self.queued)
+        result = current_app.tasks[name]()
+        self.capture(
+            "sweep",
+            name,
+            outcome=("returned", result),
+            queued=tuple(self.queued[start:]),
+        )
+
     def backup(self, label: str, action: Callable[[], object]) -> None:
         """Put rows back as a restore from an older backup does: I3 restarts."""
         with tenant_context(self.tenant_id):
@@ -186,7 +202,15 @@ class Recorder:
         with tenant_context(self.tenant_id):
             calls = [*ProviderCall.objects.values(), *FirmProviderCall.objects.values()]
             key = self.key()
-            target = next((r["id"] for r in calls if r["request_key"] == key), None)
+            matches = (r for r in calls if r["request_key"] == key)
+            if self.receipt_client is not None:
+                matches = (
+                    r
+                    for r in matches
+                    if r.get("client_id") == self.receipt_client
+                    and r["operation"] == "SP-COMP"
+                )
+            target = next((r["id"] for r in matches), None)
             attempts = [*Attempt.objects.values(), *FirmAttempt.objects.values()]
             snapshot = Snapshot(
                 kind,
@@ -415,7 +439,12 @@ def _i4(
 
 
 def _lifecycle(
-    snap: Snapshot, bound: UUID | None, owned: frozenset[str], queued: Sequence[Queued]
+    snap: Snapshot,
+    bound: UUID | None,
+    owned: frozenset[str],
+    queued: Sequence[Queued],
+    *,
+    continued: bool = False,
 ) -> list[str]:
     """What is wrong with the target after a pass or at the settle, if anything."""
     row = snap.calls.get(snap.target) if snap.target is not None else None
@@ -434,7 +463,10 @@ def _lifecycle(
             (snap.queued != tuple(queued), f"queued {snap.queued} != {queued}"),
             (not snap.referenced, "its aggregate does not reference the target"),
             (finished and snap.owned != owned, f"owned {sorted(snap.owned)}"),
-            (not finished and not live and not queued, "no lease or continuation"),
+            (
+                not finished and not live and not queued and not continued,
+                "no lease or continuation",
+            ),
         )
         if wrong
     ]
@@ -449,6 +481,7 @@ def assert_call_invariants(  # noqa: PLR0913 - the trace, then one argument per 
     owned_at: Mapping[int, frozenset[str]] | None = None,
     queued: Mapping[int, Sequence[Queued]] | None = None,
     resolvers: Collection[str] = (),
+    swept: UUID | None = None,
 ) -> None:
     """Judge I1-I4 and the lifecycle outcome at every boundary of one witness."""
     faults: list[str] = []
@@ -456,6 +489,17 @@ def assert_call_invariants(  # noqa: PLR0913 - the trace, then one argument per 
     if done != list(passes):
         faults.append(f"passes {done} != declared {list(passes)}")
     bound = next((snap.target for snap in trace if snap.target is not None), None)
+    if swept is not None:
+        run, end = trace[-2:]
+        assert run.kind == "sweep"
+        assert end.kind == "settle"
+        assert run.label == "apps.integrations.serpro.tasks.resume_federal_work"
+        assert run.outcome[0] == "returned"
+        assert run.target == end.target == bound == swept
+        assert run.calls[swept]["operation"] == "SP-COMP"
+        assert run.calls[swept] == end.calls[swept]
+        assert run.referenced
+        assert end.referenced
     intents: dict[UUID, Queued] = {}
     sent: list[int] = []
     wire_tickets = [s.ticket for s in trace if s.kind == "send"]
@@ -481,7 +525,13 @@ def assert_call_invariants(  # noqa: PLR0913 - the trace, then one argument per 
             )
             faults += [
                 f"lifecycle {where}: {wrong}"
-                for wrong in _lifecycle(snap, bound, step_owned, declared)
+                for wrong in _lifecycle(
+                    snap,
+                    bound,
+                    step_owned,
+                    declared,
+                    continued=swept is not None and index == len(trace) - 1,
+                )
             ]
     if sent != list(range(1, sends + 1)):
         faults.append(f"I1: the target's sends by attempt {sent}, declared {sends}")

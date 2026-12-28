@@ -1,4 +1,4 @@
-"""Schedule the monthly federal checks fairly, within every guard, and say how it went.
+"""Schedule federal checks and recover lost receipts in bounded turns.
 
 AXRM-018 (plan todo 18; A6 cadence, PM-9). Two daily beat entries share this module:
 `federal-sitfis-monthly` asks for one SITFIS report for each client whose cycle opened
@@ -6,6 +6,9 @@ this month and has none yet; `federal-payments-monthly` opens one PAGTOWEB
 consultation per client and month. Both reuse the delivered entry points
 (`request_situation_report`, `open_payment_query`) and change neither their retry
 limits nor their billing.
+
+`federal-resume-work` picks up unfinished receipt calls. Each disposition
+commits separately after the client's cursor move and before any handoff.
 
 * Every claim is refused, with no row and no provider I/O, unless the platform is
   not paused (`PROVIDERS_PAUSED`/`SERPRO_PAUSED`) or held after a platform denial
@@ -23,16 +26,20 @@ limits nor their billing.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Final
 
 import sentry_sdk
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Exists, OuterRef
+from django.db.models.functions import Greatest
 from django.utils import timezone
 
+from apps.audit.models import Event
 from apps.clients.models import ClientCompany
 from apps.clients.models.company import ClientStatus
 from apps.core.flags import tenant_has
@@ -49,15 +56,18 @@ from apps.integrations.authority import (
     authority_subject,
     raise_problem,
 )
+from apps.integrations.call_models import CallState, ProviderCall
+from apps.integrations.call_state import Disposition, dispose
 from apps.integrations.models import ClientProviderLink, IssueReason, LinkStatus
 from apps.integrations.operator_alerts import serpro_held
 from apps.integrations.serpro.models import PaymentQuery, PaymentQueryState
-from apps.integrations.serpro.pagtoweb import PAGE_OPERATION
+from apps.integrations.serpro.pagtoweb import PAGE_OPERATION, RECEIPT_OPERATION
 from apps.integrations.serpro.parties import termo_parties
 from apps.integrations.serpro.payments import (
     FLAG,
     PaymentQueryConflictError,
     open_payment_query,
+    receipt_request_key,
     serpro_link,
 )
 from apps.integrations.serpro.sitfis import (
@@ -66,6 +76,7 @@ from apps.integrations.serpro.sitfis import (
     request_situation_report,
 )
 from apps.obligations.models import (
+    FederalPayment,
     FiscalReportState,
     FiscalSituationReport,
     SchedulerHeartbeat,
@@ -81,6 +92,9 @@ if TYPE_CHECKING:
     from apps.core.tasks import PlatformTask
     from apps.integrations.serpro.pagtoweb import PaymentRange
 
+    Enqueue = Callable[[str, str, str], bool]
+    Handoffs = tuple[Callable[[], bool], ...]
+
 logger = logging.getLogger(__name__)
 
 CLIENT_LIMIT: Final = 20
@@ -92,6 +106,8 @@ HELD: Final = "suspenso_plataforma"
 UNAPPROVED: Final = "ambiente_nao_aprovado"
 _SITFIS_CURSOR: Final = "federal_sitfis_cursor"
 _PAYMENTS_CURSOR: Final = "federal_payments_cursor"
+_RESUME_CURSOR: Final = "federal_resume_cursor"
+_RECEIPT_GRACE: Final = timedelta(seconds=120)
 _BLOCKED_CLIENTS: Final = (ClientStatus.SUSPENDED, ClientStatus.CLOSED)
 
 
@@ -211,6 +227,69 @@ def report_candidates(today: date) -> QuerySet[ClientCompany]:
     return _linked().filter(Exists(opened), ~Exists(asked))
 
 
+def _due_receipts() -> QuerySet[ProviderCall]:
+    # PostgreSQL's greatest ignores a NULL lease on a never-claimed receipt.
+    return ProviderCall.objects.alias(
+        last_activity=Greatest("updated_at", "lease_until")
+    ).filter(
+        operation=RECEIPT_OPERATION,
+        state__in=(
+            CallState.QUEUED,
+            CallState.RESERVED,
+            CallState.CLAIMED,
+            CallState.STARTED,
+            CallState.WAITING,
+            CallState.RETRY,
+        ),
+        last_activity__lte=timezone.now() - _RECEIPT_GRACE,
+    )
+
+
+def _receipt_candidates() -> QuerySet[ClientCompany]:
+    return _linked().filter(Exists(_due_receipts().filter(client_id=OuterRef("pk"))))
+
+
+@dataclass(frozen=True, slots=True)
+class _Receipt:
+    tenant_id: UUID
+    call_id: UUID
+    payment_id: UUID | None
+
+    def resume(self, enqueue: Enqueue) -> bool:
+        """Settle even a lost grant with no requester. Only the worker may send."""
+        with tenant_context(self.tenant_id):
+            decision = dispose(self.tenant_id, self.call_id)
+            if self.payment_id is None or decision.kind not in {
+                Disposition.READY,
+                Disposition.ABANDONED_UNSENT,
+            }:
+                return False
+            actor = (
+                Event.objects.filter(
+                    action="integrations.payment_receipt_requested",
+                    object_type="FederalPayment",
+                    object_id=str(self.payment_id),
+                )
+                .order_by("-created_at", "-pk")
+                .values_list("actor_id", flat=True)
+                .first()
+            )
+        if actor is None:
+            return False
+        return enqueue(str(self.tenant_id), str(self.payment_id), str(actor))
+
+
+def _receipts_for(client: ClientCompany, enqueue: Enqueue) -> Handoffs:
+    """Bind calls to this client's payments before releasing the cursor."""
+    paid = FederalPayment.objects.filter(client_id=client.pk)
+    keys = {receipt_request_key(pk): pk for pk in paid.values_list("pk", flat=True)}
+    calls = _due_receipts().filter(client_id=client.pk).order_by("pk")
+    return tuple(
+        partial(_Receipt(client.tenant_id, pk, keys.get(key)).resume, enqueue)
+        for pk, key in calls.values_list("pk", "request_key")
+    )
+
+
 def _pick(
     tenant_id: UUID, field: str, candidates: Callable[[], QuerySet[ClientCompany]]
 ) -> tuple[UUID, list[ClientCompany]]:
@@ -233,7 +312,7 @@ def _turn(
     tenant_id: UUID,
     field: str,
     candidates: Callable[[], QuerySet[ClientCompany]],
-    act: Callable[[ClientCompany], Outcome],
+    act: Callable[[ClientCompany], Outcome | Handoffs],
 ) -> tuple[int, int]:
     """One firm's bounded turn; returns (queued, failed clients).
 
@@ -259,8 +338,17 @@ def _turn(
             with tenant_context(tenant_id):
                 _advance(control_id, field, client.pk)
         else:
-            queued += outcome is Outcome.QUEUED
-            _release_runs()
+            if isinstance(outcome, Outcome):
+                queued += outcome is Outcome.QUEUED
+                _release_runs()
+                continue
+            for resume in outcome:
+                try:
+                    queued += resume()
+                except Exception as error:
+                    failed += 1
+                    sentry_sdk.capture_exception(error)
+                    logger.warning("federal receipt resume failed", exc_info=True)
     return queued, failed
 
 
@@ -273,7 +361,7 @@ def _sweep(
     name: str,
     field: str,
     candidates: Callable[[], QuerySet[ClientCompany]],
-    act: Callable[[ClientCompany], Outcome],
+    act: Callable[[ClientCompany], Outcome | Handoffs],
 ) -> int:
     assert_no_transaction()
     _stamp(name, last_attempt_at=timezone.now())
@@ -295,6 +383,17 @@ def _sweep(
     else:
         _stamp(name, last_error_code="", last_success_at=timezone.now())
     return queued
+
+
+def sweep_receipts(task: PlatformTask, enqueue: Enqueue) -> int:
+    """Resume eligible calls only after the firm's cursor transaction commits."""
+    return _sweep(
+        task,
+        "resume_federal_work",
+        _RESUME_CURSOR,
+        _receipt_candidates,
+        partial(_receipts_for, enqueue=enqueue),
+    )
 
 
 def sweep_payments(task: PlatformTask, window: PaymentRange) -> int:

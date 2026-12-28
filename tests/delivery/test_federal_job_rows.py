@@ -1,4 +1,4 @@
-"""The two federal sweeps' automation rows: label, empty health, and pause scope."""
+"""Federal sweeps' automation rows: label, empty health, and pause scope."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ pytestmark = pytest.mark.django_db(transaction=True)
 SWEEPS = {
     "federal-payments-monthly": "schedule_payment_consultations",
     "federal-sitfis-monthly": "schedule_situation_reports",
+    "federal-resume-work": "resume_federal_work",
 }
 
 
@@ -32,11 +33,15 @@ def _jobs() -> tuple[JobStatus, ...]:
 
 
 def _row(name: str) -> JobStatus:
-    return next(job for job in _jobs() if job.name == name)
+    row = next((job for job in _jobs() if job.name == name), None)
+    assert row is not None, f"no such job: {name}"
+    return row
 
 
 def test_the_federal_sweeps_are_the_only_pause_aware_jobs() -> None:
-    assert getattr(jobs, "PAUSE_AWARE", None) == set(SWEEPS.values())
+    assert getattr(jobs, "PAUSE_AWARE", None) == set(SWEEPS.values()), (
+        "pause-aware jobs differ"
+    )
     assert getattr(jobs, "PAUSED_CODE", None) == "pausado"
 
 
