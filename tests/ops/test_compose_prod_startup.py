@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 COMPOSE = (Path(__file__).resolve().parents[2] / "docker-compose.prod.yml").read_text()
 
 
@@ -33,3 +35,21 @@ def test_web_healthcheck_asserts_healthz_200() -> None:
 def test_caddy_starts_without_waiting_for_web_health() -> None:
     block = _service_block("caddy")
     assert re.search(r"web:\s*\n\s+condition: service_started", block)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "AXORIM_DISABLED_FEATURES: ${AXORIM_DISABLED_FEATURES:-}",
+        'FOCUS_PAUSED: "${FOCUS_PAUSED:-True}"',
+    ],
+    ids=["feature-switch", "focus-pause"],
+)
+def test_web_worker_and_beat_receive_the_setting(line: str) -> None:
+    shared = COMPOSE.partition("\nservices:\n")[0]
+    assert shared.count(f"\n  {line}\n") == 1
+    assert "\n  environment: *app-environment\n" in shared
+    for name in ("web", "worker", "beat"):
+        block = _service_block(name)
+        assert "<<: *app-service\n" in block
+        assert "    environment:" not in block
