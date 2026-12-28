@@ -17,9 +17,32 @@ results, uncertainty review and teardown in `.evidence/AXR1-027-operator.txt`.
 That checklist remains OPEN until the operator performs and records the drill.
 
 1. **Pause first.** Stop ingress, beat and dispatch workers using the freeze
-   procedure in `ops/README.md`. Put `DELIVERY_PAUSED=true` in the configuration
+   procedure in `ops/README.md`. Put `DELIVERY_PAUSED=True` in the configuration
    used by **every** web/worker/beat process before any restored process starts.
-   An export in the operator's shell does not change an already-running worker.
+   On a new server nothing runs yet; there the configuration is the `.env.prod` you
+   write under [Secrets and environment](#secrets-and-environment), and the stored
+   copy can still say `False`. A container keeps the value it was created with, and
+   a value exported in the shell beats the file. So before any restored process
+   starts, read what new containers will receive; this needs no container:
+
+   ```sh
+   cd /opt/app-mei
+   unset DELIVERY_PAUSED PROVIDERS_PAUSED
+   docker compose --env-file .env.prod -f docker-compose.prod.yml config \
+     | grep -E '^ *(DELIVERY|PROVIDERS)_PAUSED:'
+   ```
+
+   Every line must say `"True"`, for both settings. An error, no line or another
+   value: start nothing. Stay in this shell and export neither setting in it; run
+   the isolated sequence below in another shell. Where a later step starts web,
+   worker or beat, use `up -d`, never `start` or `restart`.
+
+   These steps check settings, not the safe order for bringing a restored stack
+   back into service. Restore only with assistance until that order has been
+   rehearsed. If the protected file, the release with both its images, or a
+   required tool is not ready, stop before starting services. Images are never
+   built on the server.
+
    The per-tenant switch in `/gestao/automacoes/` is additional containment, not
    a replacement for this global restore switch. Neither switch can undo an
    SMTP transmission that already started.
@@ -43,8 +66,18 @@ That checklist remains OPEN until the operator performs and records the drill.
    refusal. A retry creates one deterministic successor and preserves the
    original immutable receipt; it rechecks recipient, source and approval before
    sending. Reconcile again safely if an independent receipt arrives later.
-5. **Unpause deliberately.** After the checks and review, remove the global
-   pause in the deployed configuration and restart its readers together.
+5. **Unpause deliberately.** After the checks and review, write
+   `DELIVERY_PAUSED=False` in `.env.prod`; without that line delivery stays paused.
+   Leave `PROVIDERS_PAUSED=True`. Repeat the reading of step 1: delivery must now say
+   `"False"`, the providers still `"True"`. Then create its readers anew, together:
+
+   ```sh
+   docker compose --env-file .env.prod -f docker-compose.prod.yml \
+     up -d --no-build web worker beat
+   ```
+
+   Keep the provider pause until its own reconciliation and separate release.
+   Apart from this command, do not start a service just to check it.
    Review each tenant pause separately. Verify readiness and the dispatch
    heartbeat; do not repeatedly restart the web process to hide a backlog alert.
    Accepted and uncertain intents must not produce another SMTP transmission.
@@ -88,8 +121,9 @@ delete a barrier or change a request key to bypass uncertainty. A known read
 retry from before the backup is quarantined rather than transmitted by recovery.
 
 Only after complete reconciliation and uncertainty review may the operator
-restart workers with the deliberate unpause. Reverting application code means
-flags off and tables retained. The protocol and provider-metric migrations
+recreate web, worker and beat with the deliberate unpause. Reverting
+application code means flags off and tables retained. The protocol
+and provider-metric migrations
 refuse reversal while their operational rows exist; repair forward instead.
 The required isolated-host provider restore drill **OG-R8**, live-provider
 qualification and owner activation gates remain open.
@@ -298,8 +332,14 @@ EOF
     touch /pgdata/recovery.signal
     chown -R postgres:postgres /pgdata
     chmod 700 /pgdata"
+```
 
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait
+Stop unless step 1 has just shown both pauses as `True` for this host, release, shell
+and file. This command starts workers and the scheduler too; the pauses do not stop
+every background action. Proceed only with the assisted restore's clearance.
+
+```sh
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-build --wait
 ```
 
 > **The `sed` is not optional and it must run before the append.** `pg_basebackup` copies
@@ -836,8 +876,12 @@ unset TEST_DB_PASSWORD
 Start the complete stack only after the direct checks pass, then verify the public effect
 without disabling TLS verification:
 
+Stop unless step 1 has just shown both pauses as `True` for this host, release, shell
+and file. This command starts workers and the scheduler too; the pauses do not stop
+every background action. Proceed only with the assisted restore's clearance.
+
 ```sh
-compose up -d --wait
+compose up -d --no-build --wait
 : "${RECOVERED_SITE:?set the recovered site hostname}"
 curl -fsS "https://${RECOVERED_SITE}/healthz"
 

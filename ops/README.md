@@ -1249,6 +1249,141 @@ costs 154 MB and `docker image prune -f` will not touch it because it is tagged.
 it (`docker rmi app-mei-caddy:latest`) or leave it. Recorded so that its presence is not
 mistaken for a live tag during a rollback.
 
+### Change a production setting
+
+For a stack that already exists, running or not. A restore follows
+[`ops/RESTORE.md`](RESTORE.md); a new server starts with
+[New host bootstrap](#new-host-bootstrap-two-phases).
+
+A setting is fixed when a container is created. Neither editing `.env.prod` nor
+`docker compose restart` or `start` changes a container that exists. A setting also has
+to be named in `docker-compose.prod.yml`; one that is not named there never arrives.
+These steps do not deploy a new version. The readings in steps 2 and 5 print the value:
+leave them out for a password or a key.
+
+1. On the server, as the user who deploys. Replace `NAME` with the setting in every
+   step. A value in your own shell beats the file, so remove it:
+
+   ```sh
+   cd /opt/app-mei
+   unset NAME
+   compose='docker compose --env-file .env.prod -f docker-compose.prod.yml'
+   docker container inspect --format '{{.Image}}' app-mei-web-1
+   docker image inspect --format '{{.Id}}' app-mei:prod
+   for service in web worker beat; do
+     have=$(docker container inspect --format \
+       '{{index .Config.Labels "com.docker.compose.config-hash"}}' "app-mei-$service-1")
+     test "$($compose config --hash "$service")" = "$service $have" \
+       && echo "$service same" || echo "$service CHANGED"
+   done
+   ```
+
+   If something has to stop at once, run `$compose stop beat worker` now: nothing is
+   then sent or planned in the background, and the other steps can follow calmly. web
+   itself goes on: it still shows every feature and sends mail such as invitations and
+   password resets. If that has to stop too, stop web as well. As long as no setting has
+   been changed, `docker start` brings back what you stopped here, for example
+   `docker start app-mei-worker-1 app-mei-beat-1`. `$compose start` would also start a
+   web that has to stay down.
+
+   The first two lines must be equal, also while web is stopped. If they differ, a newer
+   image is waiting, and step 4 would deploy it. If the first is an error, web has no
+   container under this name (`$compose ps -a web` lists what there is); if the second
+   is, the release image is not on this host. In each of these cases stop here: no
+   setting has been changed yet.
+
+   Then it must say `same` three times. `CHANGED` means that `.env.prod`,
+   `docker-compose.prod.yml` or your shell holds something else that this container does
+   not have yet, and step 4 would apply that too. Stop here as well, and ask the person
+   who deploys what it is.
+
+   Step 4 starts web, worker and beat, nothing else. `$compose ps -a db redis` has to
+   show both as `healthy`. If they were only stopped, run `$compose start db redis` and
+   look again. If one has failed, stop here and follow "Database outage" or "Redis
+   outage" in [`ops/PILOT-RUNBOOK.md`](PILOT-RUNBOOK.md) until both are `healthy` here.
+
+   The steps are for web, worker and beat together and do not reach a setting that only
+   another service reads, such as `SITE_ADDRESS`. If one of the three has to stay down,
+   leave its name out of steps 4 and 5. It takes the value when it is next created with
+   the command of step 4, never with `start`.
+
+2. Write the value in `.env.prod`, on a line without `#`, and note the old one; without
+   a line it is the default in `docker-compose.prod.yml`. For a yes or no write exactly
+   `True` or `False`. Then read what the containers will receive:
+
+   ```sh
+   $compose config | grep -E '^ *NAME:'
+   ```
+
+   Every line must show the new value. Another value means that the setting stands twice
+   in the file or is still set in your shell: put that right and read again. No line at
+   all means that `docker-compose.prod.yml` does not know the setting: stop here.
+   Whenever you stop after writing, first write the old value back or take your line
+   out, because the next deploy would apply it unseen. Never leave out the `grep`:
+   `config` alone prints every password.
+
+3. Stop beat, then the worker. The worker gets 60 seconds to finish its present step:
+
+   ```sh
+   $compose stop beat
+   $compose stop --timeout 60 worker
+   docker ps --filter label=com.docker.compose.project=app-mei \
+     --filter label=com.docker.compose.oneoff=True
+   ```
+
+   A longer step is cut off and done again later. A message or a provider call that was
+   just going out then counts as uncertain and waits for a person. If nothing is urgent
+   and the worker is running, wait between the two stops, ten minutes at most, until
+   this says `- empty -`: `$compose exec -T worker celery -A config inspect active`. The
+   last command must list no container. A listed one is a command somebody started by
+   hand and still has the old value; let it end, or stop it.
+
+4. Create the containers anew, in the same shell:
+
+   ```sh
+   $compose up -d --no-build --no-deps --force-recreate web worker beat
+   ```
+
+5. Prove it. Each of them must show the new value. If a container is not running yet,
+   wait a minute and repeat:
+
+   ```sh
+   for service in web worker beat; do
+     printf '%s ' "$service"; $compose exec -T "$service" printenv NAME
+   done
+   ```
+
+   The site is away for some minutes. `/healthz` can answer 503 until the first
+   heartbeat, which beat sends and the worker writes. web is up when `$compose ps web`
+   shows it as `healthy`, fifteen minutes at most; with worker or beat left out it turns
+   `unhealthy`, and that is then no fault. If caddy was stopped and web may run,
+   `$compose start caddy` then opens the site again. If step 4 ended with an error, a
+   line stays wrong or web, unless you left it out, does not come up in that time, stop
+   worker and beat again, so that no background work runs with a wrong value, and read
+   `$compose logs --tail 100 web worker beat`. If the change was meant to stop something
+   and web shows a wrong value, stop web as well. Bring them back with step 4 only,
+   never with `start`: they may still have the old value. To go back, write the old
+   value and repeat steps 2 to 5.
+
+#### Turn a feature off for all firms
+
+`AXORIM_DISABLED_FEATURES` takes names from `apps/core/flags.py`, separated by commas
+without spaces. Keep the names that are already there. A misspelled name turns nothing
+off and gives no warning. After step 5 this must end with `unknown=[]`; if web stays
+down, use `worker` instead of `web`:
+
+```sh
+$compose exec -T web python manage.py shell -c "from django.conf import settings as s; from apps.core.flags import FEATURES; print(f'off={s.AXORIM_DISABLED_FEATURES} unknown={sorted(set(s.AXORIM_DISABLED_FEATURES) - FEATURES)}')" | tail -n 1
+```
+
+Turning off `cycles_r1` also turns off `scan_required`, `federal_checks`,
+`document_capture` and `municipal_work`; turning off `scan_required` alone also turns
+off the last three. Without `cycles_r1` a running worker cancels the automatic reminders
+that are waiting, and they do not come back. An automatic reminder is good for one day
+only, so at most that day's are lost: once the feature is on again, the next day's round
+writes new ones for every request that is still late. `DELIVERY_PAUSED=True` cancels
+them in the same way; all other queued mail waits.
+
 ## Malware scanning (ClamAV sidecar)
 
 Client uploads against a request are written under `quarantine/{tenant}/{client}/`
