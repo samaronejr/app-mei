@@ -25,8 +25,9 @@ and 60 minutes (six attempts total). `/comunicacao/` records staff decisions sep
 from SMTP evidence. Neither manual decision initiates another transmission.
 
 `DELIVERY_PAUSED=True` is the default everywhere. It overrides the tenant pause in
-Comunicação. Changing the environment requires coordinated restart of web, workers
-and beat; pause is not a way to revoke an SMTP exchange already in progress.
+Comunicação. Changing `DELIVERY_PAUSED` in production requires recreating web, worker
+and beat with the new value (see "Change a production setting" in `ops/README.md`). A
+restart keeps the old value. A pause cannot recall an SMTP exchange already in progress.
 `DELIVERY_DAILY_CAP` is a per-tenant cap on attempt reservations, not accepted emails.
 Failed or cancelled-after-claim attempts consume a reservation. The local calendar
 day resets the quota; previews can call `services.remaining_quota`.

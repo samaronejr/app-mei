@@ -78,11 +78,14 @@ ANPD's guidance treats **2 business days** as the working expectation.
 
 ### Outbox containment switches
 
-For a suspected outbound-data incident, the operator sets **`DELIVERY_PAUSED=true`**
-in the configuration read by web, workers and beat and restarts those readers
-together. Stop dispatchers before a restore. Exporting the variable in one shell
+For a suspected outbound-data incident, the operator sets **`DELIVERY_PAUSED=True`**
+in the configuration read by web, workers and beat and recreates those readers
+together ("Change a production setting" in `ops/README.md`). Stop dispatchers
+before a restore. Exporting the variable in one shell
 does not change a running worker. This switch prevents new dispatch; it cannot
 revoke an SMTP transmission that already started or unsend an accepted message.
+While it is on, a running worker cancels waiting automatic reminders. It does not
+hold mail that web sends itself, such as invitations and password resets.
 
 An authorized firm manager can additionally pause that firm's sends at
 `/gestao/automacoes/` with `automations.manage`. The control is tenant-scoped,
@@ -92,7 +95,7 @@ receipts, the independent effect journal or the audit trail.
 
 If the affected R1 surface itself must be stood down, the existing
 `AXORIM_DISABLED_FEATURES=cycles_r1` switch disables that feature after its
-readers restart; it is not a substitute for `DELIVERY_PAUSED` during recovery.
+readers are recreated; it is not a substitute for `DELIVERY_PAUSED` during recovery.
 Preserve the incident window and the journal's newest records. After database
 and object recovery, run `reconcile_documents` and `reconcile_effects` while
 delivery remains paused, review every `resultado_incerto`, and only then
