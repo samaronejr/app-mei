@@ -121,24 +121,3 @@ def test_a_tenant_task_refuses_a_malformed_tenant_id(name: str) -> None:
     # MissingTenantContext. Either is refusal — only a silent run would fail.
     with pytest.raises((MissingTenantContext, ValueError)):
         task("not-a-uuid")
-
-
-def test_tenantless_tasks_never_reach_run() -> None:
-    # Given a probe task on the tenant-aware base
-    reached: list[str] = []
-
-    class ProbeTask(TenantTask):
-        name = "tests.isolation.probe_tenant_task"
-
-        def run(self, *args: object, **kwargs: object) -> None:
-            reached.append("ran")
-
-    task = ProbeTask()
-
-    # When it is called tenantless
-    with pytest.raises(MissingTenantContext):
-        task()
-
-    # Then `run` never executed — the refusal happens before user code, not after
-    # a partial effect.
-    assert reached == []

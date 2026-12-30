@@ -24,7 +24,7 @@ from apps.audit.models import AccessLog, AuditAction, PlatformEvent
 from apps.core.access import PlatformScopedManager
 from apps.tenants.models import Invite, Membership, Tenant, TenantRole
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 class Fixture:

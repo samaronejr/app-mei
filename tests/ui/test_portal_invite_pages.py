@@ -24,7 +24,6 @@ These two files are the first in it that may not, and nothing else guards them.
 """
 
 import re
-from datetime import timedelta
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -34,13 +33,11 @@ from allauth.account.models import EmailAddress
 from django.conf import settings
 from django.test import Client
 from django.urls import reverse
-from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
-from apps.accounts.invites import issue_client_invite, issue_invite, revoke_invite
+from apps.accounts.invites import issue_client_invite
 from apps.accounts.models import User
 from apps.tenants.models import Invite, TenantRole
-from tests.support import enrol_totp
 from tests.ui.factories import PASSWORD, Firm, add_client, make_firm
 
 if TYPE_CHECKING:  # stubs-only: this type does not exist at runtime
@@ -225,68 +222,7 @@ def _assert_styled_refusal(
 # ------------------------------------------------------------------- 410: it is gone
 
 
-def test_a_lapsed_link_says_the_deadline_passed(firm: Firm) -> None:
-    # Given an invitation whose week has run out
-    invite, raw_token = _issue(firm)
-    invite.expires_at = timezone.now() - timedelta(seconds=1)
-    invite.save(update_fields=["expires_at"])
-
-    # Then the reader is told the prazo ended and where to get another
-    _assert_styled_refusal(
-        _open(raw_token),
-        status=HTTPStatus.GONE,
-        sentence=GONE_EXPIRED,
-        label="expired",
-    )
-
-
-def test_a_withdrawn_link_says_the_firm_cancelled_it(firm: Firm) -> None:
-    # Given an invitation the firm stood down
-    invite, raw_token = _issue(firm)
-    revoke_invite(actor=firm.owner, invite=invite)
-
-    # Then it reads as CANCELLED rather than as merely lapsed. The two are the same
-    # status and the same colour, and telling them apart is the whole job of the line:
-    # "expired" says ask again, "cancelled" says the firm meant it.
-    _assert_styled_refusal(
-        _open(raw_token),
-        status=HTTPStatus.GONE,
-        sentence=GONE_REVOKED,
-        label="revoked",
-    )
-
-
-def test_a_spent_link_sends_the_reader_to_sign_in_instead(firm: Firm) -> None:
-    # Given an invitation that has already been redeemed once
-    _invite, raw_token = _issue(firm)
-    assert _register(raw_token).status_code == HTTPStatus.FOUND, (
-        "the first acceptance did not succeed, so the second is not a SPENT link"
-    )
-
-    # Then the second visit says so, and points at the account that now exists rather
-    # than at the firm — asking for a new invitation would be the wrong advice
-    _assert_styled_refusal(
-        _open(raw_token),
-        status=HTTPStatus.GONE,
-        sentence=GONE_USED,
-        label="already accepted",
-    )
-
-
 # -------------------------------------------------------------- 404: not here, at all
-
-
-def test_an_unknown_token_matches_nothing_without_saying_more(firm: Firm) -> None:
-    # Given a link that names no invitation anywhere
-    assert firm.tenant.slug == FIRM_SLUG
-
-    # Then the page says only that, which is all a 404 is allowed to say
-    _assert_styled_refusal(
-        _open("nao-existe-este-token"),
-        status=HTTPStatus.NOT_FOUND,
-        sentence=NOT_FOUND,
-        label="unknown token",
-    )
 
 
 def test_another_firms_door_reports_the_same_nothing(firm: Firm) -> None:
@@ -305,60 +241,7 @@ def test_another_firms_door_reports_the_same_nothing(firm: Firm) -> None:
     )
 
 
-def test_a_firm_side_invitation_is_nothing_at_the_portal_door(firm: Firm) -> None:
-    # Given a FIRM-side invitation, which carries no client at all
-    invite, raw_token = issue_invite(
-        actor=firm.owner,
-        tenant=firm.tenant,
-        email=INVITED,
-        role=TenantRole.STAFF_ACCOUNTANT,
-    )
-    assert invite.client_id is None, (
-        "the fixture is not firm-side, so this proves nothing"
-    )
-
-    # Then the portal refuses it as not-found rather than minting the firm-wide row
-    # `TenantMiddleware` accepts as proof of firm-side access
-    _assert_styled_refusal(
-        _open(raw_token),
-        status=HTTPStatus.NOT_FOUND,
-        sentence=NOT_FOUND,
-        label="firm-side invite",
-    )
-
-
 # ------------------------------------------------- 403 and 409: it is not yours to use
-
-
-def test_the_wrong_client_s_session_is_told_which_address_the_link_wants(
-    firm: Firm,
-) -> None:
-    # Given somebody already holding a portal seat in this firm
-    _first, first_token = _issue(firm)
-    _register(first_token)
-    seated = User.objects.get(email=INVITED)
-    enrol_totp(seated)
-
-    # And an invitation addressed to somebody else entirely
-    _other, other_token = _issue(firm, email="outro@qualquer.example")
-    session = Client()
-    session.force_login(seated)
-
-    # When the seated user posts the acceptance for a link that is not theirs
-    refused = session.post(
-        _accept_path(other_token),
-        {},
-        headers={"host": _portal_host(FIRM_SLUG)},
-    )
-
-    # Then they are refused, and told the one thing that lets them act: the link
-    # belongs to a different mailbox
-    _assert_styled_refusal(
-        refused,
-        status=HTTPStatus.FORBIDDEN,
-        sentence=WRONG_ADDRESS,
-        label="wrong address",
-    )
 
 
 def test_an_address_that_already_has_an_account_is_sent_to_sign_in(

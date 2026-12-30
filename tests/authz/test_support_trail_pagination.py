@@ -13,7 +13,7 @@ from apps.core.tenancy import tenant_context
 from tests.authz.test_support_grant import _grant_for, _session_for, _staff
 from tests.tenants.test_cancellation_retention import enabled_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 HISTORIC_ROWS = 205
 
 

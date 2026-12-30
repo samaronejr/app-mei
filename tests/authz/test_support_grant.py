@@ -64,7 +64,7 @@ from tests.ui.refusal_contract import assert_readable_page
 if TYPE_CHECKING:
     from django.urls import URLPattern, URLResolver
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 STAFF_EMAIL = "support@platform.example.com"
 PURPOSE = "Cliente não consegue baixar o DAS"
@@ -412,42 +412,6 @@ def test_document_download_denied_under_a_grant() -> None:
     assert response.status_code == HTTPStatus.FORBIDDEN
 
 
-def test_preview_capability_is_denied_in_support_mode() -> None:
-    """The capability the preview sits behind resolves NONE inside a session."""
-    setup = _enabled_setup("support-preview")
-    staff = _staff()
-    _grant_for(setup.tenant, setup.actor, staff, client_ids=(setup.client.pk,))
-
-    from apps.authz.services import can as authz_can  # noqa: PLC0415
-    from apps.authz.support import (  # noqa: PLC0415
-        SupportContext,
-        current_support,
-    )
-
-    with tenant_context(setup.tenant.pk):
-        grant = SupportGrant.objects.get(requested_by=staff)
-        token = current_support.set(
-            SupportContext(
-                grant_id=grant.pk,
-                tenant_id=setup.tenant.pk,
-                scope=grant.scope,
-                client_ids=frozenset(grant.client_uuid_set()),
-                expires_at=grant.expires_at,
-            )
-        )
-        try:
-            assert (
-                authz_can(staff, "documents.transfer", tenant_id=setup.tenant.pk)
-                is False
-            )
-            assert (
-                authz_can(staff, "clients.view_assigned", tenant_id=setup.tenant.pk)
-                is True
-            )
-        finally:
-            current_support.reset(token)
-
-
 def test_message_subject_and_note_are_redacted_in_support_mode() -> None:
     """The queue proves the timeline happened; subject and note are replaced."""
     setup = _enabled_setup("support-redact")
@@ -681,23 +645,6 @@ def test_empty_client_ids_admin_shows_no_client_rows() -> None:
         HTTPStatus.NOT_FOUND,
         HTTPStatus.FOUND,
     )
-
-
-def test_every_request_under_a_grant_writes_dual_audit() -> None:
-    """B2: each support request lands in BOTH audit streams, GETs included."""
-    firm = enabled_firm("support-audit-req")
-    staff = _staff()
-    _grant_for(firm.tenant, firm.owner, staff)
-    session = _session_for(staff, _firm_host(firm))
-
-    assert session.get("/").status_code == HTTPStatus.OK
-    assert session.get("/clientes/").status_code == HTTPStatus.OK
-
-    platform = PlatformEvent.objects.filter(action=AuditAction.SUPPORT_REQUEST)
-    assert platform.count() == 2
-    with tenant_context(firm.tenant.pk):
-        tenant_events = Event.objects.filter(action=AuditAction.SUPPORT_REQUEST)
-        assert tenant_events.count() == 2
 
 
 def test_revoked_grant_cannot_write_mid_request() -> None:

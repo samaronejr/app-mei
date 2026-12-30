@@ -32,7 +32,7 @@ from apps.core.tenancy import tenant_context
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 INFINITY = date(9999, 12, 31)
 

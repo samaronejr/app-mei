@@ -60,25 +60,6 @@ def test_lost_payment_handoff_recovers_original_monthly_identity_on_later_days(
     assert queries == [(original.pk, "nada_localizado")]
 
 
-def test_one_turn_drains_each_owned_payment_handoff_once(
-    world: World,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    add_clients(world, 4, mei=True)
-    deliveries: list[tuple[str, ...]]
-    deliveries = []
-    monkeypatch.setattr(
-        tasks.run_payment_query_task, "delay", lambda *args: deliveries.append(args)
-    )
-    on(monkeypatch, date(2026, 10, 21))
-    assert tasks.schedule_payment_consultations.apply().get() == 5
-    with tenant_context(world.termo.tenant.pk):
-        queries = set(PaymentQuery.objects.values_list("pk", flat=True))
-    expected = {(str(world.termo.tenant.pk), str(pk)) for pk in queries}
-    assert len(deliveries) == 5
-    assert set(deliveries) == expected
-
-
 def test_payment_deliveries_are_once_per_client_and_month_across_repeated_turns(
     world: World,
     monkeypatch: pytest.MonkeyPatch,

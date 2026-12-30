@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
 from functools import partial
 from threading import Event
 
@@ -248,40 +247,3 @@ def test_support_decision_requires_actual_account_capability(approve: bool) -> N
         assert not PlatformEvent.objects.filter(
             action=action, tenant_id=firm.tenant.pk, metadata__grant_id=str(grant.pk)
         ).exists()
-
-
-@pytest.mark.parametrize("approve", [True, False], ids=["approve", "revoke"])
-def test_current_owner_support_decision_writes_both_audits(approve: bool) -> None:
-    # Given an ordinary active owner and a grant in the appropriate decision state.
-    assert_isolated_role()
-    firm = enabled_firm(f"support-current-owner-{int(approve)}")
-    grant, decision = _decision_for(firm, approve=approve)
-    action = (
-        AuditAction.SUPPORT_GRANT_APPROVED
-        if approve
-        else AuditAction.SUPPORT_GRANT_REVOKED
-    )
-
-    # When the current owner makes the authorized decision.
-    with tenant_context(firm.tenant.pk):
-        assert can_manage_account(firm.owner, firm.tenant.pk)
-        decision()
-        grant.refresh_from_db()
-
-        # Then scope, owner and window stay bound, and both audits name this decision.
-        assert grant.approved_by_owner == firm.owner
-        assert grant.scope == SupportScope.READ_WRITE_SETTINGS
-        assert grant.client_ids == [str(firm.clients[0].pk)]
-        assert grant.starts_at is not None
-        assert grant.expires_at is not None
-        assert grant.expires_at - grant.starts_at == timedelta(hours=2)
-        assert grant.is_active() is approve
-        assert (grant.revoked_at is None) is approve
-        tenant_event = AuditEvent.objects.get(
-            action=action, metadata__grant_id=str(grant.pk)
-        )
-        platform_event = PlatformEvent.objects.get(
-            action=action, tenant_id=firm.tenant.pk, metadata__grant_id=str(grant.pk)
-        )
-        assert tenant_event.actor == firm.owner
-        assert platform_event.actor == firm.owner

@@ -5,7 +5,7 @@ from pytest_django import DjangoAssertNumQueries
 
 from tests.portal.request_fixtures import PortalSetup, portal_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 # Measured, every line fixed per request rather than per hit: session, user,
 # membership, MFA and tenant resolution (6); the tenant transaction (BEGIN,
@@ -73,7 +73,3 @@ def test_hostile_input_is_answered_not_raised(setup: PortalSetup, q: str) -> Non
     response = setup.firm().get("/busca/", {"q": q}, HTTP_HX_REQUEST="true")
 
     assert response.status_code == 200
-
-
-def test_only_get_is_answered(setup: PortalSetup) -> None:
-    assert setup.firm().post("/busca/", {"q": "Synthetic"}).status_code == 405

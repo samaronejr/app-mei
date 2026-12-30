@@ -13,7 +13,7 @@ from apps.audit.models import (
     DataSubjectRequestType,
 )
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _request(**overrides: object) -> DataSubjectRequest:

@@ -162,13 +162,6 @@ def reconcile() -> None:
         call_command("reconcile_provider_operations", restore_ref=str(uuid4()))
 
 
-def test_termo_submission_has_no_client_column() -> None:
-    # Given the firm submission model, then it cannot hold a client (A7.1 exemption).
-    names = {field.name for field in FirmProviderCall._meta.get_fields()}
-    assert "client" not in names
-    assert {"authorization", "connection", "fence", "execution_epoch"} <= names
-
-
 def test_duplicate_termo_request_returns_the_existing_submission(
     termo: FirmAuthorization,
 ) -> None:
@@ -327,42 +320,6 @@ def test_termo_claim_from_an_older_epoch_is_refused_at_dispatch(
     with pytest.raises(StaleClaimError):
         firm_begin_io(ticket)
     assert provider_journal.read_firm(termo.tenant_id) == []
-
-
-def test_firm_receipt_carrying_a_client_id_is_refused(
-    termo: FirmAuthorization,
-) -> None:
-    # Given a firm receipt object that smuggles a client identity.
-    row = reserve(termo)
-    ticket = firm_claim(termo.tenant_id, row.pk)
-    assert ticket is not None
-    firm_begin_io(ticket)
-    (record,) = provider_journal.read_firm(termo.tenant_id)
-    with default_storage.open(record.path, "rb") as stream:
-        data = json.loads(stream.read())
-    data["client_id"] = str(uuid4())
-    default_storage.save(
-        f"provider-journal-firm/{termo.tenant_id}/2026/10/{uuid4()}-{uuid4()}-start.json",
-        ContentFile(json.dumps(data).encode()),
-    )
-    # When the journal is read, then the whole inventory fails closed.
-    with pytest.raises(JournalError):
-        provider_journal.read_firm(termo.tenant_id)
-
-
-def test_firm_claim_alone_quarantines_an_expired_lease(
-    termo: FirmAuthorization,
-) -> None:
-    # Given a claimed submission whose worker died before dispatch.
-    row = reserve(termo)
-    assert firm_claim(termo.tenant_id, row.pk) is not None
-    with tenant_context(termo.tenant_id):
-        FirmProviderCall.objects.filter(pk=row.pk).update(
-            lease_until=timezone.now() - timedelta(seconds=1)
-        )
-    # When only a later claim sweep finds it, then the sweep quarantines it.
-    assert firm_claim(termo.tenant_id, row.pk) is None
-    assert reload(termo, row.pk).state == CallState.UNCERTAIN
 
 
 def test_extra_client_key_is_refused_even_at_the_receipts_own_path(

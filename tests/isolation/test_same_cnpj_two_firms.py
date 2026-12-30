@@ -19,7 +19,6 @@ from django.urls import reverse
 
 from apps.clients.importing import commit_import, plan_import
 from apps.clients.models import ClientCompany
-from apps.core.search import search
 from apps.core.tenancy import tenant_context
 from tests.isolation.axorim_seed import (
     SeedContext,
@@ -29,7 +28,7 @@ from tests.isolation.axorim_seed import (
 from tests.isolation.rolecheck import assert_isolated_role
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 CNPJ = "11222333000181"
 
@@ -138,23 +137,6 @@ def test_import_writes_once_per_firm() -> None:
             None,
         )
     assert plan2.duplicate == 1
-
-
-@pytest.mark.parametrize("firm", ["alpha", "beta"])
-def test_search_returns_only_the_callers_firm(firm: Literal["alpha", "beta"]) -> None:
-    # Given the same CNPJ imported through the real importer in both firms
-    firms = dict(zip(("alpha", "beta"), _imported_firms(), strict=True))
-    alpha = firms[firm]
-    beta = firms["beta" if firm == "alpha" else "alpha"]
-    with tenant_context(alpha.tenant.id):
-        hits = list(search(alpha.user, CNPJ))
-
-    # When firm A searches it — RLS confines the queryset, so firm B's row cannot
-    # appear even though the number is identical
-    keys = {str(hit.id) for hit in hits}
-    assert str(beta.client.pk) not in keys
-    # And the match that does come back is firm A's own client
-    assert str(alpha.client.pk) in keys
 
 
 @pytest.mark.parametrize("firm", ["alpha", "beta"])

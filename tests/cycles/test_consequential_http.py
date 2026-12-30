@@ -8,7 +8,7 @@ from apps.cycles.models import ActionProposal, CycleEvent, RequestState, Service
 from apps.cycles.services.requests import RequestFields, create_request
 from tests.cycles.publication_fixtures import publication_graph
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_existing_waiver_form_creates_approval_without_waiving_request(

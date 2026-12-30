@@ -13,7 +13,7 @@ from apps.core.tenancy import tenant_context
 from apps.fiscal.models import Municipality
 from tests.ui.factories import client_base, make_cnpj, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 NITEROI = "3303302"
 UNKNOWN_MUNICIPALITY = "3399999"

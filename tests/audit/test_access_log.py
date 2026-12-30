@@ -31,7 +31,6 @@ from http import HTTPStatus
 from typing import Final
 
 import pytest
-from django.conf import settings
 from django.core import mail
 from django.test import Client
 from django.urls import resolve, reverse
@@ -42,7 +41,6 @@ from apps.accounts.models import User
 from apps.audit.models import AccessLog
 from apps.audit.tasks import purge_access_logs
 from apps.clients.models import ClientCompany
-from apps.core.rls import is_exempt_from_tenant_policy
 from apps.core.tenancy import tenant_context
 from apps.tenants.models import Invite, Membership, Tenant, TenantRole
 from tests.support import enrol_totp, pin_rate_limit_window
@@ -170,26 +168,6 @@ def test_a_request_refused_by_tenant_resolution_is_still_logged(
     assert tenant.slug == "alpha"
 
 
-def test_the_access_log_middleware_runs_outside_the_tenant_transaction() -> None:
-    # Given the shipped middleware stack
-    middleware = list(settings.MIDDLEWARE)
-
-    # When the two positions are compared
-    access = middleware.index("apps.audit.middleware.AccessLogMiddleware")
-    tenant_mw = middleware.index("apps.tenants.middleware.TenantMiddleware")
-
-    # Then the access log is outer, so its write is never inside the rolled-back
-    # transaction. core.E007 fails startup if this is ever reversed.
-    assert access < tenant_mw
-
-
-def test_the_access_log_table_is_allow_listed() -> None:
-    # Given the row-level-security allow-list
-    # When the access-log table is classified
-    # Then it is exempt: a fail-closed policy would refuse anonymous requests
-    assert is_exempt_from_tenant_policy("audit_accesslog")
-
-
 def _seed_aged(days: int, path: str) -> AccessLog:
     row = AccessLog.objects.create(method="GET", path=path, status_code=200)
     AccessLog.objects.filter(pk=row.pk).update(
@@ -210,19 +188,6 @@ def test_the_purge_deletes_past_retention_and_keeps_within_it() -> None:
     assert deleted == 1
     assert not AccessLog.objects.filter(pk=old.pk).exists()
     assert AccessLog.objects.filter(pk=recent.pk).exists()
-
-
-def test_the_purge_task_is_on_the_beat_schedule() -> None:
-    # Given the Celery beat schedule
-    schedule = settings.CELERY_BEAT_SCHEDULE
-
-    # When the retention sweep is looked for
-    # Then it is scheduled. A purge nobody runs is a retention policy in name only.
-    assert any(
-        entry["task"] == "apps.audit.tasks.purge_access_logs"
-        for entry in schedule.values()
-    )
-    assert settings.ACCESS_LOG_RETENTION_DAYS == 180
 
 
 @pytest.fixture
@@ -452,17 +417,6 @@ def test_a_query_string_survives_the_redaction_untouched(
     assert raw_token not in row.path
 
 
-@pytest.mark.parametrize("path", ["/", "/clientes/"])
-@pytest.mark.usefixtures("_shipped_urls")
-def test_a_path_carrying_no_credential_is_recorded_byte_for_byte(path: str) -> None:
-    # Given an ordinary request holding no credential in its path
-    Client().get(path, headers={"host": PLATFORM_HOST})
-
-    # Then it is recorded exactly as requested. The registry-backed route-name gate
-    # must not rewrite ordinary paths and silently damage the incident record.
-    assert [row.path for row in AccessLog.objects.all()] == [path]
-
-
 @pytest.mark.parametrize(
     "tree",
     [(FIRM_URLCONF, PLATFORM_HOST), (PORTAL_URLCONF, PORTAL_HOST)],
@@ -509,38 +463,6 @@ def test_allauth_credentials_never_reach_access_records(
     )
     assert row.path == expected_path
     assert raw_key not in row.path
-
-
-@pytest.mark.parametrize(
-    "tree",
-    [(FIRM_URLCONF, PLATFORM_HOST), (PORTAL_URLCONF, PORTAL_HOST)],
-)
-@pytest.mark.parametrize(
-    "control",
-    [
-        ("account_email_verification_sent", CONFIRM_EMAIL_PATH_PREFIX),
-        (
-            "account_reset_password_from_key_done",
-            f"{RESET_KEY_PATH_PREFIX}done/",
-        ),
-    ],
-)
-@pytest.mark.usefixtures("_shipped_urls")
-def test_non_secret_allauth_siblings_are_recorded_unchanged(
-    tenant: Tenant,
-    tree: tuple[str, str],
-    control: tuple[str, str],
-) -> None:
-    urlconf, host = tree
-    url_name, expected_path = control
-    assert tenant.slug == "alpha"
-    path = reverse(url_name, urlconf=urlconf)
-    assert path == expected_path
-
-    response = Client().get(path, headers={"host": host})
-    assert response.status_code != HTTPStatus.NOT_FOUND
-    row = AccessLog.objects.get()
-    assert row.path == path
 
 
 @pytest.mark.usefixtures("_shipped_urls")

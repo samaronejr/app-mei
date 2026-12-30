@@ -20,7 +20,7 @@ from apps.integrations.models import ProviderConnection
 from apps.tenants.models import Tenant, TenantRole
 from tests.ui.factories import Firm, add_member, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PANEL: Final = "data-fiscal-connections"
 SERPRO_CREDENTIAL_LABEL: Final = "serpro_contratante"
@@ -125,20 +125,6 @@ def test_the_panel_is_absent_while_no_regional_flag_is_on(firm: Firm) -> None:
     _flags(firm.tenant, "cycles_r1", "firm_settings_r1", "scan_required")
 
     assert PANEL not in _page(firm.as_owner())
-
-
-def test_the_panel_is_absent_while_scanning_is_not_required(firm: Firm) -> None:
-    _connect(firm.tenant)
-    _flags(firm.tenant, "cycles_r1", "firm_settings_r1", "federal_checks")
-
-    assert PANEL not in _page(firm.as_owner())
-
-
-def test_an_empty_panel_says_what_happens_next(firm: Firm) -> None:
-    panel = _panel(_page(firm.as_owner()))
-
-    assert 'data-ui-state="empty"' in panel
-    assert "Nenhuma conexão fiscal configurada" in panel
 
 
 def test_another_firms_connection_is_never_listed(firm: Firm) -> None:

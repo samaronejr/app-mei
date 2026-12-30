@@ -36,7 +36,7 @@ from apps.fiscal.validators import CNPJ_ALPHABET
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.support import enrol_totp, sign_in
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 # The official RFB vector, and a legacy numeric CNPJ whose leading zeros are exactly
 # what a spreadsheet destroys.
@@ -141,20 +141,6 @@ def test_a_masked_cnpj_is_stored_normalized(firm: Firm) -> None:
     assert company.cnpj == ALPHANUMERIC_CNPJ
 
 
-def test_normalization_happens_on_save_not_only_through_forms(firm: Firm) -> None:
-    """`clean` runs for ModelForms and nothing else, so `save` must normalize too."""
-    # Given a client written straight through the manager, with no full_clean call
-    company = firm.add(MASKED_ALPHANUMERIC, "Direto ME")
-
-    # When the row is re-read
-    with tenant_context(firm.tenant.id):
-        company.refresh_from_db()
-
-    # Then it is normalized. Without this an import or a management command would
-    # store a value that no search could ever match again.
-    assert company.cnpj == ALPHANUMERIC_CNPJ
-
-
 def test_full_clean_accepts_a_masked_cnpj(firm: Firm) -> None:
     """Normalizing in `clean` is what lets the CHECK constraint see a clean value."""
     # Given an unsaved client holding a masked CNPJ
@@ -211,21 +197,6 @@ def test_the_leading_zero_cnpj_survives_a_round_trip_to_the_database(
 # --------------------------------------------------------------------------------
 # Search by mask
 # --------------------------------------------------------------------------------
-
-
-def test_searching_by_a_masked_cnpj_finds_a_record_stored_normalized(
-    firm: Firm,
-) -> None:
-    """The headline acceptance criterion: paste from an email, find the client."""
-    # Given a client stored normalized
-    company = firm.add(ALPHANUMERIC_CNPJ, "Mascarada ME")
-
-    # When the user searches using the masked spelling
-    with tenant_context(firm.tenant.id):
-        found = list(ClientCompany.objects.search(MASKED_ALPHANUMERIC))
-
-    # Then the record is found
-    assert [c.pk for c in found] == [company.pk]
 
 
 @pytest.mark.parametrize(

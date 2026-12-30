@@ -13,7 +13,7 @@ from tests.briefing.fixtures import NOW
 from tests.briefing.http_fixtures import http_firm
 from tests.ui.refusal_contract import assert_readable_page
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_flagged_dashboard_renders_the_scoped_queue_and_injected_time() -> None:

@@ -19,7 +19,7 @@ from apps.accounts.models import User
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PASSWORD = "correct-horse-battery-staple"  # noqa: S105
 

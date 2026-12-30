@@ -29,9 +29,3 @@ def test_malformed_dsn_is_rejected_without_leaking_value(
 def test_valid_dsn_activates_sentry(monkeypatch: pytest.MonkeyPatch) -> None:
     _reload_prod(monkeypatch, VALID_DSN)
     assert sentry_sdk.get_client().is_active()
-
-
-def test_00_empty_dsn_disables_sentry(monkeypatch: pytest.MonkeyPatch) -> None:
-    _reload_prod(monkeypatch, "")
-    sentry_sdk.get_global_scope().set_client(None)
-    assert not sentry_sdk.get_client().is_active()

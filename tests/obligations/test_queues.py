@@ -40,7 +40,7 @@ from apps.obligations.threshold import ThresholdBand
 from tests.isolation.rolecheck import assert_isolated_role
 from tests.ui.factories import Firm, assign, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 # The four queues share no return type — three querysets over different models and
 # one tuple — so the shape a parametrised test can rely on is exactly this: called

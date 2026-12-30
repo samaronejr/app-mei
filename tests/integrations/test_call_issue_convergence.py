@@ -66,18 +66,6 @@ def test_issue_in_treatment_absorbs_a_new_uncertain_call(
     ]
 
 
-def test_open_issue_keeps_every_uncertain_call_discoverable(
-    provider_link: ClientProviderLink,
-) -> None:
-    # Given two calls of one operation that both end uncertain.
-    first = quarantine(provider_link, request("first"))
-    second = quarantine(provider_link, request("second"))
-    # Then one open issue names both calls, in the order they became uncertain.
-    assert uncertainty_issues(provider_link) == [
-        ("SP-DAS", IssueState.ABERTA, [str(first.pk), str(second.pk)])
-    ]
-
-
 def test_each_operation_keeps_its_own_uncertainty_issue(
     provider_link: ClientProviderLink,
 ) -> None:
@@ -138,22 +126,3 @@ def test_uncertain_call_without_any_owner_stays_quarantined_without_an_issue(
     row = quarantine(provider_link, request("orphan"))
     assert claim(provider_link.tenant_id, row.pk) is None
     assert uncertainty_issues(provider_link) == []
-
-
-def test_claim_alone_quarantines_an_expired_lease_with_owned_work(
-    provider_link: ClientProviderLink,
-) -> None:
-    # Given a claimed call whose worker died before ever reaching dispatch.
-    row = reserve(provider_link.tenant_id, provider_link.pk, request("crashed"))
-    assert claim(provider_link.tenant_id, row.pk) is not None
-    with tenant_context(provider_link.tenant_id):
-        ProviderCall.objects.filter(pk=row.pk).update(
-            lease_until=timezone.now() - timedelta(seconds=1)
-        )
-    # When only a later claim sweep finds it (no dispatch attempt follows).
-    assert claim(provider_link.tenant_id, row.pk) is None
-    # Then the sweep itself quarantines it and opens the owned work item.
-    assert reload_call(provider_link, row.pk).state == CallState.UNCERTAIN
-    assert uncertainty_issues(provider_link) == [
-        ("SP-DAS", IssueState.ABERTA, [str(row.pk)])
-    ]

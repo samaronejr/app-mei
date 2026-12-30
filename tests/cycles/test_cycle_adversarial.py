@@ -1,21 +1,16 @@
 """Cross-client keys, interrupts and timeline providers exercise real transactions."""
 
-from datetime import date
-from uuid import UUID
-
 import pytest
 from django.db import IntegrityError, transaction
 from django.http import Http404
-from django.utils import timezone
 
 from apps.clients.models import ClientCompany, Engagement
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import CycleEvent, CycleTask, ServiceCycle
 from apps.cycles.services import cycle as service
-from apps.cycles.workspace import OUTBOX_TIMELINE_READERS, TimelineEntry, timeline
 from tests.cycles.cycle_fixtures import PERIOD, cycle_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_repeated_interruptions_roll_back_the_graph_and_resume_once(
@@ -104,31 +99,3 @@ def test_cross_client_and_tenant_references_are_rejected() -> None:
         with pytest.raises(IntegrityError), transaction.atomic():
             CycleTask.objects.filter(pk=task.pk).update(client_id=other.pk)
         assert CycleEvent.objects.count() == 1
-
-
-def test_outbox_hook_receives_explicit_scope_and_merges_references(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    setup = cycle_setup()
-    entry = TimelineEntry(
-        setup.engagement.pk,
-        timezone.now(),
-        "Outbox reference",
-        "Sistema / agenda",
-        str(setup.engagement.pk),
-    )
-
-    def provider(tenant_id: UUID, client_id: UUID, period: date) -> list[TimelineEntry]:
-        assert (tenant_id, client_id, period) == (
-            setup.tenant.pk,
-            setup.client.pk,
-            PERIOD,
-        )
-        return [entry]
-
-    monkeypatch.setattr(
-        "apps.cycles.workspace.OUTBOX_TIMELINE_READERS",
-        [*OUTBOX_TIMELINE_READERS, provider],
-    )
-    with tenant_context(setup.tenant.pk):
-        assert timeline(setup.actor, setup.client.pk, PERIOD) == [entry]

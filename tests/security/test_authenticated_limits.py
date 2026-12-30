@@ -24,7 +24,7 @@ from apps.security.ratelimit import authenticated_limit
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.support import enrol_totp, pin_rate_limit_window
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 TENANT_HOST = "alpha.localhost"
 READS_ALLOWED = 120

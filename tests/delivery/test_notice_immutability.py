@@ -13,7 +13,7 @@ from tests.cycles.cycle_fixtures import CycleSetup
 from tests.delivery import notice_fixtures
 from tests.delivery.notice_fixtures import acknowledge, manual_notice
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 graph = notice_fixtures.graph
 
 

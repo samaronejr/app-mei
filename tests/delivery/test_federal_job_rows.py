@@ -14,7 +14,7 @@ from apps.obligations.models import SchedulerHeartbeat
 if TYPE_CHECKING:
     from pytest_django.fixtures import SettingsWrapper
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SWEEPS = {
     "federal-payments-monthly": "schedule_payment_consultations",

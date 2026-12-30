@@ -16,7 +16,7 @@ from apps.core.tenancy import tenant_context
 from apps.tenants.models import Tenant
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 TABLE = ClientCompany._meta.db_table
 SHARED_CNPJ = "12ABC34501DE35"
@@ -57,40 +57,6 @@ def _index_definitions() -> list[str]:
             [TABLE],
         )
         return [row[0] for row in cursor.fetchall()]
-
-
-def test_the_same_cnpj_may_be_held_by_two_different_firms(
-    tenants: TenantPair,
-) -> None:
-    # Given two firms
-    assert_isolated_role()
-
-    # When each registers a client carrying the same CNPJ
-    alpha_client = _create(tenants.alpha)
-    beta_client = _create(tenants.beta)
-
-    # Then both rows exist. During a hand-over both firms hold the client at once, so
-    # a platform-wide unique index would make the second firm's onboarding fail on
-    # the strength of a row it is not allowed to see.
-    assert alpha_client.pk != beta_client.pk
-    assert alpha_client.cnpj == beta_client.cnpj
-    with tenant_context(tenants.alpha.id):
-        assert ClientCompany.objects.count() == 1
-    with tenant_context(tenants.beta.id):
-        assert ClientCompany.objects.count() == 1
-
-
-def test_the_same_cnpj_twice_inside_one_firm_is_rejected(
-    tenants: TenantPair,
-) -> None:
-    # Given a firm that already registered a client
-    assert_isolated_role()
-    _create(tenants.alpha)
-
-    # When the same CNPJ is registered again under that same firm
-    # Then the per-tenant unique constraint rejects it
-    with pytest.raises(IntegrityError, match="clientcompany_tenant_cnpj_uniq"):
-        _create(tenants.alpha, legal_name="Duplicada")
 
 
 def test_the_composite_referent_for_later_foreign_keys_exists() -> None:

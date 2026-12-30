@@ -13,7 +13,7 @@ from apps.obligations.models import Obligation
 from tests.briefing.fixtures import NOW, briefing_setup
 from tests.briefing.provider_fixtures import provider_graph
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_each_users_feedback_changes_only_their_items_and_counts() -> None:

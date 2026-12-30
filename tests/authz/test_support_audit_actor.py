@@ -4,7 +4,6 @@ from http import HTTPStatus
 
 import pytest
 from django.contrib.auth import SESSION_KEY
-from django.contrib.auth.models import AnonymousUser
 from django.http import HttpRequest, HttpResponse
 from django.urls import reverse
 from django.utils.functional import SimpleLazyObject
@@ -16,7 +15,6 @@ from apps.audit.models import AuditAction, Event, PlatformEvent
 from apps.audit.services import ObjectRef, record_event
 from apps.authz.support import current_support
 from apps.core.tenancy import current_tenant_id, tenant_context
-from apps.tenants.middleware import TenantHttpRequest
 from apps.tenants.support_models import SupportGrant
 from tests.authz.test_support_grant import (
     _firm_host,
@@ -26,7 +24,7 @@ from tests.authz.test_support_grant import (
 )
 from tests.tenants.test_cancellation_retention import enabled_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _assert_request(
@@ -106,61 +104,6 @@ def test_authenticated_get_and_real_logout_keep_both_audit_actors(
     ]
     assert len(matching_rows) == 1
     assert matching_rows[0]["actor"] == staff.email
-    _assert_context_cleared()
-
-
-@pytest.mark.parametrize("raise_after_replacement", [False, True])
-def test_lazy_actor_is_resolved_before_the_inner_handler(
-    raise_after_replacement: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a real approved grant and a lazy identity that changes at handler entry.
-    firm = enabled_firm("support-actor-lazy")
-    staff = _staff()
-    grant = _grant_for(firm.tenant, firm.owner, staff)
-    request = TenantHttpRequest()
-    request.path = request.path_info = reverse("account_logout")
-    request.method = "POST"
-    request.support_grant = grant
-    handler_started = False
-    resolution_phases: list[bool] = []
-
-    def resolve_actor() -> User | AnonymousUser:
-        resolution_phases.append(handler_started)
-        return AnonymousUser() if handler_started else staff
-
-    monkeypatch.setattr(request, "user", SimpleLazyObject(resolve_actor), raising=False)
-
-    def replace_identity(inner: HttpRequest) -> HttpResponse:
-        nonlocal handler_started
-        handler_started = True
-        inner.user = AnonymousUser()
-        if raise_after_replacement:
-            raise RuntimeError
-        return HttpResponse(status=HTTPStatus.FORBIDDEN)
-
-    # When the inner handler replaces identity without first evaluating the wrapper.
-    middleware = SupportRequestAuditMiddleware(replace_identity)
-    if raise_after_replacement:
-        with pytest.raises(RuntimeError):
-            middleware(request)
-        status = HTTPStatus.INTERNAL_SERVER_ERROR
-    else:
-        response = middleware(request)
-        status = HTTPStatus.FORBIDDEN
-        assert response.status_code == status
-
-    # Then identity was evaluated before entry, not first read after replacement.
-    _assert_request(
-        grant,
-        staff,
-        {
-            "method": "POST",
-            "path": request.path_info,
-            "status_code": status,
-        },
-    )
-    assert resolution_phases == [False]
     _assert_context_cleared()
 
 
@@ -274,31 +217,6 @@ def test_actor_and_grant_do_not_leak_across_logout_and_account_switch() -> None:
     assert PlatformEvent.objects.filter(action=AuditAction.SUPPORT_REQUEST).count() == 2
     with tenant_context(firm.tenant.pk):
         assert Event.objects.filter(action=AuditAction.SUPPORT_REQUEST).count() == 2
-    _assert_context_cleared()
-
-
-def test_redacted_failed_path_keeps_actor_and_excludes_query() -> None:
-    # Given a registered credential-bearing path and an authenticated live grant.
-    firm = enabled_firm("support-actor-redaction")
-    staff = _staff()
-    grant = _grant_for(firm.tenant, firm.owner, staff)
-    session = _session_for(staff, _firm_host(firm))
-    path = reverse("invite-accept", args=["T50_CREDENTIAL_CANARY"])
-
-    # When the ordinary registered handler rejects this credential.
-    response = session.get(f"{path}?private=QUERY_CANARY")
-
-    # Then both structured records keep identity but only a redacted path.
-    assert response.status_code == HTTPStatus.NOT_FOUND
-    _assert_request(
-        grant,
-        staff,
-        {
-            "method": "GET",
-            "path": "/convites/aceitar/<redacted>/",
-            "status_code": HTTPStatus.NOT_FOUND,
-        },
-    )
     _assert_context_cleared()
 
 

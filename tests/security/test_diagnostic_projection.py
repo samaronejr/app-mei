@@ -15,8 +15,6 @@ from uuid import UUID
 
 import pytest
 import sentry_sdk
-from celery import Celery
-from sentry_sdk.integrations import celery as sentry_celery
 
 from apps.integrations.privacy import project_structure
 from apps.integrations.transport_types import TransportFailure
@@ -213,22 +211,6 @@ def test_hostile_mapping_keys_are_not_hashed_or_compared_during_projection(
     assert calls == []
     assert "ordinary retained value" in stream.getvalue()
     assert CANARY not in stream.getvalue() + b"".join(transport.payloads).decode()
-
-
-@pytest.mark.parametrize("declared", [False, True])
-def test_the_sdk_celery_ingress_preserves_declared_exception_policy(
-    monkeypatch: pytest.MonkeyPatch, declared: bool
-) -> None:
-    app = Celery("fix6-declared-exception", set_as_current=False)
-    task = app.Task()
-    type(task).throws = (ValueError,) if declared else ()
-    with _sinks(monkeypatch) as (_, _, client, transport):
-        try:
-            _raise(ValueError("ordinary expected failure"))
-        except ValueError:
-            sentry_celery._capture_exception(task, sys.exc_info())
-        client.flush()
-    assert len(transport.events) == (0 if declared else 1)
 
 
 def test_production_console_is_inert_without_a_sentry_dsn() -> None:

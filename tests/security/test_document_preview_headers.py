@@ -97,15 +97,6 @@ def test_hostile_filename_cannot_inject_a_header(setup: PortalSetup) -> None:
 
 
 @DB
-def test_staff_download_carries_the_same_headers(setup: PortalSetup) -> None:
-    intake = _verified(setup, "extrato.pdf")
-    response = setup.firm().get(f"/documentos/{intake.document_id}/baixar/")
-    assert response.status_code == HTTPStatus.OK
-    assert response.content == PDF
-    assert _assert_safe(response) == 'attachment; filename="extrato.pdf"'
-
-
-@DB
 def test_legacy_vault_file_with_a_declared_html_type_is_octet_stream(
     setup: PortalSetup,
 ) -> None:

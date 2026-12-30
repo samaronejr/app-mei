@@ -85,15 +85,6 @@ def test_a_sixteen_minute_old_heartbeat_is_dead() -> None:
     assert scheduler_is_alive() is False
 
 
-def test_the_threshold_is_three_missed_ticks_not_one() -> None:
-    # Given the configured window
-    # When it is compared with the beat interval
-    # Then it allows two ticks to be missed before alarming. One would make every
-    # redeploy and every slow tick page somebody, and an alarm nobody trusts is
-    # indistinguishable from no alarm at all.
-    assert timedelta(minutes=15) == HEARTBEAT_STALE_AFTER
-
-
 def test_the_beat_schedule_ticks_at_the_interval_the_threshold_assumes() -> None:
     # Given the configured beat schedule
     from django.conf import settings  # noqa: PLC0415

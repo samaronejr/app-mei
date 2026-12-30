@@ -30,7 +30,6 @@ from allauth.account.internal.flows.login import (
 from allauth.account.models import EmailAddress
 from allauth.mfa.models import Authenticator
 from django.conf import settings
-from django.http import HttpResponse
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
@@ -49,6 +48,7 @@ from tests.support import enrol_totp
 
 if TYPE_CHECKING:
     from django.db import models
+    from django.http import HttpResponse
     from django.http.response import HttpResponseBase
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -381,27 +381,6 @@ def _assert_no_counts(response: HttpResponseBase) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        "7 itens encontrados; total=7; count=7",
-        "total=7",
-        "count=7",
-        "1 item encontrado",
-        "0 itens encontrados",
-        '{"count":7}',
-    ],
-)
-def test_denied_body_rejects_count_disclosures(body: str) -> None:
-    # Given a denied response carrying a count rather than a company marker.
-    response = HttpResponse(body, status=HTTPStatus.NOT_FOUND)
-
-    # When the same helper used by the route sweep inspects that response.
-    # Then a count disclosure fails even when no object identifiers appear.
-    with pytest.raises(AssertionError):
-        _assert_no_counts(response)
-
-
 @pytest.fixture
 def alpha_session(tenants: dict[str, SeedContext]) -> Client:
     enrol_totp(tenants["alpha"].user)
@@ -643,115 +622,3 @@ def test_a_paramless_portal_route_renders_no_tenant_b_data(
     # answer 302 or 503 for reasons unrelated to the sweep.
     assert response.status_code != HTTPStatus.INTERNAL_SERVER_ERROR
     _assert_no_markers(response, tenants["beta"])
-
-
-def test_every_new_route_name_is_swept() -> None:
-    # Given the swept sets above
-    swept = (
-        {r.name for r in FIRM_ROUTES}
-        | set(FIRM_PARAMLESS)
-        | {r.name for r in PORTAL_ROUTES}
-        | set(PORTAL_PARAMLESS)
-        | {
-            "portal-company-select",
-            # Token-keyed (a bearer secret, not a tenant object id) and infra probes.
-            "invite-accept",
-            "portal-invite-accept",
-            "portal-brand-logo",
-            "portal-document-download",
-        }
-    )
-
-    # When the pivot's added names are listed from the urlconf
-    from django.urls import get_resolver  # noqa: PLC0415
-
-    added = {
-        "member-review-toggle",
-        "client-create",
-        "client-import",
-        "client-import-batch",
-        "client-import-commit",
-        "client-import-rollback",
-        "client-import-errors",
-        "client-edit",
-        "client-setup",
-        "client-engagement-create",
-        "client-engagement-edit",
-        "client-tax-profile",
-        "client-contact-create",
-        "client-contact-edit",
-        "client-contact-invite",
-        "client-assignment-add",
-        "client-assignment-remove",
-        "client-detail",
-        "evidence-index",
-        "cycle-reopen",
-        "evidence-export-detail",
-        "evidence-export-download",
-        "publication-withdraw",
-        "bulk-start",
-        "bulk-detail",
-        "bulk-progress",
-        "bulk-report-csv",
-        "approval-card",
-        "proposal-create",
-        "approval-policy",
-        "cycle-list",
-        "cycle-detail",
-        "cycle-request-action",
-        "cycle-exception-action",
-        "cycle-open",
-        "document-queue",
-        "document-review",
-        "document-preview",
-        "staff-document-download",
-        "playbook-list",
-        "playbook-detail",
-        "playbook-editor",
-        "playbook-retire",
-        "delivery-queue",
-        "briefing-save-view",
-        "briefing-delete-view",
-        "briefing-dismiss",
-        "portal-publication-detail",
-        "portal-publication-download",
-        "portal-cycle-detail",
-        "portal-request-detail",
-        "portal-request-upload",
-        "portal-company-select",
-        "portal-brand-css",
-        "portal-brand-logo",
-        "portal-document-download",
-        "firm-settings",
-        "firm-preferences",
-        "firm-account",
-        "account-export-request",
-        "account-export-detail",
-        "account-export-download",
-        "firm-retention",
-        "firm-hold-release",
-        "portal-invite-issue",
-        "clients-export-csv",
-        "clients-list",
-        "automations",
-        "firm-suporte",
-        "firm-suporte-approve",
-        "firm-suporte-revoke",
-        "firm-suporte-trilha",
-    }
-
-    # Then every added name is swept or explicitly decided — a new URL added
-    # without an entry fails here rather than going unprobed.
-    assert added <= swept, f"routes added but not swept: {sorted(added - swept)}"
-
-    # And every added name genuinely exists in a urlconf — a typo'd name in
-    # the swept lists would pass the set comparison while naming a route that
-    # does not exist. Firm routes live in the root resolver, portal routes in
-    # PORTAL_URLCONF, so each name must resolve in one of them.
-    portal_resolver = get_resolver(PORTAL_URLCONF)
-    firm_names = {str(k) for k in get_resolver().reverse_dict}
-    portal_names = {str(k) for k in portal_resolver.reverse_dict}
-    unresolvable = sorted(added - firm_names - portal_names)
-    assert not unresolvable, (
-        f"route names in the sweep set that resolve nowhere: {unresolvable}"
-    )

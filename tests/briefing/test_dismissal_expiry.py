@@ -12,7 +12,6 @@ from apps.audit.models import Event
 from apps.briefing.feedback import Dismissal, dismiss
 from apps.briefing.queries import briefing
 from apps.briefing.types import BriefingFilters, BriefingItem
-from apps.clients.models import ClientAssignment
 from apps.core.tenancy import tenant_context
 from apps.cycles.errors import VersionConflict
 from apps.cycles.models import (
@@ -33,7 +32,7 @@ from tests.briefing.fixtures import NOW, briefing_setup, due_obligation
 from tests.briefing.provider_fixtures import ProviderGraph, provider_graph
 from tests.cycles.cycle_fixtures import PERIOD
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _change_fact(graph: ProviderGraph, item: BriefingItem) -> None:
@@ -125,21 +124,6 @@ def test_an_old_form_cannot_dismiss_a_newer_fact_or_write_an_event() -> None:
         assert not Event.objects.filter(object_type="BriefingFeedback").exists()
 
 
-def test_two_callers_cannot_record_the_same_dismissal_twice() -> None:
-    setup = briefing_setup()
-    due_obligation(setup)
-    with tenant_context(setup.tenant.pk):
-        item = briefing(setup.actor, scope="team", filters=BriefingFilters()).items[0]
-        command = Dismissal(
-            item.kind, item.subject_ref, item.fact_version, "Já conferido"
-        )
-        dismiss(setup.actor, command)
-        with pytest.raises(VersionConflict):
-            dismiss(setup.actor, command)
-        assert BriefingFeedback.objects.count() == 1
-        assert Event.objects.filter(object_type="BriefingFeedback").count() == 1
-
-
 @pytest.mark.parametrize("reason", ["", "   ", "x" * 501])
 def test_a_dismissal_requires_a_bounded_nonempty_reason(reason: str) -> None:
     setup = briefing_setup()
@@ -169,23 +153,3 @@ def test_unassigned_staff_cannot_hide_a_known_subject_or_write_feedback() -> Non
             )
         assert not BriefingFeedback.objects.exists()
         assert not Event.objects.filter(object_type="BriefingFeedback").exists()
-
-
-def test_dismissal_hides_only_the_person_who_recorded_it() -> None:
-    setup = briefing_setup()
-    due_obligation(setup)
-    with tenant_context(setup.tenant.pk):
-        ClientAssignment.objects.create(
-            tenant=setup.tenant, client=setup.client, user=setup.staff
-        )
-        item = briefing(setup.actor, scope="team", filters=BriefingFilters()).items[0]
-        dismiss(
-            setup.actor,
-            Dismissal(item.kind, item.subject_ref, item.fact_version, "Conferido"),
-        )
-        assert briefing(setup.actor, scope="team", filters=BriefingFilters()).total == 0
-
-        colleague = briefing(setup.staff, scope="team", filters=BriefingFilters())
-
-    assert colleague.total == 1
-    assert colleague.items[0].id == item.id

@@ -7,6 +7,7 @@ tripwire after each.
 """
 
 from datetime import date
+from uuid import UUID
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -15,12 +16,26 @@ from django.utils import timezone
 from apps.clients.importing import commit_import, plan_import, rollback_import
 from apps.clients.maintenance import ClientData, create_client, set_tax_profile
 from apps.clients.models import ClientCompany, ProfileConfidence, TaxProfile, TaxRegime
+from apps.clients.services import profile_at
 from apps.core.tenancy import tenant_context
-from apps.tenants.models import TenantRole
-from tests.clients.test_legacy_flag_agreement import disagreements
+from apps.tenants.models import Tenant, TenantRole
 from tests.ui.factories import add_member, client_base, make_cnpj, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
+
+
+def disagreements() -> list[UUID]:
+    """Return the ids of every client whose flag and today's claim disagree."""
+    today = timezone.localdate()
+    offenders: list[UUID] = []
+    for tenant in Tenant.objects.all().order_by("slug"):
+        with tenant_context(tenant.id):
+            for client in ClientCompany.objects.all().order_by("pk"):
+                profile = profile_at(client, today)
+                is_mei = profile is not None and profile.regime == TaxRegime.MEI
+                if client.is_mei != is_mei:
+                    offenders.append(client.pk)
+    return offenders
 
 
 def test_a_client_created_on_the_screen_opens_its_timeline_with_the_flag() -> None:

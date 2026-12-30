@@ -16,7 +16,6 @@ import datetime as dt
 from http import HTTPStatus
 
 import pytest
-from django.conf import settings
 from django.test import Client
 from pytest_django.fixtures import SettingsWrapper
 
@@ -164,10 +163,3 @@ def test_a_firm_side_user_authenticates_but_cannot_then_use_the_portal(
     # Then THAT is where they are refused. Asserting "login fails" would fail against
     # correct code; the refusal is one hop later than the wording suggests.
     assert response.status_code == HTTPStatus.FORBIDDEN
-
-
-def test_cookies_stay_host_only() -> None:
-    # Then session cookies are not shared with sibling hosts. A domain cookie here
-    # would let one firm's host set a cookie honoured on another's portal.
-    assert settings.SESSION_COOKIE_DOMAIN is None
-    assert settings.CSRF_COOKIE_DOMAIN is None

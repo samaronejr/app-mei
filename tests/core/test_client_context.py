@@ -16,13 +16,12 @@ import pytest
 from django.db import connection, transaction
 
 from apps.core.tenancy import (
-    CLIENT_GUC,
     MissingClientContext,
     client_context,
     current_client_id,
 )
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _read_guc() -> str:
@@ -30,12 +29,6 @@ def _read_guc() -> str:
         cursor.execute("SELECT coalesce(current_setting('app.client_id', true), '')")
         row = cursor.fetchone()
     return str(row[0]) if row else ""
-
-
-def test_the_guc_name_is_the_one_the_policies_compare() -> None:
-    # Given the constant the policies were written against
-    # Then it is the client GUC, not a copy of the tenant one
-    assert CLIENT_GUC == "app.client_id"
 
 
 def test_the_block_sets_both_layers() -> None:

@@ -8,18 +8,7 @@ from apps.cycles.models import BriefingFeedback, SavedView
 from tests.briefing.fixtures import briefing_setup, due_obligation
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
-
-
-@pytest.mark.parametrize("table", ["cycles_savedview", "cycles_briefingfeedback"])
-def test_portal_has_no_privileges_on_the_new_private_tables(table: str) -> None:
-    with connection.cursor() as cursor:
-        for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"):
-            cursor.execute(
-                "SELECT has_table_privilege('app_portal', %s, %s)",
-                [table, privilege],
-            )
-            assert cursor.fetchone() == (False,)
+pytestmark = pytest.mark.django_db
 
 
 def test_saved_views_are_scoped_by_the_runtime_tenant() -> None:

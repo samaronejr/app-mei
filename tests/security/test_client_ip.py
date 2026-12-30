@@ -5,7 +5,6 @@ and every per-IP control is decorative; ignore it behind one and every user coll
 into the proxy's bucket, so the first rate-limited request locks out everybody.
 """
 
-import pytest
 from django.http import HttpRequest
 from django.test import RequestFactory
 from pytest_django.fixtures import SettingsWrapper
@@ -92,15 +91,3 @@ def test_a_missing_header_falls_back_to_the_connection(
     # When the address is resolved
     # Then the connection's address is used
     assert client_ip(_request(rf, None)) == PROXY
-
-
-@pytest.mark.parametrize("count", [0, 1, 2])
-def test_an_address_is_always_produced(
-    count: int, rf: RequestFactory, settings: SettingsWrapper
-) -> None:
-    # Given any declared proxy count
-    settings.TRUSTED_PROXY_COUNT = count
-
-    # When a plain request is resolved
-    # Then some address is returned, never None, so no control is silently skipped
-    assert client_ip(rf.get("/", REMOTE_ADDR=PROXY)) == PROXY

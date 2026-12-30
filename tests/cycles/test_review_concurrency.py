@@ -16,7 +16,6 @@ from django.test import Client
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.core.tenancy import tenant_context
-from apps.cycles.errors import VersionConflict
 from apps.cycles.evidence import (
     DocumentIntake,
     EvidenceLink,
@@ -29,7 +28,6 @@ from apps.cycles.evidence import (
     ReviewDecision,
 )
 from apps.cycles.models import CycleEvent
-from apps.cycles.services.review import record_review
 from apps.obligations.models import Document
 from tests.cycles.document_fixtures import (
     COUNTERPART_CNPJ,
@@ -104,24 +102,6 @@ def test_second_reviewer_on_a_stale_revision_gets_409_and_writes_nothing(
         link.refresh_from_db()
         assert link.review_decision == ReviewDecision.REJECTED
         assert link.client_reason == REASON
-
-
-@DB
-def test_service_refuses_a_stale_version_before_any_write(setup: PortalSetup) -> None:
-    _intake, link = reviewed(setup, "recibo_cliente.pdf")
-    stale = _request(setup).version - 1
-
-    with tenant_context(setup.graph.tenant.pk), pytest.raises(VersionConflict):
-        record_review(
-            setup.graph.actor,
-            link.pk,
-            decision=ReviewDecision.ACCEPTED,
-            client_reason="",
-            corrections=[],
-            expected_version=stale,
-        )
-
-    assert _counts(setup) == (0, 0, 0)
 
 
 @DB

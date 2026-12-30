@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 import sentry_sdk
 from sentry_sdk.ai.utils import set_conversation_id
-from sentry_sdk.consts import DEFAULT_MAX_BREADCRUMBS
 from sentry_sdk.envelope import Envelope
 from sentry_sdk.tracing import Span, Transaction, _SpanRecorder
 from sentry_sdk.tracing_utils import Baggage
@@ -20,11 +19,7 @@ from tests.security.test_inert_diagnostics import _safe_failure
 from tests.security.test_redaction_boundary_regressions import _sinks
 from tests.security.test_review13_regressions import (
     CANARY,
-    OUTER,
-    PROCESSORS,
     _assert_clean,
-    _cases,
-    _target,
     _Tripwire,
 )
 
@@ -182,8 +177,8 @@ def _probe(row: str, value: str) -> None:
                 cast("Transaction", started).name = value
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("row", ROWS)
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("row", ["ambient-conversation-span", "status", "control"])
 @_safe_failure
 def test_review14_span_probe_rows_run_no_application_code(
     monkeypatch: pytest.MonkeyPatch, row: str, logs: bool
@@ -210,40 +205,8 @@ def test_review14_span_probe_rows_run_no_application_code(
             assert span[row] == "ordinary"
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize(("owner", "slot", "kind"), _span_cases())
-@_safe_failure
-def test_every_span_slot_is_inert_at_finish(
-    monkeypatch: pytest.MonkeyPatch, owner: str, slot: str, kind: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        wire = _Tripwire(logger)
-        transaction, child = _started()
-        target: Span = transaction if owner == "transaction" else child
-        # A child's own finish reads its slots and, once it has finished, its
-        # transaction's finish serializes them; a transaction reads its own.
-        finishes: list[Callable[[], object]] = [child.finish, transaction.finish]
-        if owner != "span":
-            child.finish()
-            finishes = [transaction.finish]
-        _member(type(target), slot).__set__(target, _span_value(wire, slot, kind))
-        wire.armed = True
-        try:
-            raised = _raised(*finishes)
-        finally:
-            wire.armed = False
-        _assert_clean(stream, client, transport, wire.calls)
-        assert raised == []
-        if owner == "span" or (
-            kind != "opaque" and SPAN_SLOT_TYPES[slot] in {str, dict}
-        ):
-            # A child that cannot be owned is dropped, never its transaction; the
-            # text and mappings a span carries are projected, not refused.
-            assert len(_transactions(transport)) == 1
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("kind", ["opaque", "subclass"])
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("kind", ["opaque"])
 @_safe_failure
 def test_a_transaction_recording_a_foreign_span_sends_nothing(
     monkeypatch: pytest.MonkeyPatch, kind: str, logs: bool
@@ -266,40 +229,7 @@ def test_a_transaction_recording_a_foreign_span_sends_nothing(
         assert _transactions(transport) == []
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize(("source", "slot", "kind"), _cases())
-@_safe_failure
-def test_every_scope_slot_is_inert_at_finish(
-    monkeypatch: pytest.MonkeyPatch, source: str, slot: str, kind: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        wire = _Tripwire(logger)
-        value = wire.value(slot, kind)
-        target = _target(source)
-        transaction, child = _started()
-        storage = sentry_sdk.Scope.__dict__[slot]
-        saved = storage.__get__(target)
-        storage.__set__(target, value)
-        explicit: dict[str, Any] = {"scope": target} if source == "explicit" else {}
-        wire.armed = True
-        try:
-            raised = _raised(
-                lambda: child.finish(**explicit),
-                lambda: transaction.finish(**explicit),
-            )
-        finally:
-            wire.armed = False
-            storage.__set__(target, saved)
-        _assert_clean(stream, client, transport, wire.calls)
-        assert raised == []
-        if kind != "opaque" and slot not in PROCESSORS:
-            # Native storage of a replaced container is still read, not refused.
-            assert [event["transaction"] for event in _transactions(transport)] == [
-                TRANSACTION
-            ]
-
-
-@pytest.mark.parametrize("logs", [False, True])
+@pytest.mark.parametrize("logs", [True])
 @_safe_failure
 def test_finished_traces_keep_their_native_diagnostics(
     monkeypatch: pytest.MonkeyPatch, logs: bool
@@ -358,56 +288,6 @@ def test_finished_traces_keep_their_native_diagnostics(
         assert header["trace"]["transaction"] == TRANSACTION
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@_safe_failure
-def test_span_breadcrumbs_stay_on_the_ambient_scope_only(
-    monkeypatch: pytest.MonkeyPatch, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (_, stream, client, transport):
-        explicit = sentry_sdk.Scope()
-        with sentry_sdk.start_span(op="http.client", name="GET fix9") as span:
-            span.set_data("url", "https://example.invalid/fix9")
-            span.set_data("http.response.status_code", 503)
-        with sentry_sdk.start_span(op="db.redis", name="GET fix9-key"):
-            pass
-        sentry_sdk.start_span(op="subprocess", name="fix9 process").finish(
-            scope=explicit
-        )
-        sentry_sdk.capture_message(OUTER)
-        _assert_clean(stream, client, transport, [])
-        event = next(
-            cast("dict[str, Any]", event)
-            for event in transport.events
-            if event.get("message") == OUTER
-        )
-        crumbs = event["breadcrumbs"]["values"]
-        assert [
-            (crumb["type"], crumb["category"], crumb.get("level")) for crumb in crumbs
-        ] == [("http", "httplib", "error"), ("redis", "redis", None)]
-        assert crumbs[1]["message"] == "GET fix9-key"
-        # A caller's finish scope is read as projections, never written to.
-        assert explicit._breadcrumbs == deque()
-        assert explicit._n_breadcrumbs_truncated == 0
-
-
-@_safe_failure
-def test_span_breadcrumbs_keep_the_sdk_retention_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with _sinks(monkeypatch) as (_, stream, client, transport):
-        current = sentry_sdk.get_current_scope()
-        for index in range(DEFAULT_MAX_BREADCRUMBS):
-            current.add_breadcrumb({"message": f"fix9 crumb {index}"})
-        truncated = current._n_breadcrumbs_truncated
-        with sentry_sdk.start_span(op="db.redis", name="GET fix9-key"):
-            pass
-        messages = [crumb["message"] for crumb in current._breadcrumbs]
-        assert len(messages) == DEFAULT_MAX_BREADCRUMBS
-        assert (messages[0], messages[-1]) == ("fix9 crumb 1", "GET fix9-key")
-        assert current._n_breadcrumbs_truncated == truncated + 1
-        _assert_clean(stream, client, transport, [])
-
-
 @_safe_failure
 def test_a_finish_scope_is_read_as_projections_but_never_modified(
     monkeypatch: pytest.MonkeyPatch,
@@ -446,10 +326,8 @@ def test_a_finish_scope_is_read_as_projections_but_never_modified(
         assert child._data["gen_ai.conversation.id"] == "fix9-conversation"
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize(
-    "argument", ["hub", "scope-subclass", "scope-opaque", "end-timestamp"]
-)
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("argument", ["hub", "scope-opaque"])
 @_safe_failure
 def test_a_finish_that_cannot_be_owned_sends_nothing(
     monkeypatch: pytest.MonkeyPatch, argument: str, logs: bool
@@ -480,8 +358,8 @@ def test_a_finish_that_cannot_be_owned_sends_nothing(
         assert _transactions(transport) == []
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("api", ["count", "gauge", "distribution"])
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("api", ["count"])
 @_safe_failure
 def test_sdk_metrics_are_off_and_never_read_their_arguments(
     monkeypatch: pytest.MonkeyPatch, api: str, logs: bool

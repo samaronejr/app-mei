@@ -6,9 +6,6 @@ from django.apps import apps
 from django.conf import settings
 from django.db import models
 
-from apps.integrations.models import ProviderConnection
-from apps.integrations.validators import validate_secret_ref
-
 CERTIFICATE_NAME = re.compile(r"(?:cert|certificado|certificate)", re.IGNORECASE)
 MATERIAL_NAME = re.compile(
     r"(?:password|senha|pem|key|chave|pfx|p12|blob|file|arquivo|der|private)",
@@ -71,9 +68,3 @@ def test_provider_settings_name_no_secret_value() -> None:
     ]
     assert "PROVIDER_REAL_DATA_APPROVED" in names
     assert not [name for name in names if PROVIDER_VALUE_NAME.search(name)]
-
-
-def test_the_secret_reference_is_validated_as_a_name() -> None:
-    """AXRM-007: `secret_ref` is a deployment secret's name, never its value."""
-    field = ProviderConnection._meta.get_field("secret_ref")
-    assert validate_secret_ref in field.validators

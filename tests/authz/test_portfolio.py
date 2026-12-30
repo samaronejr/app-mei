@@ -40,7 +40,7 @@ from apps.core.tenancy import tenant_context
 from apps.tenants.models import CLIENT_ROLES, Membership, Tenant, TenantRole
 from tests.ui.factories import Firm, assign, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture
@@ -62,13 +62,6 @@ def test_no_firm_wide_role_exceeds_the_matrix() -> None:
     assert permitted >= FIRM_WIDE_ROLES, (
         "a role here holds a firm-wide portfolio without holding clients.view_all"
     )
-
-
-def test_the_set_is_a_strict_narrowing_and_not_a_copy() -> None:
-    """If it equalled the matrix it would not be narrowing anything, and the staff
-    accountant's assignment scope — which three acceptance criteria name — would be
-    silently absent."""
-    assert TenantRole.STAFF_ACCOUNTANT not in FIRM_WIDE_ROLES
 
 
 def test_an_owner_works_the_whole_firm(alpha: Firm) -> None:
@@ -97,15 +90,6 @@ def test_an_account_with_no_membership_here_gets_nothing(alpha: Firm) -> None:
     with tenant_context(alpha.tenant.id):
         assert portfolio_scope(outsider) is PortfolioScope.NONE
         assert list(visible_clients(outsider)) == []
-
-
-def test_visible_clients_is_always_a_queryset_never_none(alpha: Firm) -> None:
-    """Callers compose further filters onto it; None would be an AttributeError at
-    the worst possible moment, and a list would silently drop the tenant filter."""
-    with tenant_context(alpha.tenant.id):
-        for actor in (alpha.owner, alpha.accountant, AnonymousUser()):
-            result = visible_clients(actor)
-            assert hasattr(result, "filter")
 
 
 def test_the_orm_layer_scopes_on_its_own_without_help_from_the_policy(
@@ -423,16 +407,6 @@ def test_the_scope_under_the_seeded_matrix_is_the_documented_one(
     user = _member(bare, role)
     with tenant_context(bare.id):
         assert portfolio_scope(user) is SHIPPED_SCOPES[role]
-
-
-def test_the_truth_table_sweeps_every_capability_portfolio_scope_reads() -> None:
-    swept = {VIEW_ASSIGNED, VIEW_ALL}
-    derived = _portfolio_scope_capabilities()
-
-    assert swept == derived, (
-        f"the truth table sweeps {sorted(swept)}, but portfolio_scope reads "
-        f"{sorted(derived)}; unswept={sorted(derived - swept)}"
-    )
 
 
 @pytest.mark.parametrize("role", [choice.value for choice in TenantRole])

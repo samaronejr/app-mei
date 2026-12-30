@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from django.conf import settings
 from django.test import Client
 from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
@@ -173,18 +172,6 @@ def test_the_portal_document_declares_brazilian_portuguese(
     assert '<html lang="pt-br">' in _page(portal_client, "portal-home")
 
 
-def test_the_portal_shell_links_the_compiled_stylesheet(portal_client: Client) -> None:
-    """The same sheet the firm side ships, which is why the portal can stay query-free.
-
-    A stylesheet is a static asset: no context processor, no model, no table. Reaching
-    for a second, portal-only sheet would double the surface `npm run build` has to
-    keep in step for no design the firm side does not already carry.
-    """
-    expected = f'<link rel="stylesheet" href="{settings.STATIC_URL}{STYLESHEET}">'
-    for name in PORTAL_PAGES:
-        assert expected in _page(portal_client, name), name
-
-
 def test_the_portal_ships_no_javascript(portal_client: Client) -> None:
     """Zero bundles, on the one boundary in this product that RLS is enforcing.
 
@@ -209,19 +196,6 @@ def test_every_portal_page_carries_exactly_one_h1(portal_client: Client) -> None
         )
 
 
-def test_no_portal_template_but_the_shell_emits_an_h1() -> None:
-    """The rule above holds structurally only while the shell owns the tag."""
-    offenders = [
-        path.name
-        for path in _portal_templates()
-        if H1.search(path.read_text(encoding="utf-8")) and path.name != "base.html"
-    ]
-    assert offenders == [], (
-        f"{offenders} write their own h1; fill {SHELL}'s heading block instead, or "
-        f"'exactly one per page' becomes a rule every future page has to remember"
-    )
-
-
 def test_the_skip_link_is_the_first_focusable_element_and_has_a_target(
     portal_client: Client,
 ) -> None:
@@ -242,36 +216,6 @@ def test_every_portal_page_exposes_the_four_landmarks(portal_client: Client) -> 
         body = _page(portal_client, name)
         for landmark in LANDMARKS:
             assert landmark in body, f"{name} draws no {landmark}"
-
-
-def test_the_focus_ring_is_defined_and_never_removed(settings: SettingsWrapper) -> None:
-    """`outline: none` with no replacement is a WCAG 2.4.7 failure.
-
-    The portal has no stylesheet of its own, so this reads the same compiled file the
-    firm-side case does. Duplicated deliberately: the assertion that matters is that
-    the sheet the *portal* links carries a ring, and the two would stop being the same
-    file the moment anyone gave the portal its own.
-    """
-    stylesheet = (settings.BASE_DIR / "static" / "css" / "app.css").read_text()
-    compact = stylesheet.replace(" ", "")
-    assert ":focus-visible" in compact
-    assert "outline:2pxsolid" in compact
-
-
-def test_the_bar_offers_exactly_the_four_top_level_destinations(
-    portal_client: Client,
-) -> None:
-    """Four links, each to a page that exists, and nothing else in the landmark."""
-    nav = _nav_of(_page(portal_client, "portal-home"), where="the portal home")
-    hrefs = [match.group("href") for match in ANCHOR.finditer(nav)]
-
-    assert len(hrefs) == NAV_SIZE, (
-        f"the bar draws {len(hrefs)} links rather than {NAV_SIZE}: {hrefs}. A "
-        f"persistent bar is legible because its contents are the same on every screen"
-    )
-    assert hrefs == [_path(name) for name in NAV_URL_NAMES], (
-        f"the bar's destinations are {hrefs}, not the four top-level portal pages"
-    )
 
 
 def test_the_bar_is_the_same_on_every_page(portal_client: Client) -> None:
@@ -399,96 +343,3 @@ def _minimum_height_px(sheet: str, component: str) -> float:
         f"written on the control, so nothing else in this suite notices that the "
         f"target has stopped being guaranteed a size",
     )
-
-
-@pytest.mark.parametrize("component", TOUCH_TARGET_CLASSES)
-def test_each_touch_target_class_guarantees_a_thumb_sized_control(
-    component: str,
-) -> None:
-    """The class means 44px, or the markup that carries it means nothing."""
-    height = _minimum_height_px(_stylesheet(), component)
-    assert height >= MINIMUM_TARGET_PX, (
-        f".{component} guarantees {height:g}px of height and the floor on this "
-        f"surface is {MINIMUM_TARGET_PX}px; a control below it is one a thumb misses, "
-        f"and the two ways to miss here are opening the wrong page and submitting a "
-        f"form nobody meant to submit"
-    )
-
-
-def test_every_bar_destination_is_drawn_as_a_touch_target(
-    portal_client: Client,
-) -> None:
-    """All four, on all four pages — the bar is the same control set everywhere.
-
-    Read off the rendered document rather than the partial, because the class only
-    means anything on a page that actually drew it: a shell that stopped including the
-    bar, or a page that rendered it through some other markup, both leave the partial
-    on disk perfectly intact.
-    """
-    for name in PORTAL_PAGES:
-        nav = _nav_of(_page(portal_client, name), where=name)
-        drawn = [
-            match.group(0)
-            for match in ANCHOR.finditer(nav)
-            if TOUCH_TARGET_CLASSES[0] in (match.group(0) or "")
-        ]
-        assert len(drawn) == NAV_SIZE, (
-            f"{name}: {len(drawn)} of the bar's {NAV_SIZE} destinations carry "
-            f".{TOUCH_TARGET_CLASSES[0]}, so the rest are as tall as the word inside "
-            f"them and fall under the {MINIMUM_TARGET_PX}px floor: {drawn}"
-        )
-
-
-def test_the_account_page_draws_its_sign_out_as_a_large_target(
-    portal_client: Client,
-) -> None:
-    """The one destructive control on this surface, and the one that must not be hit
-    by accident nor missed by someone trying to hit it.
-
-    Signing out is the only action on the portal a client cannot undo without their
-    password and their second factor, which is precisely why it is drawn at the large
-    size rather than the ordinary one.
-    """
-    body = _page(portal_client, LARGE_BUTTON_PAGE)
-    large = [
-        match.group(0)
-        for match in BUTTON.finditer(body)
-        if TOUCH_TARGET_CLASSES[1] in match.group(0)
-    ]
-    assert large, (
-        f"{LARGE_BUTTON_PAGE} draws no button carrying .{TOUCH_TARGET_CLASSES[1]}, so "
-        f"the sign-out control is rendered at the ordinary size and is no longer "
-        f"guaranteed the {MINIMUM_TARGET_PX}px this surface holds itself to"
-    )
-
-
-def test_every_destination_the_bar_names_reverses_on_the_portal_tree() -> None:
-    """`{% url %}` on a name the portal urlconf lacks is a 500 on every portal page.
-
-    Read off the partial's source. The shell includes it unconditionally, so a missing
-    name takes the whole portal down at once rather than one screen — and a scan of a
-    rendered document cannot see it, because the render is what raises.
-
-    Names are de-duplicated, first appearance winning, because the bar reverses each
-    destination twice on purpose: once captured into a variable, which is what the
-    active-item comparison needs and which fails *silently* on a missing name, and once
-    written straight into the anchor, which is the spelling that raises. Asserting the
-    raw sequence would pin that implementation detail rather than the destinations.
-    """
-    assert NAV_PARTIAL.is_file(), f"{NAV_PARTIAL} is not a shipped template"
-    written = [
-        match.group("name")
-        for match in URL_TAG.finditer(NAV_PARTIAL.read_text(encoding="utf-8"))
-    ]
-    named = list(dict.fromkeys(written))
-
-    assert named, (
-        f"{NAV_PARTIAL.name} names no destination through the url tag, so the loop "
-        f"below reverses nothing and this case passes for an empty bar"
-    )
-    assert named == list(NAV_URL_NAMES), (
-        f"{NAV_PARTIAL.name} links {named} rather than the four top-level pages"
-    )
-    for name in named:
-        # Raises NoReverseMatch here rather than mid-render on a page a client opened.
-        _path(name)

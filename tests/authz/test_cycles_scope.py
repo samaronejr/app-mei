@@ -44,7 +44,7 @@ from tests.cycles.cycle_fixtures import PERIOD
 from tests.isolation.rolecheck import assert_isolated_role
 from tests.ui.factories import assign, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @dataclass

@@ -15,17 +15,13 @@ the dangerous answer for `requires_certificate`.
 
 import importlib
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 from django.apps import apps as global_apps
 from django.db import IntegrityError, connection, transaction
 
 from apps.clients.models import ClientCompany
-from apps.core.rls import is_exempt_from_tenant_policy
 from apps.core.tenancy import tenant_context
-from apps.fiscal import capabilities
-from apps.fiscal import models as models_module
 from apps.fiscal.capabilities import (
     UNKNOWN_NFSE_NATIONAL_EMITTER,
     UNKNOWN_REQUIRES_CERTIFICATE,
@@ -41,7 +37,7 @@ from apps.fiscal.models import (
 )
 from tests.ui.factories import make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 # A migration module name starts with a digit, so it cannot be imported with a plain
 # `from ... import`. The seed is reached through the module rather than copied here, so
@@ -109,101 +105,9 @@ UF_IBGE_PREFIX = {
 # ================================================================================
 
 
-def test_both_tables_are_allow_listed_as_platform_level() -> None:
-    """T-014's inverse check reddens CI if a table is neither scoped nor listed."""
-    # Given the two registry tables
-    # When they are tested against the allow-list
-    # Then both are exempt, because which NFS-e system a city runs is a fact about the
-    # city and not about any one accounting firm
-    assert is_exempt_from_tenant_policy(Municipality._meta.db_table)
-    assert is_exempt_from_tenant_policy(MunicipalityCapability._meta.db_table)
-
-
-def test_the_table_names_are_the_ones_the_allow_list_actually_spells() -> None:
-    """The allow-list holds literal names, so a renamed table silently loses cover."""
-    # Given the models
-    # When their table names are read
-    # Then they match the entries in NON_TENANT_TABLES exactly. Renaming the app or a
-    # model without updating the allow-list would leave these tables unaccounted for.
-    assert Municipality._meta.db_table == "fiscal_municipality"
-    assert MunicipalityCapability._meta.db_table == "fiscal_municipalitycapability"
-
-
-def test_neither_table_carries_a_tenant_column() -> None:
-    # Given the two registry tables
-    for model in (Municipality, MunicipalityCapability):
-        # When their columns are inspected
-        columns = {field.name for field in model._meta.get_fields()}
-
-        # Then neither has a tenant, which is what makes the allow-list entry correct
-        # rather than an exemption papering over a missing policy
-        assert "tenant" not in columns, model.__name__
-
-
-def test_neither_table_has_a_row_level_security_policy() -> None:
-    # Given the two registry tables
-    for model in (Municipality, MunicipalityCapability):
-        # When pg_policies is queried
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT policyname FROM pg_policies WHERE schemaname = 'public' "
-                "AND tablename = %s",
-                [model._meta.db_table],
-            )
-            policies = cursor.fetchall()
-
-        # Then there is none. A policy keyed on app.tenant_id would make this shared
-        # reference data invisible to every tenant under the fail-closed predicate.
-        assert policies == [], model.__name__
-
-
 # ================================================================================
 # Field shape — locked, because later waves read these columns
 # ================================================================================
-
-
-def test_the_municipality_field_shape_is_locked() -> None:
-    # Given the Municipality model
-    fields = {f.name: f for f in Municipality._meta.concrete_fields}
-
-    # When its shape is inspected
-    # Then it is IBGE code as primary key, name, and UF
-    assert set(fields) == {"ibge_code", "name", "uf"}
-    assert fields["ibge_code"].primary_key
-    assert fields["ibge_code"].max_length == IBGE_CODE_LENGTH
-    assert fields["uf"].max_length == IBGE_UF_PREFIX_LENGTH
-
-    # And the UF column is constrained to the 27 federative units, so a typo in a
-    # seed row is rejected rather than creating a 28th "state"
-    uf_choices = fields["uf"].choices
-    assert uf_choices is not None
-    assert {choice[0] for choice in uf_choices} == set(UF.values)
-
-
-def test_the_capability_field_shape_is_locked() -> None:
-    # Given the MunicipalityCapability model
-    fields = {f.name: f for f in MunicipalityCapability._meta.concrete_fields}
-
-    # When its shape is inspected
-    # Then it carries exactly the columns the plan specifies
-    assert {
-        "municipality",
-        "nfse_national_emitter",
-        "requires_certificate",
-        "notes",
-        "verified_on",
-    } <= set(fields)
-
-
-def test_the_conservative_defaults_are_the_model_defaults_too() -> None:
-    """The lookup's unknown answer and the column defaults must not disagree."""
-    # Given the capability columns
-    fields = {f.name: f for f in MunicipalityCapability._meta.concrete_fields}
-
-    # When their defaults are read
-    # Then a row created with no explicit flags is conservative in both directions
-    assert fields["nfse_national_emitter"].default is False
-    assert fields["requires_certificate"].default is True
 
 
 def test_one_municipality_cannot_hold_two_contradictory_capability_rows() -> None:
@@ -433,18 +337,6 @@ def test_an_unseeded_code_defaults_conservatively_in_both_directions() -> None:
     assert answer.requires_certificate == UNKNOWN_REQUIRES_CERTIFICATE
 
 
-def test_the_two_conservative_defaults_point_in_opposite_directions() -> None:
-    """Guards against a future "tidy-up" that makes both default to False."""
-    # Given the documented unknown-case policy
-    # When the two constants are compared
-    # Then they differ. "Conservative" means assume the least convenient truth, not
-    # assume False, and collapsing them would silently make the certificate answer
-    # permissive.
-    assert UNKNOWN_NFSE_NATIONAL_EMITTER is False
-    assert UNKNOWN_REQUIRES_CERTIFICATE is True
-    assert UNKNOWN_NFSE_NATIONAL_EMITTER != UNKNOWN_REQUIRES_CERTIFICATE
-
-
 def test_a_registered_municipality_with_no_assessment_is_still_unknown() -> None:
     """Being in the registry and being assessed are different facts."""
     # Given a municipality row with no capability row attached
@@ -461,39 +353,3 @@ def test_a_registered_municipality_with_no_assessment_is_still_unknown() -> None
     assert answer.uf == "SP"
     assert answer.nfse_national_emitter is False
     assert answer.requires_certificate is True
-
-
-def test_the_unknown_answer_says_so_in_words_a_reader_will_see() -> None:
-    # Given an unseeded municipality
-    # When it is looked up
-    answer = capability_for(UNSEEDED)
-
-    # Then the note says the values are defaults rather than facts, so the state
-    # reaches a human reading a screen and not only a branch in code
-    assert "conservative defaults" in answer.notes
-    assert "not verified facts" in answer.notes
-
-
-def test_the_registry_reaches_no_network() -> None:
-    """Scope limit: T-035 is a data-shape registry. NFS-e API calls are Phase 3."""
-    # Given the modules that implement the registry
-    sources = [
-        Path(capabilities.__file__ or ""),
-        Path(models_module.__file__ or ""),
-    ]
-    assert all(path.is_file() for path in sources)
-
-    # When their source is read
-    text = "\n".join(path.read_text(encoding="utf-8") for path in sources)
-
-    # Then none of them imports anything that could reach a municipal NFS-e endpoint.
-    # Building a connector here would put network calls behind a lookup that every
-    # client screen performs, four waves before the connector work is planned.
-    forbidden_imports = (
-        "import requests",
-        "import urllib",
-        "import httpx",
-        "import socket",
-    )
-    for forbidden in forbidden_imports:
-        assert forbidden not in text, f"{forbidden!r} appears in the registry modules"

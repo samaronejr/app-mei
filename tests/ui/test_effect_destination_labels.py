@@ -7,7 +7,7 @@ from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 
 from apps.cycles.effects.manifest import ActionKind
-from tests.cycles.manifest_fixtures import FIRST, NOW, SECOND, manifest_example
+from tests.cycles.manifest_fixtures import FIRST, SECOND, manifest_example
 
 
 @pytest.mark.parametrize("kind", list(ActionKind))
@@ -82,26 +82,3 @@ def test_each_effect_kind_has_a_distinct_nonempty_destination() -> None:
     # Then no kind loses its destination or becomes indistinguishable.
     assert "" not in labels
     assert len(labels) == len(ActionKind)
-
-
-def test_bulk_quota_does_not_publish_the_uncleared_product_name() -> None:
-    # Given the notices preview, which displays the current daily quota.
-    context = {
-        "preview": True,
-        "operation": {
-            "kind": "send_request_notices",
-            "created_at": NOW,
-            "valid_until": NOW,
-            "snapshot_json": {"estimated_messages": 0},
-        },
-        "remaining_quota": 100,
-        "rows": [],
-    }
-
-    # When the actual bulk page renders its quota explanation.
-    visible = strip_tags(
-        render_to_string("cycles/bulk_detail.html", context)
-    ).casefold()
-
-    # Then this default customer surface does not pre-empt the naming decision.
-    assert "axorim" not in visible

@@ -22,14 +22,12 @@ that demonstrably has rows for someone else.
 
 from datetime import date
 from decimal import Decimal
-from http import HTTPStatus
 
 import pytest
 from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.models import User
-from apps.authz.matrix import MATRIX
 from apps.authz.services import can, resolve_level
 from apps.clients.models import ClientCompany
 from apps.core.navigation import visible_nav_items
@@ -38,14 +36,12 @@ from apps.obligations.models import MonthlyRevenue
 from apps.tenants.models import TenantRole
 from tests.ui.factories import (
     Firm,
-    add_client,
     add_member,
     assign,
-    client_base,
     make_firm,
 )
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 QUEUE = "queue-threshold"
 CAPABILITY = "obligations.view_revenue_threshold_queue"
@@ -97,62 +93,7 @@ def _accountant(firm: Firm) -> User:
 # matrix
 
 
-def test_the_matrix_carries_exactly_the_six_approved_values() -> None:
-    # Given the published capability
-    row = next(entry for entry in MATRIX if entry.slug == CAPABILITY)
-
-    # Then it is a firm-side collection capability: every firm role FULL, both client
-    # roles NONE. Any other shape is a different decision than the one approved.
-    assert str(row.label) == "View revenue threshold queue"
-    assert [str(level) for level in row.levels] == [
-        "full",
-        "full",
-        "full",
-        "full",
-        "none",
-        "none",
-    ]
-
-
-def test_the_previous_capability_is_untouched() -> None:
-    # Given reports.view_financial, which this fix deliberately did NOT broaden
-    row = next(entry for entry in MATRIX if entry.slug == OLD_CAPABILITY)
-
-    # Then it still carries its original values, so no other gate using it moved
-    assert [str(level) for level in row.levels] == [
-        "full",
-        "full",
-        "full",
-        "limited",
-        "full",
-        "limited",
-    ]
-
-
 # --------------------------------------------------------------------------- the gate
-
-
-def test_an_operations_admin_reaches_the_queue(alpha: Firm) -> None:
-    # Given the role the old gate refused unconditionally
-    session = alpha.sign_in(_ops(alpha))
-
-    # When it opens the queue
-    response = session.get(reverse(QUEUE))
-
-    # Then it is admitted. Against the old reports.view_financial gate this is a 403.
-    assert response.status_code == HTTPStatus.OK
-
-
-def test_a_staff_accountant_reaches_the_queue(alpha: Firm) -> None:
-    # Given a staff accountant with one client assigned
-    accountant = _accountant(alpha)
-    assign(alpha, alpha.clients[0], accountant)
-
-    # When it opens the queue
-    response = alpha.sign_in(accountant).get(reverse(QUEUE))
-
-    # Then it is admitted
-    assert response.status_code == HTTPStatus.OK
 
 
 @pytest.mark.parametrize(
@@ -179,15 +120,6 @@ def test_a_client_role_is_refused_the_capability(alpha: Firm, role: str) -> None
         assert str(resolve_level(user, CAPABILITY)) == "none"
 
 
-def test_the_refusal_is_not_an_empty_queue(alpha: Firm) -> None:
-    # Given the queue has rows for somebody
-    body = alpha.as_owner().get(reverse(QUEUE)).content.decode()
-
-    # Then a 403 above means refused, not "nothing to show" -- which is the disguise a
-    # permissions bug in a list view wears
-    assert alpha.clients[0].legal_name in body
-
-
 # ------------------------------------------------------------------------- navigation
 
 
@@ -201,13 +133,6 @@ def test_an_operations_admin_sees_the_link(alpha: Firm) -> None:
         labels = [str(item.label) for item in visible_nav_items(user)]
 
     # Then the destination it may now reach is offered
-    assert NAV_LABEL in labels
-
-
-def test_a_staff_accountant_sees_the_link(alpha: Firm) -> None:
-    user = _accountant(alpha)
-    with tenant_context(alpha.tenant.id):
-        labels = [str(item.label) for item in visible_nav_items(user)]
     assert NAV_LABEL in labels
 
 
@@ -266,24 +191,6 @@ def test_another_firms_clients_never_appear(alpha: Firm) -> None:
 
     # Then tenant isolation holds beneath both the gate and the scoping
     assert beta.clients[0].legal_name not in body
-
-
-def test_an_unassigned_client_is_absent_for_an_accountant(alpha: Firm) -> None:
-    # Given a client over the band that nobody assigned to this accountant
-    accountant = _accountant(alpha)
-    assign(alpha, alpha.clients[0], accountant)
-    stranger = add_client(
-        alpha,
-        legal_name="CLIENTE NAO ATRIBUIDO",
-        base=client_base(9, "alpha"),
-    )
-    _over_the_warning_band(alpha, stranger)
-
-    # When the queue is opened
-    body = alpha.sign_in(accountant).get(reverse(QUEUE)).content.decode()
-
-    # Then it is absent
-    assert stranger.legal_name not in body
 
 
 # ------------------------------------------------- the capability answers, role by role

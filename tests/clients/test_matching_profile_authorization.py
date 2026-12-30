@@ -15,7 +15,7 @@ from apps.tenants.models import Tenant
 from tests.clients import test_sync_profile_flag as sync_tests
 from tests.clients.test_sync_profile_flag import _client
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 firm = sync_tests.firm
 
 

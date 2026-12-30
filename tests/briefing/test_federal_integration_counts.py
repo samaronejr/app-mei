@@ -9,7 +9,7 @@ from apps.cycles.models import CycleState, ServiceCycle
 from apps.integrations.models import IntegrationIssue
 from tests.briefing.fixtures import NOW, briefing_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_nonzero_integration_count_appears_in_briefing() -> None:

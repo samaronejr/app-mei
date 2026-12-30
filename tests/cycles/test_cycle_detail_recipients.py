@@ -12,7 +12,7 @@ from apps.cycles.services.requests import recipients
 from apps.tenants.models import Invite, Membership, TenantRole
 from tests.portal.request_fixtures import portal_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.mark.parametrize("invite_state", ["live", "expired", "accepted", "revoked"])

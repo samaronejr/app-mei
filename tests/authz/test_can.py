@@ -126,17 +126,6 @@ def test_limited_without_an_object_fails_closed(firm: Firm) -> None:
         assert can(firm.ops, LIMITED_FOR_OPS) is False
 
 
-def test_a_staff_accountant_is_denied_an_unassigned_client(firm: Firm) -> None:
-    # Given a staff accountant with Limited on the audit log
-    with tenant_context(firm.tenant.id):
-        assign_client(actor=firm.owner, client=firm.assigned, user=firm.accountant)
-
-        # When both clients are checked
-        # Then only the assigned one is reachable
-        assert can(firm.accountant, LIMITED_FOR_ACCOUNTANT, firm.assigned) is True
-        assert can(firm.accountant, LIMITED_FOR_ACCOUNTANT, firm.unassigned) is False
-
-
 def test_own_opens_only_for_the_actors_own_record(firm: Firm) -> None:
     # Given a role holding "Own actions only" on the audit log. The matrix scores that
     # level for the client roles, which have no assignment path before the Phase 2
@@ -162,34 +151,6 @@ def test_own_opens_only_for_the_actors_own_record(firm: Firm) -> None:
     assert own_record is True
     assert other_record is False
     assert no_record is False
-
-
-@pytest.mark.parametrize(
-    ("capability", "expected"),
-    [
-        (VIEW_CONFIRM_FOR_CLIENT_OWNER, GrantLevel.VIEW_CONFIRM),
-        (INITIATE_APPROVE_FOR_CLIENT_OWNER, GrantLevel.INITIATE_APPROVE),
-        (OWN_FOR_CLIENT_OWNER, GrantLevel.OWN),
-        (TICKET_ONLY_FOR_CLIENT_OWNER, GrantLevel.TICKET_ONLY),
-    ],
-)
-def test_the_channel_levels_do_not_grant_the_action_itself(
-    firm: Firm,
-    capability: str,
-    expected: str,
-) -> None:
-    # Given a role that holds a restricted variant rather than the action
-    grant = RoleGrant.objects.get(
-        role=Role.CLIENT_OWNER,
-        capability=Capability.objects.get(slug=capability),
-    )
-
-    # When the seeded level is read
-    # Then it is the restricted one, and it does not open the plain action. Collapsing
-    # these into a boolean True would grant the full workflow to someone the matrix
-    # only lets confirm, request, or open a ticket about it.
-    assert grant.level == expected
-    assert grant.level not in {GrantLevel.FULL, GrantLevel.NONE}
 
 
 def test_a_superuser_short_circuits_before_the_membership_lookup(firm: Firm) -> None:

@@ -25,7 +25,7 @@ from tests.delivery.notice_fixtures import acknowledge, manual_notice, second_ow
 from tests.delivery.test_portal_invite_outbox import _contact, _firm
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 graph = notice_fixtures.graph
 
 

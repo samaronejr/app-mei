@@ -13,7 +13,7 @@ from apps.cycles.errors import VersionConflict
 from apps.cycles.models import SavedView
 from tests.briefing.fixtures import briefing_setup, due_obligation
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_saved_client_filter_is_reauthorized_after_unassignment() -> None:

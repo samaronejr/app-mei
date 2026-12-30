@@ -6,6 +6,7 @@ under test is an elapsed-time budget.
 
 from __future__ import annotations
 
+import contextlib
 import socket
 import ssl
 import threading
@@ -142,7 +143,12 @@ class ScriptedProvider:
 
     def _serve(self) -> None:
         while not self.closed.is_set():
-            self.server.handle_request()
+            try:
+                self.server.handle_request()
+            except (OSError, ValueError):
+                if self.closed.is_set():
+                    break
+                raise
 
     def __enter__(self) -> Self:
         return self
@@ -155,7 +161,8 @@ class ScriptedProvider:
     ) -> None:
         self.release.set()
         self.closed.set()
-        self.server.socket.shutdown(socket.SHUT_RDWR)
-        self.server.server_close()
+        with contextlib.suppress(OSError):
+            self.server.socket.shutdown(socket.SHUT_RDWR)
         self.thread.join(timeout=5)
+        self.server.server_close()
         assert not self.thread.is_alive()

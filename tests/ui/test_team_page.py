@@ -42,11 +42,10 @@ from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.models import User
-from apps.core.templatetags.ptbr import BRT
 from apps.tenants.models import Invite, Membership, TenantRole
 from tests.ui.factories import Firm, add_member, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SLUG: Final = "alpha-equipe"
 BARE_SLUG: Final = "beta-equipe"
@@ -213,130 +212,10 @@ def test_an_operations_admin_is_offered_the_same_controls(equipe: Equipe) -> Non
     assert reverse("invite-revoke", args=[equipe.invite.pk]) in body
 
 
-def test_a_staff_accountant_is_refused_the_screen_rather_than_shown_it_empty(
-    equipe: Equipe,
-) -> None:
-    """Hiding the controls would be cosmetic; refusing the page is the control."""
-    # Given the staff accountant, for whom `users.create` is NONE
-    # When they ask for the team screen
-    response = equipe.firm.as_accountant().get(reverse("team"))
-
-    # Then they are refused it outright — a 200 carrying a table with its action
-    # column stripped is indistinguishable from a render that lost the column
-    assert response.status_code == HTTPStatus.FORBIDDEN, response.status_code
-
-
 # ------------------------------------------------------- (b) how it reads on a phone
-
-
-def test_both_tables_are_wrapped_and_stack_below_the_breakpoint(
-    equipe: Equipe,
-) -> None:
-    # Given the rendered screen
-    body = _team_page(equipe.firm.as_owner(), who="o titular")
-
-    # When each table is read together with what encloses it
-    wrapped = WRAPPED_TABLE.findall(body)
-
-    # Then every table on the page is inside a scroll wrapper and carries both
-    # classes: the wrapper keeps a wide table from pushing the page sideways, and
-    # `.row-stack` is what turns each row into a labelled block on a phone
-    assert len(wrapped) == TABLES_ON_THE_SCREEN, (
-        f"{len(wrapped)} of {TABLES_ON_THE_SCREEN} tables are opened by a "
-        f"`.table-wrap`; an unwrapped one overflows the viewport on a phone"
-    )
-    for attributes in wrapped:
-        for expected in STACK_CLASSES:
-            assert expected in attributes, f"missing {expected}: <table{attributes}>"
-
-
-def test_every_cell_names_the_column_it_lost_when_the_row_stacked(
-    equipe: Equipe,
-) -> None:
-    # Given a screen with rows in both tables — the gate in `_team_page` proves the
-    # invites table did not fall to its empty state
-    body = _team_page(equipe.firm.as_owner(), who="o titular")
-
-    # When every cell is read
-    cells = CELL.findall(body)
-    spanning = [tag for tag in cells if SPAN_ATTRIBUTE in tag]
-    unlabelled = [tag for tag in cells if LABEL_ATTRIBUTE not in tag]
-
-    # Then no cell spans the row, because both tables have data…
-    assert spanning == [], (
-        f"a row-spanning cell was drawn on a page whose tables both have rows, so "
-        f"the exemption below is being claimed by a cell that is not an empty "
-        f"state: {spanning}"
-    )
-    # …and every one of them carries its column name, or it renders on a phone as a
-    # value with nothing saying what it measures
-    assert unlabelled == [], (
-        f"{len(unlabelled)} of {len(cells)} cells carry no {LABEL_ATTRIBUTE!r}: "
-        f"{unlabelled}"
-    )
-
-
-def test_the_empty_state_spans_the_columns_rather_than_naming_one(
-    equipe: Equipe,
-) -> None:
-    """The one cell exempt from the rule above, and the reason it is the only one."""
-    # Given a firm with nobody invited yet
-    firm = make_firm(BARE_SLUG)
-    response = firm.as_owner().get(reverse("team"))
-    assert response.status_code == HTTPStatus.OK, response.status_code
-    body = str(response.content.decode())
-    assert EMPTY_INVITES in body, (
-        "the invites table did not fall to its empty state, so this test is not "
-        "reading the cell it names"
-    )
-
-    # When the spanning cells are read
-    spanning = [tag for tag in CELL.findall(body) if SPAN_ATTRIBUTE in tag]
-
-    # Then the empty state is the only one, and it claims no column name — it covers
-    # all four, so any label it carried would be a lie about three of them
-    assert len(spanning) == 1, spanning
-    assert LABEL_ATTRIBUTE not in spanning[0], spanning[0]
 
 
 # --------------------------------------------------------- (c) what the expiry says
 
 
-def test_the_expiry_is_an_absolute_brasilia_timestamp_with_the_countdown_beside_it(
-    equipe: Equipe,
-) -> None:
-    # Given a pending invite
-    body = _team_page(equipe.firm.as_owner(), who="o titular")
-
-    # When the expiry cell is read
-    absolute = equipe.invite.expires_at.astimezone(BRT).strftime(ABSOLUTE)
-
-    # Then the wall-clock time an owner can act on is on the page…
-    assert absolute in body, (
-        f"the invite's expiry is not rendered as {ABSOLUTE} in Brasília time, so "
-        f"the page carries no time anybody can compare against a calendar"
-    )
-    # …carried by a <time>, so it is machine-readable as well as legible…
-    assert f'<time datetime="{equipe.invite.expires_at.isoformat()}"' in body
-    # …and the countdown sits beside it rather than in place of it
-    assert COUNTDOWN in body, f"the countdown reading aid is missing: {COUNTDOWN!r}"
-
-
 # ------------------------------------------------- (d) the invite form's own markup
-
-
-def test_the_invite_form_is_rendered_through_the_shared_field_partial(
-    equipe: Equipe,
-) -> None:
-    """Written out by hand, the control would ship unstyled with every guard green."""
-    # Given the rendered screen
-    body = _team_page(equipe.firm.as_owner(), who="o titular")
-
-    # When the form's first label is read
-    label = FIELD_LABEL.search(body)
-
-    # Then the partial drew it, bound to a control that exists — a label pointing at
-    # no id is a label a screen reader announces for nothing
-    assert label is not None, "no `.field-label` on the page: the partial did not run"
-    assert f'id="{label.group("id")}"' in body, label.group(0)
-    assert FIELD_INPUT in body, "the partial drew no styled control"

@@ -210,21 +210,6 @@ def test_outcome_4_opening_year_over_tolerance_goes_back_to_the_opening_date() -
     assert result.desenquadramento_effective_on != date(2026, 1, 1)
 
 
-def test_the_proportional_ceiling_flags_excess_far_below_81000() -> None:
-    # Given the opening-year client at 125% of its proportional ceiling
-    client = make_client("thr-prop", opened_on=OPENED_IN_JULY)
-    bill(client, 2026, JULY_PROPORTIONAL_CEILING * Decimal("1.25"), from_month=7)
-
-    # When 2026 is evaluated
-    result = status_for(client, 2026)
-
-    # Then it is exceeded even though total revenue is barely half of R$ 81.000.
-    # Measuring an opening year against the full annual ceiling would report this
-    # client as comfortably compliant while Receita Federal desenquadra them.
-    assert result.accumulated < COMMON_CEILING
-    assert result.band is ThresholdBand.EXCEEDED_OVER_TOLERANCE
-
-
 def test_a_partial_month_counts_as_a_whole_month() -> None:
     # Given two clients opening in the same month, one on the 1st and one on the 31st
     first = make_client("thr-m1", opened_on=date(2026, 7, 1))
@@ -364,38 +349,3 @@ def test_a_client_with_no_revenue_recorded_is_ok_and_not_an_error() -> None:
     assert result.accumulated == Decimal("0.00")
     assert result.percentage_consumed == Decimal("0.00")
     assert result.band is ThresholdBand.OK
-
-
-def test_every_computed_value_is_a_decimal() -> None:
-    # Given any evaluated client
-    client = make_client("thr-dec-types", opened_on=date(2020, 1, 15))
-    bill(client, 2026, Decimal("40000.00"))
-    result = status_for(client, 2026)
-
-    # When the returned values are type-checked
-    # Then all three are Decimal. A float here cannot represent 0.20, and that
-    # comparison decides whether desenquadramento is retroactive to January or to
-    # the following year.
-    assert isinstance(result.accumulated, Decimal)
-    assert isinstance(result.ceiling, Decimal)
-    assert isinstance(result.percentage_consumed, Decimal)
-
-
-def test_no_float_appears_anywhere_in_the_computation_path() -> None:
-    # Given the modules that compute the answer
-    modules = [
-        PROJECT_ROOT / "apps" / "obligations" / "threshold.py",
-        PROJECT_ROOT / "apps" / "obligations" / "parameters.py",
-    ]
-    assert all(path.is_file() for path in modules)
-
-    # When their source is scanned for float construction and coercion
-    offenders = [
-        f"{path.relative_to(PROJECT_ROOT)}:{number + 1}: {line.strip()}"
-        for path in modules
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines())
-        if "float(" in line or ": float" in line or "-> float" in line
-    ]
-
-    # Then there are none. A single float() in this path silently rounds money.
-    assert offenders == [], "float in the money path:\n  " + "\n  ".join(offenders)

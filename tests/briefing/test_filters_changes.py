@@ -14,7 +14,7 @@ from apps.cycles.models import CycleEvent, ServiceCycle
 from tests.briefing.fixtures import NOW, briefing_setup, due_obligation
 from tests.briefing.provider_fixtures import provider_graph, second_client
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 ALL_KINDS = {
     "obligation",
     "request",

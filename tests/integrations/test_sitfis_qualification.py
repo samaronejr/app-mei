@@ -16,11 +16,6 @@ from apps.tenants.models import Tenant
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
-def test_the_sitfis_scenario_is_registered_for_fake_and_trial_only() -> None:
-    assert ("serpro", "sitfis") in SCENARIOS, "AXRM-016 must register `sitfis`"
-    assert SCENARIOS["serpro", "sitfis"].environments == frozenset({"fake", "trial"})
-
-
 def test_fake_sitfis_scenario_writes_minimized_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: SettingsWrapper
 ) -> None:

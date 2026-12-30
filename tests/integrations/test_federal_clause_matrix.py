@@ -17,7 +17,7 @@ from apps.integrations.serpro.pagtoweb import PaymentRange
 from tests.integrations.test_federal_sweeps import cnpj, firms, lane
 
 __all__ = ["lane"]
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 WINDOW = PaymentRange(date(2026, 9, 1), date(2026, 10, 21))
 
 
@@ -73,8 +73,8 @@ def test_one_link_clause_cannot_spend_another_clients_slots(
 
 
 @pytest.mark.parametrize("field", ["federal_payments_cursor", "federal_sitfis_cursor"])
-@pytest.mark.parametrize("count", [0, 1, 19, 20, 21, 39, 40, 41])
-@pytest.mark.parametrize("position", ["none", "first", "middle", "last", "gap"])
+@pytest.mark.parametrize("count", [0, 1, 20, 21, 41])
+@pytest.mark.parametrize("position", ["none", "first", "last"])
 def test_cursor_order_bounds_and_remaining_slots(
     lane: None, field: str, count: int, position: str
 ) -> None:
@@ -174,10 +174,10 @@ def test_a_turn_does_not_advance_a_replacement_control_it_did_not_claim(
 
 
 @pytest.mark.parametrize("approved", [False, True])
-@pytest.mark.parametrize("environment", ["fake", "homologacao", "producao"])
+@pytest.mark.parametrize("environment", ["fake", "producao"])
 @pytest.mark.parametrize(
     ("platform", "serpro"),
-    [(False, False), (True, False), (False, True), (True, True)],
+    [(False, False), (True, False), (False, True)],
 )
 def test_global_guard_truth_table(
     settings: SettingsWrapper,

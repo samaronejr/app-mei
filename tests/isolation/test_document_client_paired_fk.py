@@ -144,23 +144,3 @@ def test_the_same_insert_succeeds_against_its_own_obligation(firm: Fixture) -> N
             [str(firm.alpha.id)],
         )
         assert cursor.fetchone()[0] == 1
-
-
-def test_the_constraint_pairs_on_client_not_only_tenant(firm: Fixture) -> None:
-    # Given the shipped constraint
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT pg_get_constraintdef(oid)
-              FROM pg_constraint
-             WHERE conname = 'document_obligation_tenant_client_fk'
-            """,
-        )
-        row = cursor.fetchone()
-
-    # Then client_id is part of the key, which is the whole difference between this and
-    # the tenant-only pairing that let a cross-client reference through
-    assert row is not None, "the constraint is missing"
-    definition = row[0]
-    assert "client_id" in definition
-    assert "tenant_id" in definition

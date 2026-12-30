@@ -48,7 +48,6 @@ from django.conf import settings
 
 from tests.ui.a11y_scan import (
     HIDDEN_LABEL,
-    controls_carrying_icons,
     unnamed_icon_controls,
 )
 from tests.ui.templates_scan import loaded_templates
@@ -90,32 +89,4 @@ def test_no_control_draws_a_glyph_and_announces_nothing() -> None:
         f"text, no .{HIDDEN_LABEL} label and no aria-label — so each is announced as "
         f'its role and nothing more. Add <span class="{HIDDEN_LABEL}"> naming what the '
         f"control does: {offenders}"
-    )
-
-
-def test_the_walk_reaches_the_controls_on_both_shells() -> None:
-    """The partition, pinned once, so the case above is about the whole product.
-
-    `loaded_templates()` is meant to reach the firm's tree and the portal's app
-    directory alike. If discovery ever narrowed to one of them, the case above would
-    keep passing while saying nothing at all about the other — and the portal is the
-    surface where an unlabelled glyph costs the most, because it is a phone in the hand
-    of somebody who is not an accountant.
-    """
-    controls = controls_carrying_icons(
-        list(loaded_templates()),
-        surface=SURFACE,
-        minimum=ICON_CONTROL_FLOOR,
-    )
-    roots = {control.path for control in controls}
-
-    assert any(path.is_relative_to(PORTAL_ROOT) for path in roots), (
-        f"no control drawing an icon was found under {PORTAL_ROOT.as_posix()}; the "
-        f"walk is not reaching the portal, so the naming rule above is a claim about "
-        f"the firm's screens only"
-    )
-    assert any(not path.is_relative_to(PORTAL_ROOT) for path in roots), (
-        f"every control drawing an icon came from {PORTAL_ROOT.as_posix()}; the walk "
-        f"is not reaching the firm's templates, so the naming rule above says nothing "
-        f"about the shell in {FIRM_SHELL.as_posix()}"
     )

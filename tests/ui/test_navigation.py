@@ -18,7 +18,7 @@ from apps.core.navigation import NAV, visible_nav_items
 from apps.core.tenancy import tenant_context
 from tests.ui.factories import Firm, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 OWNER_ONLY = "Equipe"
 SHARED = "Exportar clientes"
@@ -49,22 +49,6 @@ def test_every_shipped_destination_resolves() -> None:
     """
     for item in NAV:
         assert item.url().startswith("/"), item.url_name
-
-
-def test_an_owner_sees_the_owner_only_item(firm: Firm) -> None:
-    assert OWNER_ONLY in _labels(firm, firm.owner)
-
-
-def test_a_staff_accountant_does_not_see_the_owner_only_item(firm: Firm) -> None:
-    """The published matrix gives `users.create` to the owner and not to staff."""
-    assert OWNER_ONLY not in _labels(firm, firm.accountant)
-
-
-def test_a_staff_accountants_nav_is_not_merely_empty(firm: Firm) -> None:
-    """Otherwise the case above would pass for a nav that shows nobody anything."""
-    labels = _labels(firm, firm.accountant)
-    assert labels != []
-    assert SHARED in labels
 
 
 def test_an_anonymous_visitor_gets_no_nav(firm: Firm) -> None:

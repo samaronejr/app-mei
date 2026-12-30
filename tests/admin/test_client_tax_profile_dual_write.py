@@ -35,7 +35,7 @@ from apps.core.tenancy import tenant_context
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SELECT_URL = "/admin/selecionar-empresa/"
 ADD_URL = "/admin/clients/clientcompany/add/"

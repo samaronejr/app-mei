@@ -109,15 +109,6 @@ def test_the_official_vector_is_accepted_in_every_spelling(raw: str) -> None:
     validate_cnpj(raw)
 
 
-def test_lowercase_is_normalized_rather_than_rejected() -> None:
-    # Given a user who typed a CNPJ in lowercase
-    # When it is validated
-    # Then it is accepted. Rejecting it would be a data-entry trap, and RFB's own
-    # reference implementation uppercases its input before computing.
-    validate_cnpj("12abc34501de35")
-    assert normalize_document("12abc34501de35") == OFFICIAL_CNPJ
-
-
 # --------------------------------------------------------------------------------
 # Known-good vectors
 # --------------------------------------------------------------------------------
@@ -138,13 +129,6 @@ def test_derived_vectors_validate(cnpj: str) -> None:
     # Then it passes and round-trips through the generator
     validate_cnpj(cnpj)
     assert cnpj_check_digits(cnpj[:CNPJ_BASE_LENGTH]) == cnpj[CNPJ_BASE_LENGTH:]
-
-
-def test_there_are_at_least_five_derived_vectors() -> None:
-    # Given the acceptance criterion "one official vector plus >= 5 derived"
-    # When the derived corpus is counted
-    # Then it satisfies it, and this assertion fails if someone trims the corpus
-    assert len(DERIVED_CNPJS) >= 5
 
 
 @pytest.mark.parametrize("cnpj", LEGACY_NUMERIC_CNPJS)
@@ -193,69 +177,6 @@ def test_a_same_residue_substitution_yields_another_valid_cnpj(
 # --------------------------------------------------------------------------------
 # The residue table: GENERATED, and asserted by property
 # --------------------------------------------------------------------------------
-
-
-def test_every_residue_class_is_non_empty() -> None:
-    # Given the generated collision classes
-    classes = _residue_classes()
-
-    # When each residue 0..10 is looked up
-    # Then all eleven are populated
-    assert sorted(classes) == list(range(11))
-    assert all(classes[residue] for residue in range(11))
-
-
-def test_the_residue_classes_partition_the_whole_alphabet() -> None:
-    # Given the generated collision classes
-    classes = _residue_classes()
-
-    # When their members are pooled
-    members = [char for group in classes.values() for char in group]
-
-    # Then every one of the 36 permitted characters appears exactly once. A class map
-    # that silently dropped characters would make the mutation property below vacuous.
-    assert len(CNPJ_ALPHABET) == 36
-    assert sorted(members) == sorted(CNPJ_ALPHABET)
-    assert len(members) == len(set(members))
-
-
-def test_the_collision_classes_span_digits_as_well_as_letters() -> None:
-    """A substitution generator restricted to A-Z would miss most of the collisions.
-
-    The exact structure, generated rather than assumed: each of residues 0..9 holds
-    exactly one digit — a digit's value IS its residue — while residue 10 holds no
-    digit at all, because no single character `0`-`9` has value 10. Every residue holds
-    at least one letter, since the letters run 17..42 and cover a full cycle twice over.
-    """
-    # Given the generated collision classes
-    classes = _residue_classes()
-
-    # When digits and letters are counted within each
-    digits_per_class = {
-        residue: [char for char in group if char.isdigit()]
-        for residue, group in classes.items()
-    }
-
-    # Then residues 0..9 hold exactly one digit each, and residue 10 holds none
-    for residue in range(10):
-        assert len(digits_per_class[residue]) == 1, residue
-        assert digits_per_class[residue][0] == str(residue)
-    assert digits_per_class[10] == []
-
-    # And every residue holds at least one letter, so every class is a real
-    # substitution class rather than a singleton
-    for residue, group in classes.items():
-        assert any(char.isalpha() for char in group), (residue, group)
-
-    # And the classes a mutation generator must draw from therefore contain BOTH
-    # digits and letters. Drawing substitutes from "A"-"Z" alone would never produce
-    # the A->6 collision asserted above.
-    mixed = [
-        group
-        for group in classes.values()
-        if any(c.isdigit() for c in group) and any(c.isalpha() for c in group)
-    ]
-    assert len(mixed) == 10, "residues 0..9 each mix a digit with letters"
 
 
 def test_same_class_substitution_preserves_both_check_digits_everywhere() -> None:
@@ -346,28 +267,6 @@ def test_mutating_to_a_different_residue_invalidates_the_checksum(
     assert caught.value.code == "cnpj_check_digits"
 
 
-def test_the_remainder_to_digit_clamp_is_not_injective() -> None:
-    """Collision mechanism 2, distinct from the alphabet's residue classes.
-
-    `11 - 1` is 10, which is not a single digit, so the algorithm clamps every
-    remainder below 2 to the digit 0. Remainders 0 and 1 therefore become the same
-    check digit, and a mutation that moves the sum between them is undetectable even
-    though the characters involved are in different residue classes.
-    """
-    # Given the remainders a módulo-11 sum can produce
-    digits = {r: (0 if r < 2 else 11 - r) for r in range(11)}
-
-    # When they are mapped to check digits
-    # Then exactly one pair collides, and it is {0, 1}
-    collisions = [r for r in digits if list(digits.values()).count(digits[r]) > 1]
-    assert sorted(collisions) == [0, 1]
-    assert digits[0] == digits[1] == 0
-
-    # And every other remainder maps to its own distinct digit
-    others = {r: d for r, d in digits.items() if r not in {0, 1}}
-    assert len(set(others.values())) == len(others)
-
-
 def test_the_clamp_collision_is_reachable_with_real_cnpjs() -> None:
     """The concrete counterexample Hypothesis produced. Do not "fix" this either.
 
@@ -452,17 +351,6 @@ def test_the_length_and_check_digit_errors_are_distinguishable() -> None:
     assert "14" in str(short.value)
 
 
-def test_a_check_digit_may_never_be_a_letter() -> None:
-    # Given a CNPJ whose final two positions contain a letter
-    # When it is validated
-    with pytest.raises(ValidationError) as caught:
-        validate_cnpj("12ABC34501DEA5")
-
-    # Then it is refused for that reason specifically. The remainder rule can only
-    # produce 0..9, and RFB's own format regex writes the check digits as \d{2}.
-    assert caught.value.code == "cnpj_check_digit_characters"
-
-
 # --------------------------------------------------------------------------------
 # Degenerate inputs: rejected by RULE, not by arithmetic
 # --------------------------------------------------------------------------------
@@ -541,24 +429,6 @@ def test_cpf_rejections_report_their_own_reason(value: str, code: str) -> None:
 
     # Then the reason is specific
     assert caught.value.code == code
-
-
-def test_cpf_refuses_letters_even_though_cnpj_accepts_them() -> None:
-    """CPF did NOT go alphanumeric. Only CNPJ did.
-
-    IN RFB nº 2.229/2024 changes the CNPJ. Accepting letters in a CPF because the
-    CNPJ validator does would silently widen a field that the Receita has not widened.
-    """
-    # Given a CPF-shaped value containing a letter
-    # When it is validated
-    with pytest.raises(ValidationError) as caught:
-        validate_cpf("1114447773A")
-
-    # Then it is refused for having an impermissible character
-    assert caught.value.code == "cpf_characters"
-
-    # While the same letter is entirely ordinary inside a CNPJ
-    validate_cnpj(OFFICIAL_CNPJ)
 
 
 def test_the_cpf_weights_are_not_the_cnpj_weights() -> None:

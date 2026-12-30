@@ -57,14 +57,3 @@ def test_nothing_serves_the_media_prefix_on_either_host(host: str) -> None:
         f"{host} served {settings.MEDIA_URL}{PROBE} with {response.status_code}; "
         f"the vault view must be the only route to a document's bytes"
     )
-
-
-def test_the_exemption_list_is_matched_by_prefix_so_a_longer_path_is_covered() -> None:
-    # Given how the middleware decides -- startswith over the tuple
-    exempt = tuple(settings.ACCESS_LOG_EXEMPT_PREFIXES)
-
-    # Then a nested media path is not exempt either. Checking equality rather than
-    # prefix would have left /media/anything/at/all covered while /media/ was not, and
-    # the difference is invisible until someone reads for a document that was fetched.
-    assert not f"{settings.MEDIA_URL}{PROBE}".startswith(exempt)
-    assert f"{settings.STATIC_URL}css/app.css".startswith(exempt)

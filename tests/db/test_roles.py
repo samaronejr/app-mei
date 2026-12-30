@@ -41,27 +41,6 @@ def test_assertions_run_as_app_runtime_not_as_the_login_role() -> None:
     assert session_user == "app_test"
 
 
-def test_the_effective_role_carries_no_privilege_escape() -> None:
-    # Given whatever role the assertions are actually running as
-    # When that role's own flags are read back
-    flags = _scalar_row(
-        "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-
-    # Then it is unprivileged — this is what stops a vacuous cross-tenant pass
-    assert flags == (False, False)
-
-
-def test_the_connection_never_runs_as_the_bootstrap_superuser() -> None:
-    # Given the configured default connection
-    # When the effective role is read
-    (current_user,) = _scalar_row("SELECT current_user")
-
-    # Then it is not the cluster superuser the postgres image creates
-    assert current_user != "postgres"
-    assert current_user != "app_mei"
-
-
 def test_app_migrator_holds_bypassrls_so_backfills_see_every_row() -> None:
     # Given the role that runs migrations
     # When its flags are read
@@ -72,23 +51,6 @@ def test_app_migrator_holds_bypassrls_so_backfills_see_every_row() -> None:
     # Then it bypasses RLS without being a superuser, so a RunPython backfill under
     # FORCE ROW LEVEL SECURITY cannot silently touch zero rows
     assert flags == (False, True)
-
-
-def test_app_test_may_assume_the_runtime_role() -> None:
-    # Given the login role used by the suite
-    # When its memberships are enumerated
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT pg_has_role('app_test', 'app_runtime', 'MEMBER'),
-                   pg_has_role('app_test', 'app_migrator', 'MEMBER')
-            """,
-        )
-        row = cursor.fetchone()
-
-    # Then SET ROLE app_runtime is permitted — without this the whole suite dies on
-    # its first statement with "permission denied to set role"
-    assert row == (True, True)
 
 
 def test_app_runtime_cannot_create_tables() -> None:

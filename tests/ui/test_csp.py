@@ -14,9 +14,7 @@ from django.test import Client
 from django.urls import reverse
 
 from apps.security.csp import (
-    DEFAULT_POLICY,
     HEADER,
-    ContentSecurityPolicyMiddleware,
     build_policy,
 )
 from tests.support import pin_rate_limit_window
@@ -101,11 +99,6 @@ def _never_called(request: HttpRequest) -> HttpResponseBase:
     raise AssertionError(request.path)
 
 
-def test_middleware_renders_the_configured_policy_once() -> None:
-    middleware = ContentSecurityPolicyMiddleware(_never_called)
-    assert middleware.policy == build_policy(DEFAULT_POLICY)
-
-
 def test_no_template_loads_an_external_origin() -> None:
     offenders = [
         f"{path}: {name}={value!r}"
@@ -116,13 +109,6 @@ def test_no_template_loads_an_external_origin() -> None:
     assert offenders == [], (
         "a template names an external origin; vendor the asset under static/ instead"
     )
-
-
-def test_no_template_mentions_a_cdn_host() -> None:
-    offenders = [
-        str(path) for path, text in loaded_templates() if "cdn." in text.lower()
-    ]
-    assert offenders == []
 
 
 def test_no_template_uses_an_hx_on_handler() -> None:

@@ -21,7 +21,7 @@ from tests.portal.request_fixtures import portal_setup
 if TYPE_CHECKING:
     from apps.authz.services import Actor
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 class NavigationLinks(HTMLParser):

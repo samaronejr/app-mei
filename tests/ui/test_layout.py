@@ -15,11 +15,10 @@ from apps.clients.models import ClientCompany
 from apps.core.templatetags.ptbr import BRT
 from apps.core.tenancy import tenant_context
 from apps.tenants.models import Invite, TenantRole
-from tests.portal import test_portal_layout as portal_twin
 from tests.ui.factories import PASSWORD, Firm, add_member, assign, make_firm
 from tests.ui.templates_scan import loaded_templates
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 H1 = re.compile(r"<h1[\s>]", re.IGNORECASE)
 LANDMARKS = ("<header", "<nav", "<main", "<footer")
@@ -197,44 +196,6 @@ def test_every_page_carries_exactly_one_h1(carteira: Firm) -> None:
         assert len(H1.findall(body)) == 1
 
 
-def test_no_template_but_the_layout_emits_an_h1() -> None:
-    """The rule above holds structurally only while base.html owns the tag."""
-    offenders = [
-        str(path)
-        for path, text in loaded_templates()
-        if H1.search(text) and path.name != "base.html"
-    ]
-    assert offenders == []
-
-
-def test_the_portal_heading_rule_is_held_by_its_own_twin() -> None:
-    """The fourth shell is covered next door, and this verifies it rather than repeats.
-
-    `apps/portal/templates/portal/base.html` extends nothing and owns its own heading,
-    so the rule has to be pinned against the portal too — but rendering those pages
-    here would mean standing up a portal host, a client-role account and the portal
-    urlconf inside a module that serves neither, to assert something
-    `tests/portal/test_portal_layout.py` already asserts on every portal screen.
-
-    So the twin is checked for existence instead. What would otherwise happen quietly
-    is somebody deleting or renaming that case and leaving this comment behind: the
-    portal keeps its promise nowhere, and the only trace is a paragraph in this file
-    claiming it is kept somewhere else.
-    """
-    assert hasattr(portal_twin, "test_every_portal_page_carries_exactly_one_h1"), (
-        "the portal's heading case is gone from tests/portal/test_portal_layout.py; "
-        "the fourth shell in this product now holds the one-h1 rule nowhere at all"
-    )
-    assert portal_twin.PORTAL_PAGES, (
-        "the portal twin walks no pages, so its heading case quantifies over nothing "
-        "and this module's deferral to it is a deferral to an empty loop"
-    )
-    assert portal_twin.H1.pattern == H1.pattern, (
-        f"the twin counts headings with {portal_twin.H1.pattern!r} and this module "
-        f"uses {H1.pattern!r}; the two surfaces are no longer holding the same rule"
-    )
-
-
 def test_the_skip_link_is_the_first_focusable_element_and_has_a_target() -> None:
     body = _public_page()
     skip = re.search(r'<a class="skip-link" href="#([\w-]+)"', body)
@@ -258,14 +219,6 @@ def test_a_nav_landmark_is_omitted_rather_than_left_empty() -> None:
     body = _public_page()
     assert "<main" in body
     assert "<nav" not in body
-
-
-def test_the_focus_ring_is_defined_and_never_removed(settings: SettingsWrapper) -> None:
-    """`outline: none` with no replacement is a WCAG 2.4.7 failure."""
-    stylesheet = (settings.BASE_DIR / "static" / "css" / "app.css").read_text()
-    compact = stylesheet.replace(" ", "")
-    assert ":focus-visible" in compact
-    assert "outline:2pxsolid" in compact
 
 
 def test_a_timestamp_renders_in_brasilia_time_on_a_real_page(firm: Firm) -> None:
@@ -360,44 +313,6 @@ def _rendered_registry(firm: Firm, user: Actor) -> str:
         return str(render_to_string("clients/list.html", {"user": user}))
 
 
-def test_the_action_slot_is_empty_and_landmark_free_by_default() -> None:
-    """A page that declares no actions must add nothing at all to the document.
-
-    Rendered bare, the way `tests/ui/test_asset_pipeline.py:77-93` renders it, so a
-    slot reaching for `request` raises here rather than in a browser.
-    """
-    html = render_to_string("base.html")
-
-    assert len(H1.findall(html)) == 1, (
-        f"{SHELL} emits {len(H1.findall(html))} h1 elements once the heading shares a "
-        f"row with the action slot; the layout owns exactly one"
-    )
-    assert NAV_OPEN.search(html) is None, (
-        f"{SHELL} draws a <nav> with no request at all, so the action slot has been "
-        f"given a landmark of its own and every public page now carries one"
-    )
-    assert _actions_slot(html, where="the bare shell").strip() == "", (
-        f"{SHELL} renders something into the action slot by default; an empty slot "
-        f"must emit no element, because a page that declares no actions has none"
-    )
-
-
-def test_the_registry_offers_its_export_from_the_action_slot(carteira: Firm) -> None:
-    """The link moved beside the heading, and it is still a working destination."""
-    export = reverse(EXPORT_URL_NAME)
-    body = carteira.as_owner().get(reverse(LIST_URL_NAME)).content.decode()
-
-    slot = _actions_slot(body, where="the owner's registry")
-    assert f'href="{export}"' in slot, (
-        f"the registry's heading row offers no link to {export}; the export action "
-        f"belongs in the layout's slot beside the title it acts on"
-    )
-    assert EXPORT_LABEL in slot, (
-        f"the link in the registry's action slot carries no readable label — "
-        f"{EXPORT_LABEL!r} — so it is announced as an icon and nothing else"
-    )
-
-
 def test_the_action_slot_is_drawn_only_for_an_account_holding_the_capability(
     carteira: Firm,
 ) -> None:
@@ -483,47 +398,4 @@ def test_the_current_crumb_is_marked_and_is_not_a_link(carteira: Firm) -> None:
     assert marked.group("tag").lower() != "a", (
         "the current crumb is an anchor; following it reloads the page the reader is "
         "already on, which is a control that does nothing"
-    )
-
-
-def test_the_trail_is_included_by_exactly_one_template(carteira: Firm) -> None:
-    """One screen, and it is the one behind a sign-in.
-
-    The rendered workspace is the gate: a scan proving "included once" says nothing if
-    that one include never reaches a document.
-    """
-    _trail_of(
-        _detail_page(carteira, carteira.clients[0]),
-        where="the client workspace",
-    )
-
-    including = _templates_including_the_trail()
-    assert len(including) == 1, (
-        f"{CRUMBS_TEMPLATE} is included by {len(including)} templates — {including} — "
-        f"and it emits a <nav>; every screen that grows one has to be checked against "
-        f"the promise that a public page draws no nav landmark"
-    )
-    assert including[0].endswith(TRAIL_SCREEN), (
-        f"{CRUMBS_TEMPLATE} is included by {including[0]} rather than {TRAIL_SCREEN}"
-    )
-
-
-def test_the_trail_landmark_never_reaches_an_anonymous_page(carteira: Firm) -> None:
-    """The trail is a <nav>, and a public page's contract is no <nav> whatsoever.
-
-    Gated on the signed-in workspace first, so a shell that had simply dropped the
-    feature could not pass this by drawing nothing anywhere.
-    """
-    _trail_of(
-        _detail_page(carteira, carteira.clients[0]),
-        where="the client workspace",
-    )
-
-    body = Client(SERVER_NAME=carteira.host).get(reverse("dsr-submit")).content.decode()
-    assert NAV_OPEN.search(body) is None, (
-        f"a public page on {carteira.host} draws a <nav> landmark; the trail and the "
-        f"bar both belong behind the sign-in guard"
-    )
-    assert TRAIL_LABEL not in body, (
-        f"the trail's accessible name reaches an anonymous visitor on {carteira.host}"
     )

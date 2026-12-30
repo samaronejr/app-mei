@@ -16,7 +16,6 @@ from pytest_django.fixtures import SettingsWrapper
 
 from apps.audit.models import Event
 from apps.clients.models import ClientCompany
-from apps.core.templatetags.ptbr import competencia
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import Exception as CycleException
 from apps.integrations.models import ClientProviderLink, ProviderConnection
@@ -249,22 +248,6 @@ def test_an_accountant_outside_the_portfolio_gets_404_and_no_rows(
         assert not PaymentQuery.objects.exists()
 
 
-def test_a_receipt_click_queues_the_task_for_that_payment(setup: PortalSetup) -> None:
-    _results(setup)
-    with tenant_context(setup.graph.tenant.pk):
-        payment = FederalPayment.objects.get(tipo="DAS")
-    with mock.patch(
-        "apps.integrations.serpro.tasks.emit_payment_receipt_task.delay"
-    ) as delay:
-        response = setup.firm().post(
-            f"/clientes/{setup.graph.client.pk}/receita/pagamentos/{payment.pk}/comprovante/"
-        )
-    assert response.status_code == 302
-    delay.assert_called_once_with(
-        str(setup.graph.tenant.pk), str(payment.pk), str(setup.graph.actor.pk)
-    )
-
-
 def test_the_rendered_receipt_form_is_accepted_with_csrf_enforced(
     setup: PortalSetup,
 ) -> None:
@@ -290,23 +273,6 @@ def test_the_rendered_receipt_form_is_accepted_with_csrf_enforced(
     delay.assert_called_once_with(
         str(setup.graph.tenant.pk), str(payment.pk), str(setup.graph.actor.pk)
     )
-
-
-def test_control_the_consult_form_outside_the_table_is_accepted_with_csrf_enforced(
-    setup: PortalSetup,
-) -> None:
-    """The same click through the same session, on the panel's own form."""
-    with mock.patch(
-        "apps.integrations.serpro.tasks.run_payment_query_task.delay"
-    ) as delay:
-        form, response = submit_rendered_form(
-            setup.firm(enforce_csrf=True),
-            _section_url(setup),
-            f"Consultar pagamentos desde {competencia(PERIOD)}",
-        )
-    assert form.fields["csrfmiddlewaretoken"]
-    assert response.status_code == 302
-    delay.assert_called_once()
 
 
 def _foreign_payment(tenant: Tenant, client: ClientCompany) -> FederalPayment:

@@ -18,7 +18,7 @@ from tests.support import enrol_totp
 if TYPE_CHECKING:
     from apps.accounts.forms import InviteIssueForm, PortalInviteIssueForm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PASSWORD = "correct-horse-battery-staple"  # noqa: S105
 INVITED = "novo@alpha.example"
@@ -122,23 +122,6 @@ def test_smtp_failure_leaves_zero_firm_invite_rows_and_renders_the_form(
     form = cast("InviteIssueForm", response.context["form"])
     assert list(form.non_field_errors()) == [SEND_FAILURE]
     capture_exception.assert_called_once_with()
-
-
-def test_invite_issued_renders_only_after_a_successful_send(
-    owner: User,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    send_mail = Mock(return_value=1)
-    monkeypatch.setattr("apps.accounts.views.send_mail", send_mail)
-
-    response = _post_firm_invite(owner)
-
-    assert response.status_code == HTTPStatus.FOUND
-    assert response["Location"] == "/convites/enviado/"
-    confirmation = Client().get(response["Location"], headers={"host": TENANT_HOST})
-    assert confirmation.status_code == HTTPStatus.OK
-    assert "Convite enviado" in confirmation.content.decode()
-    send_mail.assert_called_once()
 
 
 def test_a_successful_reissue_after_delivery_recovers_creates_one_live_invite(

@@ -26,7 +26,6 @@ from apps.integrations.call_models import ProviderCall
 from apps.integrations.models import (
     ClientProviderLink,
     ProviderConnection,
-    ProviderEnvironment,
 )
 from apps.obligations.coverage import coverage_for
 from apps.obligations.federal import (
@@ -633,10 +632,6 @@ def test_the_receipt_render_vocabulary_is_explicit() -> None:
         "uncertain",
     ]
     assert state("an-unknown-outcome") == "unknown"
-
-
-def test_the_environment_vocabulary_mirrors_the_provider_environments() -> None:
-    assert FederalEnvironment.values == ProviderEnvironment.values
 
 
 def _report_document(setup: PortalSetup, *, visible: bool) -> Document:

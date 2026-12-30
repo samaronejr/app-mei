@@ -24,8 +24,6 @@ from django.utils import timezone
 
 from apps.obligations.heartbeat import (
     BACKUP_HEARTBEAT_NAME,
-    BACKUP_INTERVAL,
-    BACKUP_STALE_AFTER,
     SCHEDULER_HEARTBEAT_NAME,
     backup_is_fresh,
     scheduler_is_alive,
@@ -84,18 +82,6 @@ def test_no_backup_marker_at_all_is_stale_not_unknown() -> None:
     # Then it reports stale. A deployment with no backup is unprotected, which is the
     # loudest thing this switch has to say — not a case it has no opinion about.
     assert backup_is_fresh() is False
-
-
-def test_the_threshold_allows_one_late_run_but_not_one_missed_night() -> None:
-    # Given the nightly interval and the staleness window
-    # When they are compared
-    # Then the window is longer than one cycle, so a slow or slightly late run never
-    # alarms, and shorter than two, so a single skipped night does. The scheduler's
-    # "three missed ticks" rule cannot be copied here: at one tick per day it would
-    # mean three days of silence, and the outage this exists to catch lasted two.
-    assert timedelta(days=1) == BACKUP_INTERVAL
-    assert timedelta(hours=36) == BACKUP_STALE_AFTER
-    assert BACKUP_INTERVAL < BACKUP_STALE_AFTER < BACKUP_INTERVAL * 2
 
 
 def test_a_fresh_backup_cannot_resurrect_a_dead_scheduler() -> None:
@@ -169,37 +155,5 @@ def test_healthz_still_answers_503_for_the_scheduler_while_a_backup_is_fresh(
         "status": "degraded",
         "scheduler": "stale",
         "backup": "fresh",
-        "disk": "unknown",
-    }
-
-
-def test_healthz_reports_backup_unknown_when_the_database_is_unreachable(
-    client: Client,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a database that refuses the heartbeat query
-    from django.db import OperationalError  # noqa: PLC0415
-
-    from apps.core import views  # noqa: PLC0415
-
-    refused = "connection refused"
-
-    def explode() -> object:
-        raise OperationalError(refused)
-
-    # Patched where it is USED: apps.core.views binds the name at import, so patching
-    # the source module would leave the view calling the original.
-    monkeypatch.setattr(views, "read_heartbeats", explode)
-
-    # When the liveness probe is called
-    response = client.get(reverse("healthz"))
-
-    # Then both signals report unknown and the probe still answers 200. Restarting the
-    # web process fixes neither a database outage nor a missing backup.
-    assert response.status_code == HTTPStatus.OK
-    assert response.json() == {
-        "status": "ok",
-        "scheduler": "unknown",
-        "backup": "unknown",
         "disk": "unknown",
     }

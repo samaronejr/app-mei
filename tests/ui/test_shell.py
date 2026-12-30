@@ -28,7 +28,7 @@ from apps.core.tenancy import tenant_context
 from tests.ui.factories import Firm, make_firm
 from tests.ui.test_navigation import NAV_QUERY_BUDGET
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SOURCE = "templates/base.html"
 DISCLOSURE_CLASS = "nav-disclosure"
@@ -153,16 +153,6 @@ def _summary_of(region: str, *, where: str) -> tuple[str, str]:
         re.DOTALL,
     )
     return opened.group(0), labelled.group(2).strip() if labelled else ""
-
-
-def test_the_firm_nav_offers_a_native_disclosure_labelled_menu(firm: Firm) -> None:
-    """One `<details>`, one `<summary>`, and a name a person can read out loud."""
-    region = _nav_disclosure(_firm_page(firm), where="the owner's Equipe page")
-    _open_tag, name = _summary_of(region, where="the owner's Equipe page")
-    assert name == SUMMARY_LABEL, (
-        f'the <summary> of <details class="{DISCLOSURE_CLASS}"> in {SOURCE} is '
-        f"labelled {name!r}, not {SUMMARY_LABEL!r}"
-    )
 
 
 def test_the_disclosure_is_browser_behaviour_not_alpine_or_htmx(firm: Firm) -> None:

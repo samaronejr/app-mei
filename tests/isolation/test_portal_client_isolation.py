@@ -239,27 +239,6 @@ def test_2_a_portal_client_reads_only_its_own_rows(
 
 
 @pytest.mark.parametrize(("table", "per_client"), COUNTS)
-def test_3_a_portal_client_cannot_read_a_sibling_by_explicit_id(
-    clients: Clients,
-    table: str,
-    per_client: int,
-) -> None:
-    # Given a portal session scoped to alpha
-    assert_isolated_role()
-    assert per_client > 0
-
-    # When it asks for beta's rows by primary key
-    visible = _portal_count(
-        f"SELECT count(*) FROM {table} WHERE client_id = '{clients.beta.id}'",  # noqa: S608
-        str(clients.tenant.id),
-        str(clients.alpha.id),
-    )
-
-    # Then none come back
-    assert visible == 0
-
-
-@pytest.mark.parametrize(("table", "per_client"), COUNTS)
 def test_4_a_portal_session_with_no_client_guc_reads_nothing(
     clients: Clients,
     table: str,

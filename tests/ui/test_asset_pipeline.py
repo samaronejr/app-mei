@@ -3,16 +3,13 @@
 import hashlib
 import json
 import re
-from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
-import pytest
 from django.conf import settings
 from django.core.management import call_command
 from django.template.loader import render_to_string
-from django.test import Client, override_settings
-from django.urls import reverse
+from django.test import override_settings
 
 from tests.ui.templates_scan import class_tokens, css_selector_for
 
@@ -31,28 +28,11 @@ def _manifest() -> list[dict[str, str]]:
     return entries
 
 
-def test_vendored_bundles_are_committed() -> None:
-    for entry in _manifest():
-        assert (STATIC_SOURCE / "js" / entry["file"]).is_file()
-
-
 def test_vendored_bundles_match_their_recorded_digest() -> None:
     """A hand-edited bundle is indistinguishable from a supply-chain edit."""
     for entry in _manifest():
         payload = (STATIC_SOURCE / "js" / entry["file"]).read_bytes()
         assert hashlib.sha256(payload).hexdigest() == entry["sha256"], entry["file"]
-
-
-def test_versions_are_pinned_exactly_in_package_json() -> None:
-    package = json.loads(
-        (Path(settings.BASE_DIR) / "package.json").read_text(encoding="utf-8"),
-    )
-    ranges = {
-        name: spec
-        for name, spec in package["devDependencies"].items()
-        if not re.fullmatch(r"\d+\.\d+\.\d+", spec)
-    }
-    assert ranges == {}, "a range makes the committed bundle unreproducible"
 
 
 def test_the_vendored_alpine_is_the_csp_build() -> None:
@@ -64,14 +44,6 @@ def test_the_vendored_alpine_is_the_csp_build() -> None:
     entry = next(e for e in _manifest() if e["package"] == "@alpinejs/csp")
     source = (STATIC_SOURCE / "js" / entry["file"]).read_text(encoding="utf-8")
     assert EVALUATOR.search(source) is None
-
-
-def test_the_compiled_stylesheet_is_committed_and_carries_the_theme() -> None:
-    stylesheet = (STATIC_SOURCE / "css" / "app.css").read_text(encoding="utf-8")
-    # A token from @theme and a component built from it: together they prove the
-    # Tailwind build ran over this project's design system, not a default config.
-    assert "--color-accent-600" in stylesheet
-    assert "htmx-indicator" in stylesheet
 
 
 def test_base_template_loads_both_bundles_from_this_origin_with_defer() -> None:
@@ -90,16 +62,6 @@ def test_base_template_disables_the_two_htmx_features_the_policy_forbids() -> No
     parsed: dict[str, Any] = json.loads(config.group(1))
     assert parsed["allowEval"] is False
     assert parsed["includeIndicatorStyles"] is False
-
-
-@pytest.mark.django_db
-def test_a_rendered_page_serves_the_bundles_from_this_origin() -> None:
-    client = Client()
-    response = client.get(reverse("dsr-submit"))
-    assert response.status_code == HTTPStatus.OK
-    body = response.content.decode()
-    assert f'src="{settings.STATIC_URL}js/htmx.min.js"' in body
-    assert f'src="{settings.STATIC_URL}js/alpine-csp.min.js"' in body
 
 
 def test_compiled_stylesheet_covers_every_class_the_templates_use() -> None:

@@ -23,7 +23,7 @@ from tests.authz.test_user_capability_grant import (
     _toggle_url,
 )
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture(name="cast")

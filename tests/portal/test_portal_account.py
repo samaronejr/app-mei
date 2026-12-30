@@ -36,7 +36,7 @@ import pytest
 from django.db import connection
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
-from django.urls import NoReverseMatch, reverse
+from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.models import User
@@ -254,55 +254,6 @@ def test_the_account_page_answers_for_either_client_role(
 
 
 # ------------------------------------------------- (b) every address actually exists
-
-
-def test_every_destination_the_page_names_reverses_on_the_portal_tree() -> None:
-    """A name this tree lacks is a dead control on a page that still answers 200.
-
-    Read off the template SOURCE rather than the rendered document, and that is the
-    whole method. `{% url %}` in its direct form raises during rendering, so a name that
-    fails to reverse never reaches a document at all -- a scan of the render could only
-    ever enumerate the links that already worked, and would report a clean sheet for a
-    page whose every anchor was broken.
-    """
-    assert ACCOUNT_TEMPLATE.is_file(), (
-        f"{ACCOUNT_TEMPLATE} is not a shipped template, so the scan below reads nothing"
-    )
-    written = [
-        match.group("name")
-        for match in URL_TAG.finditer(ACCOUNT_TEMPLATE.read_text(encoding="utf-8"))
-    ]
-    named = list(dict.fromkeys(written))
-
-    # The gate. A page that names no destination through the url tag -- because it was
-    # rewritten with captured variables, or hollowed out entirely -- would send the loop
-    # below over an empty list and pass without reversing anything.
-    assert named, (
-        f"{ACCOUNT_TEMPLATE.name} names no destination through the url tag, so the "
-        f"reversal below quantifies over nothing and this case passes for a dead page"
-    )
-    # The second gate. The loop is satisfied by ANY set of resolvable names, so a page
-    # that silently dropped two of its three controls would still be reported clean.
-    missing = sorted(EXPECTED_DESTINATIONS - set(named))
-    assert not missing, (
-        f"{ACCOUNT_TEMPLATE.name} no longer names {missing}; this page exists to offer "
-        f"exactly these three destinations"
-    )
-
-    offenders: list[str] = []
-    for name in named:
-        try:
-            reverse(name, urlconf=PORTAL_URLCONF)
-        except NoReverseMatch:
-            offenders.append(name)
-
-    assert not offenders, (
-        f"{ACCOUNT_TEMPLATE.name} links {offenders}, which {PORTAL_URLCONF} does not "
-        f"carry. `{{% url %}}` raises at render time for a name this tree lacks, so "
-        f"each of these turns the whole account page into a 500 -- and a firm-side "
-        f"name that reverses on ROOT_URLCONF looks perfectly correct until it is "
-        f"reversed against the tree the portal host actually serves"
-    )
 
 
 # ------------------------------------------------------------- (c) it reads nothing

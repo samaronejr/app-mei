@@ -56,7 +56,7 @@ from tests.ui.factories import (
     make_firm,
 )
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SLUG: Final = "acme-grant"
 OTHER_SLUG: Final = "beta-grant"

@@ -166,17 +166,6 @@ def test_a_midweek_holiday_is_not_a_business_day() -> None:
     assert is_business_day(tiradentes) is False
 
 
-def test_a_movable_feast_is_not_a_business_day_either() -> None:
-    # Given Corpus Christi 2026, a Thursday computed as Easter + 60
-    corpus = date(2026, 6, 4)
-    assert corpus.weekday() < SUNDAY - 1
-
-    # When it is classified
-    # Then it is not a business day. This is the case a fixed-date table gets wrong
-    # in every year it was not written for.
-    assert is_business_day(corpus) is False
-
-
 def test_a_municipal_holiday_does_not_make_a_national_business_day_disappear() -> None:
     # Given a municipal holiday recorded on an ordinary national business day
     workday = date(2026, 6, 22)

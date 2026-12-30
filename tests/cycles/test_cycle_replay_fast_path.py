@@ -15,7 +15,7 @@ from apps.cycles.services import cycle as service
 from apps.cycles.targeting import AppliesTo
 from tests.cycles.cycle_fixtures import PERIOD, cycle_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_existing_replay_never_evaluates_creation_eligibility() -> None:

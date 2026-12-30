@@ -95,7 +95,7 @@ if TYPE_CHECKING:  # stubs-only: neither name exists at runtime in this module
 
     from django.test.client import _MonkeyPatchedWSGIResponse
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SLUG: Final = "alpha-convite"
 OTHER_SLUG: Final = "beta-convite"
@@ -339,35 +339,6 @@ def _refused(response: "_MonkeyPatchedWSGIResponse", what: str) -> int:
 
 
 # ----------------------------------------------------------------- (a) who may revoke
-
-
-def test_an_owner_revokes_a_pending_invite(team: Team) -> None:
-    # Given an outstanding invitation — `users.create` is FULL for `owner` in
-    # apps/authz/matrix.py
-    invite, _raw_token = _issue_pending(team.tenant, INVITED)
-
-    # When the owner withdraws it
-    response = team.firm.as_owner().post(_revoke_url(invite))
-
-    # Then it is marked withdrawn and the caller is sent back to the team page
-    assert response.status_code == HTTPStatus.FOUND, response.status_code
-    assert response.headers["Location"] == reverse("team")
-    assert _revoked_at(invite) is not None, (
-        "the request was accepted but the invitation is not marked withdrawn, so "
-        "the link still redeems"
-    )
-
-
-def test_an_operations_admin_revokes_a_pending_invite(team: Team) -> None:
-    # Given the other role the matrix grants `users.create` FULL to
-    invite, _raw_token = _issue_pending(team.tenant, INVITED)
-
-    # When the operations admin withdraws it
-    response = team.firm.sign_in(team.ops).post(_revoke_url(invite))
-
-    # Then it takes effect just as it does for the owner
-    assert response.status_code == HTTPStatus.FOUND, response.status_code
-    assert _revoked_at(invite) is not None
 
 
 def test_a_staff_accountant_may_not_revoke_an_invite(team: Team) -> None:

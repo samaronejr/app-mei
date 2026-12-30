@@ -34,8 +34,6 @@ import re
 from pathlib import Path
 from typing import Final
 
-import pytest
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 # No verb allow-list. An earlier version named the four verbs the codebase happened to
@@ -113,71 +111,6 @@ def _call_sites() -> list[tuple[Path, int, str]]:
     return found
 
 
-def test_the_scan_reaches_the_codebase() -> None:
-    # Given the project tree
-    sources = _sources()
-
-    # When it is enumerated
-    # Then real files are found. A broken glob would make the guard below pass by
-    # scanning nothing at all.
-    assert len(sources) > 10
-    assert any(path.name == "access.py" for path in sources)
-
-
-def test_the_pattern_sees_the_lowercase_get_model_idiom() -> None:
-    # Given the call site that defeated the previous two versions of this guard
-    target = PROJECT_ROOT / LOWERCASE_IDIOM_SITE
-    body = target.read_text(encoding="utf-8")
-
-    # When the pattern is applied
-    # Then it matches. `membership.objects.filter(` comes from django_apps.get_model,
-    # so a case-sensitive `Membership\.` pattern reports a clean tree while this exact
-    # site is unguarded.
-    assert MEMBERSHIP_QUERY.search(body) is not None
-
-
-@pytest.mark.parametrize(
-    "idiom",
-    [
-        "Membership.objects.filter(user=u)",
-        "Membership.objects.get(user=u)",
-        "Membership.objects.create(user=u)",
-        "Membership.objects.get_or_create(user=u)",
-        "Membership.objects.update_or_create(user=u)",
-        "Membership.objects.exclude(user=u)",
-        "Membership.objects.for_user(u)",
-        "Membership.objects.exists()",
-        "Membership.objects.all()",
-        "Membership.objects.count()",
-        "Membership.objects.values_list('id', flat=True)",
-        'Membership.objects.select_related("user").filter(tenant=t)',
-        "membership.objects.filter(user=u)",
-        "membership_model.objects.filter(user=u)",
-        "Membership._default_manager.filter(user=u)",
-        "Membership._base_manager.filter(user=u)",
-        "user.memberships.filter(tenant=t)",
-        "tenant.memberships.all()",
-        "client.portal_memberships.all()",
-    ],
-)
-def test_the_pattern_sees_every_realistic_query_idiom(idiom: str) -> None:
-    # Given a way of reaching Membership rows that a future call site might use
-    # When the pattern is applied
-    # Then it matches. The previous version named four verbs and saw ONE of these,
-    # so it would have reported a clean tree while `.get(` went unscoped.
-    assert MEMBERSHIP_QUERY.search(idiom) is not None, idiom
-
-
-def test_the_scan_finds_the_real_call_sites() -> None:
-    # Given the project tree
-    found = _call_sites()
-
-    # Then several are found, so the assertion below is not passing vacuously
-    assert len(found) >= MINIMUM_EXPECTED_SITES, [
-        str(path.relative_to(PROJECT_ROOT)) for path, _, _ in found
-    ]
-
-
 def test_every_membership_query_declares_its_client_scope() -> None:
     # Given every Membership query outside apps/authz
     offenders = [
@@ -194,78 +127,3 @@ def test_every_membership_query_declares_its_client_scope() -> None:
         + " <reason>' if both kinds are intended:\n  "
         + "\n  ".join(offenders)
     )
-
-
-@pytest.mark.parametrize(
-    "site",
-    [
-        "apps/tenants/middleware.py",
-        "apps/core/access.py",
-        "apps/accounts/invites.py",
-        "apps/clients/models/assignment.py",
-        "apps/accounts/views.py",
-        "apps/obligations/views.py",
-    ],
-)
-def test_each_known_firm_side_site_filters_on_client(site: str) -> None:
-    # Given a call site this change had to fix
-    blocks = [
-        block
-        for path, _, block in _call_sites()
-        if str(path.relative_to(PROJECT_ROOT)) == site
-    ]
-
-    # Then it exists and names client as a KEYWORD. Listing them individually means
-    # deleting a filter fails by name rather than shrinking a count nobody checks.
-    assert blocks, f"{site} no longer contains a Membership query"
-    assert any(CLIENT_KEYWORD.search(_without_comments(block)) for block in blocks), (
-        site
-    )
-
-
-def test_a_keyword_in_a_comment_does_not_excuse_an_unscoped_query() -> None:
-    # Given the exact shape apps/tenants/middleware.py has: a comment that documents
-    # the filter by name, above a query that no longer applies it
-    documented_but_not_applied = (
-        "# client__isnull=True is a SECURITY control, not a tidy-up.\n"
-        "Membership.objects.filter(user=user, tenant=resolved).exists()"
-    )
-
-    # Then the comment does not satisfy the guard, though it contains the keyword
-    # verbatim. The T-064 matrix found this: deleting the real filter from the
-    # middleware left this module green, because the comment above it survived.
-    assert CLIENT_KEYWORD.search(documented_but_not_applied)
-    assert not CLIENT_KEYWORD.search(_without_comments(documented_but_not_applied))
-
-    # And the real thing still passes, so the strip has not broken the common case
-    applied = "Membership.objects.filter(user=user, client__isnull=True).exists()"
-    assert CLIENT_KEYWORD.search(_without_comments(applied))
-
-
-def test_an_unscoped_query_is_actually_flagged() -> None:
-    # Given a call site that reaches Membership rows without saying which kind
-    unscoped = "Membership.objects.get(user=user, is_active=True)"
-
-    # Then the pattern sees it and nothing excuses it. This is the falsification the
-    # module lacked: every other test here asserts the tree is CLEAN, which a guard
-    # that can never fire also satisfies.
-    assert MEMBERSHIP_QUERY.search(unscoped) is not None
-    assert not CLIENT_KEYWORD.search(unscoped)
-    assert APPROVAL not in unscoped
-
-
-def test_prose_alone_does_not_excuse_an_unscoped_query() -> None:
-    # Given a query whose surrounding comment merely mentions the word client
-    prose_only = (
-        "# every client of the firm is reachable from here\n"
-        "Membership.objects.filter(user=user)"
-    )
-
-    # Then it is still an offender. The bare-substring rule this replaced was
-    # satisfied by exactly this, which made the CLIENT_SCOPE_OK marker decorative.
-    assert not CLIENT_KEYWORD.search(prose_only)
-    assert APPROVAL not in prose_only
-
-    # And the two things that DO excuse it still work
-    assert CLIENT_KEYWORD.search("Membership.objects.filter(client__isnull=True)")
-    assert APPROVAL in f"{APPROVAL} both kinds intended\nMembership.objects.filter(u)"

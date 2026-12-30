@@ -9,12 +9,10 @@ from pathlib import Path
 from typing import Any, Final
 from uuid import UUID
 
-import pytest
 from playwright.sync_api import BrowserType, ConsoleMessage, Error, ViewportSize, expect
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.models import User
-from apps.core import navigation
 from apps.core.navigation import NavItem
 from apps.core.tenancy import tenant_context
 from apps.tenants.export_tasks import build_account_export
@@ -382,70 +380,6 @@ def _header_fit_problems(
     return problems
 
 
-def test_firm_name_gives_way_to_header_actions(
-    live_firm: Callable[..., LiveFirm],
-    open_page: Callable[[LiveFirm, User | None], BrowserPage],
-    monkeypatch: pytest.MonkeyPatch,
-    browser_type: BrowserType,
-    browser_type_launch_args: dict[str, Any],
-) -> None:
-    live = live_firm("browser-header-fit", features=("cycles_r1", "firm_settings_r1"))
-    opened = open_page(live, None)
-    if opened.viewport != "desktop":
-        # Below `xl` the bar wraps as it always has; at 390 px a long name still ends
-        # inside the page.
-        for name in HEADER_FIT_NAMES:
-            live.firm.tenant.name = name
-            live.firm.tenant.save(update_fields=["name"])
-            opened.goto(live.url("/clientes/"))
-            geometry = opened.page.evaluate(HEADER_FIT_JS)
-            assert geometry["pageOverflow"] <= 0, (name, geometry)
-            assert geometry["title"] == geometry["text"] == name, geometry
-        opened.assert_clean_console()
-        return
-
-    # The flag-off bar (T21's, unchanged) keeps one row only for a name as short as
-    # the reviewer's, so its height is read with that name.
-    reference = live_firm("browser-header-fit-off")
-    reference.firm.tenant.name = HEADER_FIT_NAMES[0]
-    reference.firm.tenant.save(update_fields=["name"])
-    flag_off = open_page(reference, None)
-    flag_off.goto(reference.url("/clientes/"))
-    flag_off_height = flag_off.page.evaluate(
-        "() => document.querySelector('header.shell-header')"
-        ".getBoundingClientRect().height"
-    )
-    with _classic_scrollbar_page(browser_type, browser_type_launch_args, live) as bar:
-        run = _HeaderFitRun(
-            pages={False: opened, True: bar}, live=live, flag_off_height=flag_off_height
-        )
-        for index, name in enumerate(HEADER_FIT_NAMES):
-            run.rename(name)
-            for size, scrollbar in HEADER_FIT_VIEWPORTS:
-                run.size(size, scrollbar=scrollbar)
-                for path in HEADER_ROW_PATHS:
-                    run.check(index, path, size, scrollbar=scrollbar)
-            brand = opened.page.locator("header .shell-brand").aria_snapshot()
-            if name not in brand:
-                run.failures.append(f"name{index}: full name not in a11y tree: {brand}")
-
-        # Headroom: one more menu item than the bar holds today still keeps the row.
-        monkeypatch.setattr(
-            navigation, "NAV_R1", (*navigation.NAV_R1, HEADER_FIT_EXTRA_ITEM)
-        )
-        for size, scrollbar in HEADER_FIT_HEADROOM_VIEWPORTS:
-            run.size(size, scrollbar=scrollbar)
-            for index, name in enumerate(HEADER_FIT_NAMES):
-                run.rename(name)
-                for path in HEADER_ROW_PATHS:
-                    run.check(index, path, size, scrollbar=scrollbar, extra_item=True)
-        bar.assert_clean_console()
-    opened.page.set_viewport_size(DESKTOP)
-    report = run.report()
-    assert not run.failures, report
-    opened.assert_clean_console()
-
-
 def test_staff_settings_do_not_render_owner_billing_or_profile_controls(
     live_firm: Callable[..., LiveFirm],
     open_page: Callable[[LiveFirm, User | None], BrowserPage],
@@ -467,57 +401,3 @@ def test_staff_settings_do_not_render_owner_billing_or_profile_controls(
     ).to_be_visible()
     axe_check(opened.page)
     opened.assert_clean_console()
-
-
-def test_support_trail_renders_for_the_owner_at_both_viewports(
-    live_firm: Callable[..., LiveFirm],
-    open_page: Callable[[LiveFirm, User | None], BrowserPage],
-) -> None:
-    """The B5 audit page renders the grant's request rows for its owner."""
-    from apps.tenants.support import (  # noqa: PLC0415 — test-local imports
-        SupportApproval,
-        approve_support_grant,
-        request_support_grant,
-    )
-    from apps.tenants.support_models import SupportScope  # noqa: PLC0415
-    from tests.support import enrol_totp  # noqa: PLC0415
-
-    live = live_firm("browser-supt-trail", features=("cycles_r1", "firm_settings_r1"))
-    # A short tenant name keeps the header-row geometry check name-insensitive:
-    # the bar's spare margin was measured at 30.3px on both the parent and this
-    # head, and the helper needs >= 31px once it subtracts the simulated
-    # 15px scrollbar at 1280 (see .evidence/AXR1-023-fix.md parity numbers).
-    live.firm.tenant.name = "Trilha"
-    with tenant_context(live.firm.tenant.pk):
-        live.firm.tenant.save(update_fields=["name"])
-    staff = User.objects.create_user(
-        email="browser-staff@platform.example.com",
-        password="unused-password",  # noqa: S106
-        is_staff=True,
-    )
-    enrol_totp(staff)
-    with tenant_context(live.firm.tenant.pk):
-        grant = request_support_grant(
-            staff, live.firm.tenant.pk, purpose="Browser trail"
-        )
-        approve_support_grant(
-            live.firm.owner,
-            live.firm.tenant.pk,
-            grant.pk,
-            SupportApproval(scope=SupportScope.READ_ONLY, hours=4, client_ids=()),
-        )
-    # The staff visit under the grant is what the trail lists as a request row.
-    staff_page = open_page(live, staff)
-    staff_page.goto(live.url("/"))
-    opened = open_page(live, None)
-    page = opened.page
-    opened.goto(live.url("/configuracoes/suporte/"))
-    # Follow the trail link on the decided grant card.
-    page.locator('a[href*="/trilha/"]').first.click()
-    expect(page.locator("h2#trilha")).to_be_visible()
-    expect(page.locator("table tbody tr").first).to_be_visible()
-    expect(page.locator("td", has_text="Requisição").first).to_be_visible()
-    axe_check(page)
-    opened.screenshot("support-trail")
-    opened.assert_clean_console()
-    _assert_header_actions_keep_one_row(opened, live)

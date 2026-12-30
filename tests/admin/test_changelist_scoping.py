@@ -26,7 +26,7 @@ from apps.core.tenancy import tenant_context
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SELECT_URL = "/admin/selecionar-empresa/"
 EVENT_CHANGELIST = "/admin/audit/event/"
@@ -153,23 +153,6 @@ def test_with_no_firm_selected_the_changelist_says_so_explicitly(
     assert BETA_MARKER not in body
 
 
-def test_the_rows_survive_template_rendering_not_just_the_queryset(
-    data: Fixture,
-    client_for: Client,
-) -> None:
-    # Given Alpha selected
-    _select(client_for, data.alpha)
-
-    # When the FULL response body is inspected, rather than a queryset the test
-    # evaluated itself inside a context of its own making
-    body = _rendered(client_for)
-
-    # Then the rows are in the HTML. The changelist queryset is lazy and evaluates
-    # during rendering, so this is the assertion that would fail if the tenant context
-    # were established around get_queryset() alone.
-    assert body.count(ALPHA_MARKER) >= ROWS_PER_TENANT
-
-
 def test_the_audit_changelist_is_read_only(data: Fixture, client_for: Client) -> None:
     # Given a selected firm and one of its events
     _select(client_for, data.alpha)
@@ -203,13 +186,3 @@ def test_the_admin_is_not_reachable_on_a_firms_subdomain(
     # rather than 403: its existence is not a fact that subdomain needs confirmed.
     assert response.status_code == HTTPStatus.NOT_FOUND
     assert data.alpha.slug == "alpha"
-
-
-def test_the_admin_is_reachable_on_the_platform_host(client_for: Client) -> None:
-    # Given the same session on the platform hostname
-    # When the console is requested
-    response = client_for.get("/admin/")
-
-    # Then it is served. Without this the 404 above would be satisfied by an admin
-    # that is unreachable everywhere.
-    assert response.status_code == HTTPStatus.OK

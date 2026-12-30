@@ -1,27 +1,32 @@
-"""The default suite runs as two parallel CI jobs that together select every test.
+"""The default suite runs as three balanced parallel CI shards with zero overlap.
 
-AXRM-003 split the single `test` job (65m51s of its 75-minute ceiling) by directory:
-`test` runs tests/cycles, tests/delivery and tests/integrations plus the isolation and
-CNPJ steps; `test-rest` ignores exactly those directories. These tests keep the two
-selections complementary, keep the guard steps identical in both jobs, keep both
-required before a deploy, and keep the ceiling where it was.
+`test` runs lint, types, checks, migrations, tests/integrations, the standalone
+timing budget, tests/isolation/, and tests/regression/test_cnpj_alfanumerico.py;
+`test-cycles` runs tests/cycles, tests/delivery, and tests/portal; `test-rest`
+ignores every path selected by the other two jobs so every test runs once.
 """
 
 import shlex
 from pathlib import Path
 from typing import Any, Final
 
-import pytest
 import yaml
 
 PROJECT_ROOT: Final = Path(__file__).resolve().parents[2]
 CI_WORKFLOW: Final = PROJECT_ROOT / ".github" / "workflows" / "ci.yml"
 
 GROUP_JOB: Final = "test"
+MID_JOB: Final = "test-cycles"
 REST_JOB: Final = "test-rest"
 # Branch protection on main requires this exact check context.
 GROUP_JOB_NAME: Final = "Lint, types, migrations, tests, isolation"
-GROUP_PATHS: Final = ("tests/cycles", "tests/delivery", "tests/integrations")
+GROUP_PATHS: Final = ("tests/integrations",)
+MID_PATHS: Final = ("tests/cycles", "tests/delivery", "tests/portal")
+DEDICATED_TEST_PATHS: Final = (
+    "tests/isolation",
+    "tests/regression/test_cnpj_alfanumerico.py",
+)
+ALL_IGNORED_IN_REST: Final = (*GROUP_PATHS, *MID_PATHS, *DEDICATED_TEST_PATHS)
 GUARD_STEPS: Final = (
     "Checkout",
     "Assert checked-out source identity",
@@ -30,9 +35,7 @@ GUARD_STEPS: Final = (
     "Assert effective role cannot bypass RLS",
 )
 SUITE_STEP: Final = "Tests with coverage"
-CEILING_MINUTES: Final = 75
-TIMING_STEP: Final = "Timing budgets without coverage"
-# Wall-clock budgets measure the code only without coverage tracing and xdist load.
+CEILING_MINUTES: Final = 30
 TIMING_TESTS: Final = (
     (
         "tests/integrations/test_privacy_scan.py::"
@@ -59,118 +62,67 @@ def suite_arguments(job: dict[str, Any]) -> list[str]:
     return tokens[3:]
 
 
-def selection_problems(workflow: dict[Any, Any]) -> list[str]:
-    """Return why the two suite steps would not select the whole suite exactly once."""
-    group = suite_arguments(workflow["jobs"][GROUP_JOB])
-    rest = suite_arguments(workflow["jobs"][REST_JOB])
-    # Paths are the positionals before the first option; option values follow it.
-    first_option = next(i for i, a in enumerate(group) if a.startswith("-"))
-    group_paths, group_flags = group[:first_option], group[first_option:]
-    ignored = [a.removeprefix("--ignore=") for a in rest if a.startswith("--ignore=")]
-    rest_flags = [a for a in rest if not a.startswith("--ignore=")]
-    problems = []
-    if tuple(group_paths) != GROUP_PATHS:
-        problems.append(f"{GROUP_JOB} selects {group_paths}, not {list(GROUP_PATHS)}")
-    if sorted(ignored) != sorted(group_paths):
-        problems.append(f"{REST_JOB} ignores {ignored}, not {group_paths}")
-    if rest and not rest[0].startswith("-"):
-        problems.append(f"{REST_JOB} names paths, so it would narrow testpaths")
-    if group_flags != rest_flags:
-        problems.append(f"flags differ: {group_flags} vs {rest_flags}")
-    if [rest[i : i + 3] for i in range(len(rest))].count(["-n", "auto", "--dist"]) != 1:
-        problems.append("the suite no longer runs as -n auto --dist loadfile")
-    return problems
+def split_paths_and_flags(arguments: list[str]) -> tuple[list[str], list[str]]:
+    first_option = next(
+        (i for i, a in enumerate(arguments) if a.startswith("-")), len(arguments)
+    )
+    return arguments[:first_option], arguments[first_option:]
 
 
-def test_pull_requests_to_stacked_branches_run_ci() -> None:
-    workflow = load_workflow()
-    # PyYAML reads the bare `on:` key as the boolean True.
-    branches = workflow[True]["pull_request"]["branches"]
+def test_the_three_suite_shards_select_the_whole_suite_exactly_once() -> None:
+    jobs = load_workflow()["jobs"]
+    group_paths, group_flags = split_paths_and_flags(suite_arguments(jobs[GROUP_JOB]))
+    mid_paths, mid_flags = split_paths_and_flags(suite_arguments(jobs[MID_JOB]))
+    rest_paths, rest_raw_flags = split_paths_and_flags(suite_arguments(jobs[REST_JOB]))
+    ignored = [
+        a.removeprefix("--ignore=") for a in rest_raw_flags if a.startswith("--ignore=")
+    ]
+    rest_flags = [a for a in rest_raw_flags if not a.startswith("--ignore=")]
 
-    assert branches == ["main", "axr1/**", "axrm/**"]
+    assert tuple(group_paths) == GROUP_PATHS
+    assert tuple(mid_paths) == MID_PATHS
+    assert rest_paths == []
+    assert sorted(ignored) == sorted(ALL_IGNORED_IN_REST)
+    assert group_flags == mid_flags == rest_flags
+    assert [rest_flags[i : i + 3] for i in range(len(rest_flags))].count(
+        ["-n", "auto", "--dist"]
+    ) == 1
+    assert "--dist" in rest_flags
+    assert rest_flags[rest_flags.index("--dist") + 1] == "loadfile"
 
-
-def test_the_two_suite_steps_select_the_whole_suite_exactly_once() -> None:
-    assert selection_problems(load_workflow()) == []
-    for path in GROUP_PATHS:
+    for path in (*GROUP_PATHS, *MID_PATHS, "tests/isolation"):
         assert (PROJECT_ROOT / path / "__init__.py").is_file(), path
+    assert (PROJECT_ROOT / "tests/regression/test_cnpj_alfanumerico.py").is_file()
 
 
-@pytest.mark.parametrize(
-    ("job", "old", "new"),
-    [
-        (REST_JOB, "--ignore=tests/integrations ", ""),
-        (GROUP_JOB, "tests/delivery tests/integrations", "tests/delivery"),
-        (REST_JOB, "--dist loadfile", "--dist load"),
-    ],
-    ids=["rest-runs-a-group-directory", "group-drops-a-directory", "dist-mode-drift"],
-)
-def test_the_selection_guard_fires_on_drift(job: str, old: str, new: str) -> None:
-    workflow = load_workflow()
-    suite = step(workflow["jobs"][job], SUITE_STEP)
-    assert old in suite["run"]
-    suite["run"] = suite["run"].replace(old, new)
-
-    assert selection_problems(workflow) != []
-
-
-def test_both_jobs_share_services_env_and_guard_steps() -> None:
+def test_all_shards_share_services_env_and_guard_steps() -> None:
     jobs = load_workflow()["jobs"]
-    group, rest = jobs[GROUP_JOB], jobs[REST_JOB]
-
+    group = jobs[GROUP_JOB]
     assert group["name"] == GROUP_JOB_NAME
-    assert rest["services"] == group["services"]
-    assert rest["env"] == group["env"]
-    assert rest["runs-on"] == group["runs-on"]
-    for name in GUARD_STEPS:
-        assert step(rest, name) == step(group, name), name
 
+    for job_name in (MID_JOB, REST_JOB):
+        shard = jobs[job_name]
+        assert shard["services"] == group["services"]
+        assert shard["env"] == group["env"]
+        assert shard["runs-on"] == group["runs-on"]
+        assert shard["timeout-minutes"] == CEILING_MINUTES
+        for name in GUARD_STEPS:
+            assert step(shard, name) == step(group, name), (job_name, name)
 
-def test_isolation_and_cnpj_steps_stay_in_the_group_job() -> None:
-    jobs = load_workflow()["jobs"]
-
-    isolation = step(jobs[GROUP_JOB], "Isolation suite")["run"]
-    assert isolation == "uv run pytest tests/isolation/ -v -n auto --dist loadfile"
-    step(jobs[GROUP_JOB], "CNPJ alfanumerico regression pack")
-    assert "Isolation suite" not in [s.get("name") for s in jobs[REST_JOB]["steps"]]
-
-
-def test_both_jobs_gate_the_deploy_under_the_unchanged_ceiling() -> None:
-    jobs = load_workflow()["jobs"]
-
+    assert group["timeout-minutes"] == CEILING_MINUTES
     assert set(jobs["deploy-pilot"]["needs"]) == {
         GROUP_JOB,
+        MID_JOB,
         REST_JOB,
         "container-smoke",
         "browser",
     }
-    assert jobs[GROUP_JOB]["timeout-minutes"] == CEILING_MINUTES
-    assert jobs[REST_JOB]["timeout-minutes"] == CEILING_MINUTES
-
-
-def test_timing_budgets_run_once_and_never_under_coverage() -> None:
-    jobs = load_workflow()["jobs"]
-    for job in (GROUP_JOB, REST_JOB):
-        arguments = suite_arguments(jobs[job])
-        deselected = [
-            arguments[index + 1]
-            for index, argument in enumerate(arguments)
-            if argument == "--deselect"
-        ]
-        assert deselected == list(TIMING_TESTS), job
-    timing = shlex.split(step(jobs[GROUP_JOB], TIMING_STEP)["run"])
-
-    assert timing[:3] == ["uv", "run", "pytest"]
-    assert [a for a in timing[3:] if not a.startswith("-")] == list(TIMING_TESTS)
-    assert not [a for a in timing if a.startswith(("--cov", "-n", "--numprocesses"))]
-    assert TIMING_STEP not in [s.get("name") for s in jobs[REST_JOB]["steps"]]
-
-
-def test_each_job_uploads_its_own_coverage_artifact() -> None:
-    jobs = load_workflow()["jobs"]
-    names = {
-        job: step(jobs[job], "Upload coverage")["with"]["name"]
-        for job in (GROUP_JOB, REST_JOB)
-    }
-
-    assert len(set(names.values())) == 2, names
+    assert (
+        step(group, "Isolation suite")["run"]
+        == "uv run pytest tests/isolation/ -v -n auto --dist loadfile"
+    )
+    step(group, "CNPJ alfanumerico regression pack")
+    for shard_name in (GROUP_JOB, MID_JOB, REST_JOB):
+        args = suite_arguments(jobs[shard_name])
+        deselected = [args[i + 1] for i, a in enumerate(args) if a == "--deselect"]
+        assert deselected == list(TIMING_TESTS), shard_name

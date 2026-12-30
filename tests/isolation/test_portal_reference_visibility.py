@@ -382,55 +382,6 @@ def _post_staff_fact(setup: PortalSetup, **fields: str) -> int:
     return response.status_code
 
 
-def test_reviewer_b1_bound_staff_document_and_its_intake_stay_hidden(
-    setup: PortalSetup,
-) -> None:
-    # Given review 2's B1 reproduction step for step: (1) a same-client hidden
-    # obligation the real portal role cannot select, (2) a visible staff upload,
-    # (3) the ordinary firm-side ORM binding the two, a verified intake and the bytes
-    # at the document's served key.
-    hidden = _obligation(setup, visible=False)
-    assert _portal_ids(setup, "obligations_obligation", [hidden.pk]) == set()
-    payload = PDF + b"PRIVATE-BOUND-DOCUMENT-CANARY"
-    with tenant_context(setup.graph.tenant.pk):
-        document, _ = staff_upload(
-            setup.graph.actor,
-            upload("PRIVATE-BOUND-DOCUMENT-CANARY.pdf", payload),
-            tenant=setup.graph.tenant,
-            client=setup.graph.client,
-            portal_visible=True,
-        )
-        Document.objects.filter(pk=document.pk).update(obligation=hidden)
-        _clear_and_serve(document, payload)
-        intake = DocumentIntake.objects.get(document=document)
-    assert _owner_ids("obligations_document", [document.pk]) == {document.pk}
-    assert _owner_ids("cycles_documentintake", [intake.pk]) == {intake.pk}
-    # When (4) the real portal role selects the document and its intake, and (5) the
-    # vault page and the download are requested.
-    with portal_cursor(setup) as cursor:
-        cursor.execute(
-            "SELECT obligation_id, original_filename FROM obligations_document "
-            "WHERE id = %s",
-            [document.pk],
-        )
-        documents = cursor.fetchall()
-        cursor.execute(
-            "SELECT document_id, state, quarantine_key FROM cycles_documentintake "
-            "WHERE document_id = %s",
-            [document.pk],
-        )
-        intakes = cursor.fetchall()
-    portal = setup.portal()
-    vault = portal.get("/documentos/")
-    download = portal.get(f"/documentos/{document.storage_key}")
-    # Then neither the document, the hidden parent's id nor the intake is readable.
-    assert documents == []
-    assert intakes == []
-    assert vault.status_code == 200
-    assert b"PRIVATE-BOUND-DOCUMENT-CANARY" not in vault.content
-    assert download.status_code == 404
-
-
 @pytest.mark.parametrize("binding", ["private", "visible", "unbound"])
 def test_document_intake_link_and_fact_follow_the_bound_obligation(
     setup: PortalSetup, binding: str

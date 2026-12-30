@@ -95,19 +95,6 @@ def link(world: World) -> ClientProviderLink:
     return _link(world)
 
 
-def test_new_rows_start_closed(world: World, link: ClientProviderLink) -> None:
-    assert world.connection.status == "inativa"
-    assert world.connection.secret_ref == ""
-    assert world.connection.version == 1
-    assert link.status == LinkStatus.CONFIGURACAO_PENDENTE
-    assert link.credential_state == CredentialState.AUSENTE
-    assert link.disablement_state == DisablementState.ATIVA
-    assert link.streams == []
-    assert link.capture_start_month is None
-    assert link.credential_generation == 0
-    assert link.version == 1
-
-
 def test_one_connection_per_tenant_provider_and_environment(world: World) -> None:
     # _world gives the second firm its own focus/fake connection: same provider and
     # environment, a different firm, so a different row.

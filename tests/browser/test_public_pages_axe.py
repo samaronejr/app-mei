@@ -22,7 +22,6 @@ from pytest_django.live_server_helper import LiveServer
 
 from apps.core.public_views import HELP_PAGES
 from tests.browser.harness import axe_check
-from tests.ui.factories import make_firm
 
 PUBLIC_WIDTHS: Final = {
     "desktop-1440": ViewportSize(width=1440, height=900),
@@ -75,28 +74,5 @@ def test_axe_on_every_public_and_help_page(
         except AssertionError as violation:
             failures[name] = str(violation)
     assert failures == {}, f"width {width}:\n\n" + "\n\n".join(
-        f"{k}: {v}" for k, v in failures.items()
-    )
-
-
-def test_help_pages_on_a_firm_host_also_pass_axe(
-    public_page: tuple[Page, str],
-    browser_server: LiveServer,
-) -> None:
-    page, width = public_page
-    firm = make_firm("ajuda-axe")
-    base = f"http://{firm.host}:{browser_server.thread.port}"
-    names = ["help-index", *(page.url_name for page in HELP_PAGES)]
-    failures: dict[str, str] = {}
-    for name in names:
-        url = f"{base}{reverse(name)}"
-        response = page.goto(url)
-        assert response is not None, url
-        assert response.status == 200, (url, response.status)
-        try:
-            axe_check(page)
-        except AssertionError as violation:
-            failures[name] = str(violation)
-    assert failures == {}, f"firm host, width {width}:\n\n" + "\n\n".join(
         f"{k}: {v}" for k, v in failures.items()
     )

@@ -18,7 +18,7 @@ from apps.cycles.services import playbooks
 from tests.ui.factories import Firm, make_firm
 from tests.ui.test_unsaved_guard_forms import _guarded
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture

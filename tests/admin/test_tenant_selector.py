@@ -32,7 +32,7 @@ from apps.tenants.support import (
 )
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SELECT_URL = "/admin/selecionar-empresa/"
 EVENT_CHANGELIST = "/admin/audit/event/"

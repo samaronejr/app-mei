@@ -16,7 +16,7 @@ from apps.tenants.models import Membership, TenantRole
 from tests.integrations.test_authority import authority_api
 from tests.ui.factories import Firm, add_member, assign, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 CAPABILITY = "fiscal.authority.manage"
 PDF = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
 

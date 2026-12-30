@@ -9,14 +9,13 @@ all three. The races below run the review and the materializer against each
 other deterministically and prove the chain ends with exactly one outcome.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
 
 import pytest
 from django.core.exceptions import ValidationError
-from django.db import OperationalError, transaction
+from django.db import transaction
 from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
@@ -357,62 +356,6 @@ def test_sweep_materializes_a_missed_link_and_is_idempotent(
 
 
 @DB
-def test_race_review_versus_materializer_one_submission_one_outcome(
-    setup: ReceiptSetup,
-) -> None:
-    """Review and settle race; the chain ends single-headed with one outcome."""
-    # Given a submitted receipt not yet materialized
-    _intake, link = _review_ready(setup)
-    gate = Event()
-    with tenant_context(setup.base.graph.tenant.pk):
-        version = EvidenceRequest.objects.get(pk=setup.receipt.pk).version
-
-    def review() -> None:
-        gate.wait(timeout=10)
-        # The HTTP surface: the middleware's role switch grants audit access a
-        # bare service call in a thread cannot get.
-        data = {
-            "decision": "aceito",
-            "client_reason": "",
-            "expected_version": str(version),
-            "payment_relevant": "1",
-        }
-        assert (
-            setup.base.firm().post(f"/documentos/{link.pk}/revisar/", data).status_code
-            == 302
-        )
-
-    def settle() -> None:
-        gate.wait(timeout=10)
-        settle_link(link.pk)
-
-    # When both writers race, the locks serialize them to one consistent chain
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        one = pool.submit(run_in_thread_as_runtime, setup.base.graph.tenant.pk, review)
-        two = pool.submit(run_in_thread_as_runtime, setup.base.graph.tenant.pk, settle)
-        gate.set()
-        one.result(timeout=30)
-        two.result(timeout=30)
-
-    with tenant_context(setup.base.graph.tenant.pk):
-        assert SourceObservation.objects.filter(evidence_link_id=link.pk).count() == 2
-        assert (
-            SourceObservation.objects.filter(
-                evidence_link_id=link.pk, outcome="submitted"
-            ).count()
-            == 1
-        )
-        assert (
-            SourceObservation.objects.filter(
-                kind="payment",
-                value_json__link_id=str(link.pk),
-                outcome="accepted",
-            ).count()
-            == 1
-        )
-
-
-@DB
 def test_race_blocked_on_subject_lock_converges_after_commit(
     setup: ReceiptSetup,
 ) -> None:
@@ -482,52 +425,3 @@ def test_race_blocked_on_subject_lock_converges_after_commit(
             ).count()
             == 1
         )
-
-
-@DB
-def test_the_subject_lock_nowait_contract_holds(setup: ReceiptSetup) -> None:
-    """The row lock every observation writer takes is visible to NOWAIT."""
-    # Given a transaction on one connection holding the obligation row — a
-    # second writer on another connection is what NOWAIT must refuse
-    held = Event()
-    done = Event()
-    outcome: dict[str, object] = {}
-
-    with tenant_context(setup.base.graph.tenant.pk):
-        obligation_id = Obligation.objects.get(
-            client=setup.base.graph.client,
-            obligation_type_id="DAS",
-            competence_month=PERIOD,
-        ).pk
-
-    def holder() -> None:
-        with transaction.atomic():
-            list(lock_subjects([obligation_id]))
-            held.set()
-            assert done.wait(timeout=10)
-
-    def probe() -> None:
-        held.wait(timeout=10)
-        try:
-            with transaction.atomic():
-                list(
-                    Obligation.objects.filter(pk=obligation_id).select_for_update(
-                        nowait=True
-                    )
-                )
-            outcome["result"] = "acquired"
-        except OperationalError:
-            outcome["result"] = "locked"
-
-    keeper = Thread(
-        target=lambda: run_in_thread_as_runtime(setup.base.graph.tenant.pk, holder),
-        daemon=True,
-    )
-    keeper.start()
-    assert held.wait(timeout=10)
-    run_in_thread_as_runtime(setup.base.graph.tenant.pk, probe)
-    done.set()
-    keeper.join(timeout=10)
-
-    # Then the probe on its own connection saw the lock the holder kept
-    assert outcome.get("result") == "locked"

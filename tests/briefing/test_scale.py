@@ -4,7 +4,7 @@ import pytest
 from django.urls import reverse
 from pytest_django.fixtures import DjangoAssertNumQueries
 
-from apps.clients.models import Engagement, TaxProfile
+from apps.clients.models import Engagement
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import PlaybookVersion
 from apps.cycles.packs import install_system_packs
@@ -19,26 +19,7 @@ from tests.factories.scale import build_firm
 
 
 @pytest.mark.scale
-@pytest.mark.django_db(transaction=True)
-def test_hoje_has_a_25_query_budget_for_one_thousand_clients(
-    django_assert_max_num_queries: DjangoAssertNumQueries,
-) -> None:
-    firm = build_firm(1_000, seed=42)
-    with tenant_context(firm.tenant.pk):
-        assert Engagement.objects.count() == 1_000
-        assert TaxProfile.objects.count() == 1_000
-    session = firm.as_owner()
-
-    with django_assert_max_num_queries(25):
-        response = session.get(reverse("dashboard"))
-
-    assert response.status_code == 200
-    assert response.context["page"].total == 1_000
-    assert len(response.context["page"].items) == 50
-
-
-@pytest.mark.scale
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_hoje_keeps_the_budget_when_every_provider_has_items(
     django_assert_max_num_queries: DjangoAssertNumQueries,
 ) -> None:

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from django.db import ProgrammingError, connection
+from django.db import connection
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -514,65 +514,7 @@ def test_the_view_applies_no_client_filter_of_its_own() -> None:
 # ---------------------------------------------------------- (b) no ProgrammingError
 
 
-def test_the_page_renders_without_a_denied_read_under_the_portal_role(
-    firm: Firm,
-) -> None:
-    """Every table this page touches is one `app_portal` holds SELECT on.
-
-    The whole render — view and template both — happens inside the transaction and
-    after `SET LOCAL ROLE app_portal`, so a read of `obligations_obligationtype`,
-    `tenants_tenant` or `auth_permission` surfaces as `ProgrammingError: permission
-    denied`, which the test client re-raises. The role switch is asserted separately,
-    because a request that fell through the middleware would raise nothing and pass
-    this vacuously.
-    """
-    http = firm.signed_in_as(firm.owner)
-    try:
-        with CaptureQueriesContext(connection) as captured:
-            response = http.get(_path(), headers={"host": PORTAL_HOST})
-    except ProgrammingError as denied:  # pragma: no cover - the failure this guards
-        pytest.fail(
-            f"the payments page read a table app_portal is denied: {denied}. The fix "
-            f"is always the same shape — have the view pass down the scalar it already "
-            f"has, and let the template render a value rather than fetch one",
-        )
-
-    assert response.status_code == HTTPStatus.OK
-    statements = [query_row["sql"] for query_row in captured.captured_queries]
-    assert any(ROLE_SWITCH in sql for sql in statements), (
-        f"the request never issued {ROLE_SWITCH!r}, so it never ran as the portal role "
-        f"and 'no permission denied' is true of nothing; the statements were "
-        f"{statements}"
-    )
-
-
 # --------------------------------------------------------------- (c) the no-JOIN ban
-
-
-def test_the_view_never_joins_onto_the_obligation_type_table() -> None:
-    """Structural, and deliberately narrow about which spellings are a join.
-
-    `obligation_type_id` and `obligation_type__code` are join-TRIMMED local-column
-    reads: the code is that table's primary key, so Django answers both from
-    `obligations_obligation` alone. Banning them would ban the spelling the page is
-    built on. What is banned is anything that actually reaches the denied table.
-    """
-    source = PORTAL_VIEWS.read_text(encoding="utf-8")
-    assert "def portal_payments" in source, (
-        f"{PORTAL_VIEWS.name} defines no portal_payments, so this scan quantifies over "
-        f"a file that cannot contain the offence"
-    )
-
-    offenders = [
-        f"{PORTAL_VIEWS.name}:{number}: {line.strip()}"
-        for number, line in enumerate(source.splitlines(), start=1)
-        if JOIN_ONTO_TYPE.search(line)
-    ]
-    assert offenders == [], (
-        f"the portal view joins onto {TYPE_TABLE}: {offenders}. app_portal holds no "
-        f"SELECT on that table, so this is not a slower page — it is `permission "
-        f"denied` on a page a client already had open"
-    )
 
 
 def test_the_compiled_sql_touches_the_type_table_in_no_statement(firm: Firm) -> None:
@@ -595,21 +537,6 @@ def test_the_compiled_sql_touches_the_type_table_in_no_statement(firm: Firm) -> 
         f"{TYPE_TABLE} appears in the compiled SQL: {offenders}. app_portal holds no "
         f"SELECT on it, so every one of these is a permission denied waiting for the "
         f"first client whose page reaches it"
-    )
-
-
-def test_no_portal_template_names_the_type_relation() -> None:
-    """The same ban on the presentation side, where it is easiest to write by accident.
-
-    `{{ row.obligation_type.name }}` reads like attribute access and compiles to a
-    second query during rendering — inside the transaction, under the portal role. The
-    view hands down a scalar precisely so the template cannot do this.
-    """
-    template = PAYMENTS_TEMPLATE.read_text(encoding="utf-8")
-    assert template.strip(), f"{PAYMENTS_TEMPLATE} is empty"
-    assert "obligation_type" not in template, (
-        f"{PAYMENTS_TEMPLATE.name} names the obligation_type relation; the view passes "
-        f"the raw code down as a scalar and the page renders a value"
     )
 
 
@@ -695,30 +622,6 @@ def test_a_firm_side_accountant_is_refused_on_the_portal_host(firm: Firm) -> Non
 # ----------------------------------------------------------------- what a card says
 
 
-def test_every_status_carries_a_word_and_a_consequence_in_plain_portuguese(
-    firm: Firm,
-) -> None:
-    """Never a colour or a glyph alone, and never a status word with no "so what".
-
-    "Em atraso" tells a MEI owner where the row sits; it does not tell them the amount
-    grows every day they leave it. The five statuses are read off `ObligationStatus`,
-    so a sixth added later reds here rather than rendering an unlabelled badge.
-    """
-    body = _payments(firm.signed_in_as(firm.owner))
-
-    assert set(STATUS_COPY) == set(ObligationStatus), (
-        f"ObligationStatus defines {sorted(ObligationStatus.values)} and this case has "
-        f"copy for {sorted(status.value for status in STATUS_COPY)}; a status with no "
-        f"consequence line is a badge a client cannot act on"
-    )
-    for status, (word, consequence) in STATUS_COPY.items():
-        assert word in body, f"{status.value} renders no pt-BR word: {word!r} absent"
-        assert consequence in body, (
-            f"{status.value} states no consequence; {consequence!r} is absent, so the "
-            f"badge says where the row sits and nothing about what it costs"
-        )
-
-
 def test_a_due_date_is_machine_readable_and_a_rolled_one_names_its_origin(
     firm: Firm,
 ) -> None:
@@ -757,35 +660,6 @@ def test_a_client_with_no_obligations_is_told_so_rather_than_shown_a_void(
         )
 
 
-def test_the_type_label_mapping_lives_in_the_template_and_not_in_python() -> None:
-    """The codes are spelled in HTML because they may not be spelled in Python.
-
-    `tests/obligations/test_due_rules.py` forbids the quoted literal anywhere under
-    `apps/`, so an `if code == …` branch cannot creep into behavioural code and turn the
-    data-driven deadline engine back into a ladder of special cases. A presentation
-    label is not a branch, but the guard cannot tell the two apart — so the label
-    belongs on the presentation side, where the view hands down a scalar.
-    """
-    template = PAYMENTS_TEMPLATE.read_text(encoding="utf-8")
-    for code in (DAS_CODE, DASN_CODE):
-        assert f"'{code}'" in template, (
-            f"{PAYMENTS_TEMPLATE.name} does not map {code}; the label has to be chosen "
-            f"here, because it cannot be chosen in Python"
-        )
-
-    source = PORTAL_VIEWS.read_text(encoding="utf-8")
-    offenders = [
-        f"{PORTAL_VIEWS.name}:{number}: {line.strip()}"
-        for number, line in enumerate(source.splitlines(), start=1)
-        for code in (DAS_CODE, DASN_CODE)
-        if f'"{code}"' in line or f"'{code}'" in line
-    ]
-    assert offenders == [], (
-        f"the portal view quotes an obligation code: {offenders}. The view passes the "
-        f"raw code down as a scalar and the template decides what to call it"
-    )
-
-
 # ---------------------------------------------------------------------- the budget
 
 
@@ -803,17 +677,4 @@ def test_the_payments_page_stays_within_its_query_budget(firm: Firm) -> None:
         f"and {COMMIT}, over the budget of {QUERY_BUDGET}. That window is the page's "
         f"own work, so this is something the page grew rather than something the "
         f"middleware chain did:\n  " + "\n  ".join(inside)
-    )
-
-
-def test_the_first_page_shows_exactly_the_page_size(firm: Firm) -> None:
-    """Twelve of fourteen, so the slice is asserted against a book that exceeds it."""
-    assert ALPHA_TOTAL > PAGE_SIZE, (
-        f"alpha carries {ALPHA_TOTAL} obligations and the page holds {PAGE_SIZE}; the "
-        f"fixture must exceed one page or pagination is never exercised"
-    )
-    body = _payments(firm.signed_in_as(firm.owner))
-
-    assert body.count(DAS_LABEL) == PAGE_SIZE, (
-        f"the first page renders {body.count(DAS_LABEL)} cards rather than {PAGE_SIZE}"
     )

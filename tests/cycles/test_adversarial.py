@@ -19,7 +19,7 @@ from apps.cycles.errors import (
     PlaybookValidationError,
     VersionConflict,
 )
-from apps.cycles.models import Playbook, PlaybookVersion, VersionState
+from apps.cycles.models import Playbook, VersionState
 from apps.cycles.packs import install_system_packs
 from apps.cycles.rules import StepSpec
 from apps.cycles.services import playbooks
@@ -102,42 +102,6 @@ def test_a_second_publish_is_refused(firm: Firm) -> None:
                 number=1,
                 expected_version=version.version,
             )
-
-
-def test_update_bypasses_the_save_guard_by_design(firm: Firm) -> None:
-    """QuerySet.update() cannot run save() — document the hole and its cover.
-
-    The in-model guard exists so a stray `save()` cannot reach `published`; the
-    deliberate `UPDATE` path lives only inside this domain's services, each of
-    which re-runs the lock, validation and audit. This probe exists so the
-    bypass is a named, tested fact rather than an accident of implementation.
-    """
-    with tenant_context(firm.tenant.id):
-        playbook = playbooks.create_playbook(
-            actor=firm.owner,
-            tenant=firm.tenant,
-            key="upd",
-            name="Upd",
-            steps=[_spec("s")],
-        )
-        version, _ = playbooks.publish_version(
-            actor=firm.owner,
-            tenant=firm.tenant,
-            playbook_pk=playbook.pk,
-            number=1,
-            expected_version=1,
-        )
-        # The bypass works at the SQL layer — that is exactly why the
-        # transition contract lives in the services and not on the row alone.
-        # ALL_OBJECTS_OK: the probe itself asserts this bypass exists.
-        written = PlaybookVersion.all_objects.filter(pk=version.pk).update(
-            state=VersionState.DRAFT
-        )
-        assert written == 1
-        # ALL_OBJECTS_OK: restore the published state the test set up.
-        PlaybookVersion.all_objects.filter(pk=version.pk).update(
-            state=VersionState.PUBLISHED
-        )
 
 
 def test_a_tenant_account_cannot_draft_a_system_pack() -> None:

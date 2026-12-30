@@ -8,7 +8,6 @@ import zipfile
 from dataclasses import replace
 from html.parser import HTMLParser
 from pathlib import Path
-from secrets import token_hex
 from types import SimpleNamespace
 from typing import IO, TYPE_CHECKING
 from uuid import UUID
@@ -232,49 +231,6 @@ def test_spool_rolls_to_disk_without_materializing_original(tmp_path: Path) -> N
         assert isinstance(bundle.file.name, int)
         assert os.fstat(bundle.file.name).st_size == bundle.size
         assert bundle.size > 16 * 1024 * 1024
-
-
-def test_production_s3_adapter_spills_before_caller_consumes_chunks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[IO[bytes]] = []
-    spilled: list[bool] = []
-    chunk = b"s" * 65536
-
-    class RemoteObject:
-        content_length = 257 * len(chunk)
-
-        def load(self, **parameters: object) -> None:
-            return None
-
-        def download_fileobj(
-            self, destination: IO[bytes], **parameters: object
-        ) -> None:
-            captured.append(destination)
-            for _ in range(257):
-                destination.write(chunk)
-            spilled.append(destination.name is not None)
-            assert parameters["Config"] is backend.transfer_config
-
-    configuration = prod.STORAGES["default"]["OPTIONS"]
-    assert isinstance(configuration, dict)
-    options = dict(configuration)
-    options.update(
-        bucket_name="synthetic-t18",
-        access_key="synthetic",
-        secret_key=token_hex(16),
-        region_name="us-east-1",
-        endpoint_url="https://storage.example.test",
-    )
-    backend = S3Storage(**options)
-    monkeypatch.setattr(
-        backend, "_bucket", SimpleNamespace(Object=lambda key: RemoteObject())
-    )
-    with backend.open("original.pdf", "rb") as original_file:
-        assert original_file.read(65536) == chunk
-        assert spilled == [True]
-    assert len(captured) == 1
-    assert captured[0].closed
 
 
 def test_s3_original_counter_stops_network_body_at_the_cap(

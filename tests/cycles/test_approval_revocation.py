@@ -17,7 +17,7 @@ from apps.delivery.models import OutboundMessage
 from apps.tenants.models import Membership
 from tests.cycles.approval_fixtures import ApprovalGraph, approval_graph
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def reviewable(slug: str = "executor-revocation") -> ApprovalGraph:

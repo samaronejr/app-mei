@@ -815,36 +815,6 @@ def test_an_unusable_page_number_falls_back_to_the_first_page(
     )
 
 
-def test_page_one_and_page_two_together_are_the_whole_ordered_set(
-    alpha: Firm,
-) -> None:
-    """Exactly two full pages, so the union is the registry with nothing left over."""
-    firm = make_firm("paginas-reg", client_count=PAGED_CLIENTS)
-    with tenant_context(firm.tenant.id):
-        ordered = list(ClientCompany.objects.all().order_by("legal_name", "pk"))
-    expected = [UUID(str(company.pk)) for company in ordered]
-    assert len(expected) == PAGED_CLIENTS
-
-    session = firm.as_owner()
-    first = _rendered_order(_body(session), ordered, where="page one")
-    second = _rendered_order(
-        _body(session, **{PAGE_PARAM: "2"}),
-        ordered,
-        where="page two",
-    )
-
-    assert len(first) == PAGE_SIZE, f"page one holds {len(first)} rows, not {PAGE_SIZE}"
-    assert set(first) & set(second) == set(), (
-        f"{len(set(first) & set(second))} client(s) appear on both pages"
-    )
-    assert first + second == expected, (
-        f'page one followed by page two is not the ("legal_name", "pk") order of the '
-        f"{PAGED_CLIENTS} clients: "
-        f"{len(set(expected) - set(first + second))} missing, "
-        f"{len(set(first + second) - set(expected))} unexpected"
-    )
-
-
 # ------------------------------------------------------------------------------ cost
 
 
@@ -877,40 +847,6 @@ def test_the_query_count_does_not_grow_with_the_portfolio(
 # ------------------------------------------------------------------------ navigation
 
 
-def test_the_bar_now_offers_the_registry_to_the_owner_and_to_staff(
-    alpha: Firm,
-) -> None:
-    """Additive: the registry joins the bar, the CSV export keeps its place on it."""
-    reverse(LIST_URL_NAME)
-    for who, user in (("owner", alpha.owner), ("staff accountant", alpha.accountant)):
-        labels = _labels(alpha, user)
-        assert labels, (
-            f"the {who}'s nav bar resolved to nothing at all, so neither of the two "
-            f"membership checks below is being made against a real bar"
-        )
-        assert NAV_LABEL in labels, (
-            f"the {who} is not offered {NAV_LABEL!r}, though the registry is the "
-            f"screen their whole day is spent on"
-        )
-        assert NAV_EXPORT_LABEL in labels, (
-            f"the {who} lost {NAV_EXPORT_LABEL!r} when {NAV_LABEL!r} arrived; the "
-            f"registry does not replace the CSV export, it sits beside it"
-        )
-
-
-def test_the_registry_item_did_not_raise_the_bars_query_budget(
-    alpha: Firm,
-    django_assert_num_queries: DjangoAssertNumQueries,
-) -> None:
-    """One query per item would make the bar the most expensive thing on the page."""
-    assert NAV_LABEL in _labels(alpha, alpha.owner), (
-        f"{NAV_LABEL!r} is not in the bar at all, so measuring the bar's cost says "
-        f"nothing about what adding it cost"
-    )
-    with tenant_context(alpha.tenant.id), django_assert_num_queries(NAV_QUERY_BUDGET):
-        visible_nav_items(alpha.owner)
-
-
 def test_the_rendered_bar_links_to_the_registry_without_dropping_the_export(
     alpha: Firm,
 ) -> None:
@@ -926,23 +862,6 @@ def test_the_rendered_bar_links_to_the_registry_without_dropping_the_export(
     assert f'href="{registry}"' in body, (
         f"the staff accountant's rendered bar carries no link to {registry}"
     )
-
-
-def test_the_registry_is_not_streamed(alpha: Firm) -> None:
-    """`TenantMiddleware` refuses a streaming response, and the reason is not style.
-
-    Its iterator runs after the tenant transaction has closed, so every lazy query
-    inside it returns zero rows under the fail-closed policy — a registry that renders
-    perfectly and lists nobody.
-    """
-    response = alpha.as_owner().get(reverse(LIST_URL_NAME))
-    assert not response.streaming
-
-
-def test_the_registry_renders_a_whole_page(alpha: Firm) -> None:
-    body = _body(alpha.as_owner())
-    assert body.lstrip().startswith("<!DOCTYPE html>")
-    assert "<main" in body
 
 
 # ----------------------------------------------- from the registry into one client

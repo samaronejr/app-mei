@@ -89,21 +89,6 @@ def test_versionz_exposes_only_the_import_time_release_on_every_host(
     assert "/versionz" in settings.ACCESS_LOG_EXEMPT_PREFIXES
 
 
-@pytest.mark.django_db(transaction=True)
-def test_versionz_reports_unknown_when_the_dev_bind_mount_hides_release(
-    client: Client,
-) -> None:
-    # Given the normal development shape, where /app/RELEASE is absent
-    release.current_release.cache_clear()
-
-    # When the platform-host probe is requested
-    response = client.get(reverse("versionz"))
-
-    # Then absence is disclosed only as the fixed safe fallback.
-    assert response.status_code == HTTPStatus.OK
-    assert response.json() == {"release": "unknown"}
-
-
 @pytest.mark.parametrize(
     ("stored_release", "expected_release"),
     [

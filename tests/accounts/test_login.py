@@ -19,7 +19,7 @@ from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.models import User
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PASSWORD = "correct-horse-battery-staple"  # noqa: S105
 WRONG_PASSWORD = "not-the-password"  # noqa: S105

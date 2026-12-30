@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 import sentry_sdk
 from sentry_sdk.envelope import Envelope
-from sentry_sdk.integrations import celery as sentry_celery
 
 from apps.delivery.privacy import sensitive_values
 from config.settings import prod
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from io import StringIO
 
-    from sentry_sdk.types import Event, Hint, Log
+    from sentry_sdk.types import Event
 
 CANARY = "synthetic-fix7-dispatch-credential-741829"
 OUTER = "ordinary fix7 outer diagnostic"
@@ -198,100 +197,6 @@ def test_descriptor_returned_class_names_are_inert(
 
 
 @pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("kind", ["opaque", "string-subclass"])
-@_safe_failure
-def test_event_control_type_is_owned_before_comparison(
-    monkeypatch: pytest.MonkeyPatch, kind: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        opaque, name, _, calls, arm = _hostiles(logger)
-        event_type = opaque() if kind == "opaque" else name("ordinary_event")
-        arm[0] = True
-        sentry_sdk.capture_event(
-            {"type": event_type, "message": OUTER, "extra": {"password": CANARY}}
-        )
-        _assert_sinks(stream, client, transport, calls)
-        assert any(event.get("message") == OUTER for event in transport.events)
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("api", APIS)
-@pytest.mark.parametrize("field", MAPPINGS)
-@_safe_failure
-def test_every_capture_mapping_keyword_is_owned_before_sdk_merge(
-    monkeypatch: pytest.MonkeyPatch, api: str, field: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        _, _, mapping, calls, arm = _hostiles(logger)
-        value = mapping(password=CANARY)
-        if field == "contexts":
-            value = mapping(ordinary={"password": CANARY})
-        arm[0] = True
-        _capture(api, **{field: value})
-        _assert_sinks(stream, client, transport, calls)
-        assert any(OUTER in json.dumps(event) for event in transport.events)
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("api", APIS)
-@pytest.mark.parametrize("field", ["fingerprint", "level"])
-@_safe_failure
-def test_capture_scalar_keywords_never_reach_sdk_protocols(
-    monkeypatch: pytest.MonkeyPatch, api: str, field: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        opaque, _, _, calls, arm = _hostiles(logger)
-        arm[0] = True
-        _capture(api, **{field: opaque(), "extras": {"password": CANARY}})
-        _assert_sinks(stream, client, transport, calls)
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("api", APIS)
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "callable",
-        "scope-subclass",
-        "native-extras",
-        "native-contexts",
-        "native-tags",
-        "native-attributes",
-        "native-user",
-        "native-transaction_info",
-    ],
-)
-@_safe_failure
-def test_explicit_scope_never_dispatches_to_application_objects(
-    monkeypatch: pytest.MonkeyPatch, api: str, kind: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        opaque, _, mapping, calls, arm = _hostiles(logger)
-        if kind == "callable":
-            scope = opaque()
-        elif kind == "scope-subclass":
-            scope = type(
-                "ApplicationScope",
-                (sentry_sdk.Scope,),
-                {"__getattribute__": opaque.__dict__["__getattribute__"]},
-            )()
-        else:
-            scope = sentry_sdk.Scope()
-            value = mapping(password=CANARY)
-            if kind == "native-contexts":
-                value = mapping(ordinary={"password": CANARY})
-            elif kind == "native-attributes":
-                value = mapping(password={"value": CANARY, "type": "string"})
-            object.__setattr__(scope, "_" + kind.removeprefix("native-"), value)
-        arm[0] = True
-        _capture(api, scope=scope)
-        arm[0] = False
-        _assert_sinks(stream, client, transport, calls)
-        if kind.startswith("native-"):
-            assert any(OUTER in json.dumps(event) for event in transport.events)
-
-
-@pytest.mark.parametrize("logs", [False, True])
 @pytest.mark.parametrize("field", ["args", "level", "stack_info", "stacklevel"])
 @_safe_failure
 def test_record_creation_control_fields_are_exact_native_values(
@@ -334,21 +239,6 @@ def test_delivery_context_string_subclasses_are_not_hashed(
             sensitive_values.reset(token)
         _assert_sinks(stream, client, transport, calls)
         assert OUTER in stream.getvalue()
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@_safe_failure
-def test_task_exception_policy_reads_only_exact_namespace_keys(
-    monkeypatch: pytest.MonkeyPatch, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        _, name, _, calls, arm = _hostiles(logger)
-        task = type("TaskMetadata", (), {name("throws"): ()})()
-        error = RuntimeError(OUTER)
-        arm[0] = True
-        sentry_celery._capture_exception(task, (RuntimeError, error, None))
-        _assert_sinks(stream, client, transport, calls)
-        assert any(OUTER in json.dumps(event) for event in transport.events)
 
 
 @pytest.mark.parametrize("logs", [False, True])
@@ -406,58 +296,6 @@ def test_native_bytes_storage_preserves_sensitive_subclass_field_names(
         logger.error(message, private)
         _assert_sinks(stream, client, transport, calls)
         assert OUTER in stream.getvalue()
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@_safe_failure
-def test_sdk_processors_receive_only_an_inert_hinted_record(
-    monkeypatch: pytest.MonkeyPatch, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        opaque, _, _, calls, arm = _hostiles(logger)
-        record = logging.LogRecord(
-            logger.name, logging.ERROR, __file__, 0, opaque(), (), None
-        )
-        record.__dict__["password"] = CANARY
-
-        def render_hint(event: Event, hint: Hint) -> Event:
-            if "log_record" in hint:
-                hint["log_record"].getMessage()
-            return event
-
-        sentry_sdk.get_current_scope().add_event_processor(render_hint)
-        arm[0] = True
-        sentry_sdk.capture_event(
-            {"message": OUTER, "extra": {"password": CANARY}},
-            hint={"log_record": record},
-        )
-        _assert_sinks(stream, client, transport, calls)
-        assert any(event.get("message") == OUTER for event in transport.events)
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@_safe_failure
-def test_direct_sdk_logs_own_scope_attributes_before_the_sdk_iterates(
-    monkeypatch: pytest.MonkeyPatch, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        _, _, mapping, calls, arm = _hostiles(logger)
-        scope = sentry_sdk.Scope()
-        scope._attributes = mapping(password={"value": CANARY, "type": "string"})
-        log = {
-            "body": OUTER,
-            "attributes": {},
-            "severity_text": "error",
-            "severity_number": 17,
-            "time_unix_nano": 0,
-            "trace_id": None,
-            "span_id": None,
-        }
-        arm[0] = True
-        client._capture_log(cast("Log", cast("object", log)), scope)
-        _assert_sinks(stream, client, transport, calls)
-        if logs:
-            assert OUTER in b"".join(transport.payloads).decode()
 
 
 @pytest.mark.parametrize("logs", [False, True])

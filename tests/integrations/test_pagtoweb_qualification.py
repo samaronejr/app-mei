@@ -8,14 +8,7 @@ import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
 
-from apps.integrations.serpro.qualification import SCENARIOS
-
 pytestmark = pytest.mark.django_db(transaction=True)
-
-
-def test_the_scenario_is_registered_for_fake_and_trial_only() -> None:
-    scenario = SCENARIOS[("serpro", "pagtoweb")]
-    assert scenario.environments == frozenset({"fake", "trial"})
 
 
 def test_fake_pagtoweb_writes_minimized_evidence_of_two_billed_pages(

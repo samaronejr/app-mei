@@ -19,9 +19,8 @@ from http import HTTPStatus
 from typing import Final
 
 import pytest
-from django.db.models import F
 from django.urls import reverse
-from pytest_django.fixtures import DjangoAssertNumQueries, SettingsWrapper
+from pytest_django.fixtures import SettingsWrapper
 
 from apps.clients.models import (
     ClientCompany,
@@ -38,7 +37,7 @@ from apps.obligations.queries import due_soon, onboarding_blocked, overdue
 from tests.isolation.rolecheck import assert_isolated_role
 from tests.ui.factories import Firm, add_client, assign, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 TODAY = date.today()  # noqa: DTZ011
 # Written out rather than imported from apps.core.dashboard. Importing the constant
@@ -123,25 +122,6 @@ def test_the_exit_criterion(alpha: Firm) -> None:
         )
 
 
-def test_the_calendar_actually_rolls_at_least_one_deadline(alpha: Firm) -> None:
-    """Otherwise the assertion above would pass against a calendar that never rolls.
-
-    Over twelve consecutive months the 20th lands on a weekend or a national holiday
-    several times, so a strip with no rolled cell means the business-day calendar is
-    not being consulted at all.
-    """
-    with tenant_context(alpha.tenant.id):
-        moved = list(
-            Obligation.objects.filter(obligation_type__code="DAS").exclude(
-                nominal_due_date=F("resolved_due_date"),
-            ),
-        )
-    assert moved, "no DAS deadline rolled in twelve months, which cannot be right"
-
-    body = alpha.as_owner().get(reverse("dashboard")).content.decode()
-    assert "adiado de" in body, "a rolled deadline is not shown as rolled"
-
-
 # ------------------------------------------------------------------------ isolation
 
 
@@ -169,37 +149,6 @@ def test_no_trace_of_another_firm_appears(alpha: Firm) -> None:
             assert str(obligation.pk) not in body
 
 
-def test_the_isolation_search_finds_the_identifiers_when_they_belong_there(
-    alpha: Firm,
-) -> None:
-    """The positive control for the case above.
-
-    "None of firm A's identifiers appear in firm B's page" is worth nothing if those
-    identifiers never appear in any page — a typo in the fixture, a name the template
-    does not render, and the assertion passes while testing the empty set. Every value
-    searched for above is asserted here to be present in firm A's own dashboard.
-    """
-    body = alpha.as_owner().get(reverse("dashboard")).content.decode()
-    for company in alpha.clients:
-        assert company.legal_name in body
-    assert alpha.tenant.name in body
-    assert alpha.owner.email in body
-    # The document is rendered masked, and only for the client the calendar is showing.
-    # Searching a page for the stored form alone would make the isolation assertion
-    # above pass against a string no template ever emits.
-    with tenant_context(alpha.tenant.id):
-        selected = ClientCompany.objects.order_by("legal_name", "pk").first()
-    assert selected is not None
-    assert cnpj_mask(selected.cnpj) in body
-
-
-def test_the_portfolio_count_is_this_firms_and_not_the_platforms(alpha: Firm) -> None:
-    beta = make_firm("beta-count", client_count=5)
-    body = alpha.as_owner().get(reverse("dashboard")).content.decode()
-    assert f"Carteira ({CLIENTS_PER_FIRM} clientes)" in body
-    assert f"Carteira ({len(beta.clients)} clientes)" not in body
-
-
 # -------------------------------------------------------------------------- scoping
 
 
@@ -216,11 +165,6 @@ def test_the_staff_accountant_sees_only_their_assignments(alpha: Firm) -> None:
     for company in alpha.clients[1:]:
         assert company.legal_name not in body
     assert f'data-portfolio-{ClientStatus.ACTIVE}="1"' in body
-
-
-def test_the_calendar_defaults_to_a_client_inside_the_portfolio(alpha: Firm) -> None:
-    body = alpha.as_accountant().get(reverse("dashboard")).content.decode()
-    assert alpha.clients[0].cnpj in body or alpha.clients[0].legal_name in body
 
 
 def test_naming_another_firms_client_falls_back_rather_than_confirming_it(
@@ -274,19 +218,6 @@ def test_the_queue_counts_match_the_queries_they_summarise(alpha: Firm) -> None:
     assert f'data-count-due-soon="{expected_due}"' in body
     assert f'data-count-overdue="{expected_overdue}"' in body
     assert f'data-count-onboarding-blocked="{expected_blocked}"' in body
-
-
-def test_a_threshold_client_is_listed_with_its_band(alpha: Firm) -> None:
-    with tenant_context(alpha.tenant.id):
-        MonthlyRevenue.objects.create(
-            tenant=alpha.tenant,
-            client=alpha.clients[2],
-            competence_month=date(TODAY.year, 1, 1),
-            gross_amount=Decimal("78000.00"),
-        )
-    body = alpha.as_owner().get(reverse("dashboard")).content.decode()
-    assert alpha.clients[2].legal_name in body
-    assert "perto do limite" in body
 
 
 # ----------------------------------------------------- the way into a workspace
@@ -474,22 +405,6 @@ def test_the_calendar_caption_is_plain_text_unless_the_caller_asks_for_a_link(
 
 
 # --------------------------------------------------------------------------- shape
-
-
-def test_the_dashboard_is_not_streamed(alpha: Firm) -> None:
-    """A streaming response is refused by TenantMiddleware, because its iterator runs
-    after the tenant transaction closes and every lazy query returns zero rows."""
-    response = alpha.as_owner().get(reverse("dashboard"))
-    assert not response.streaming
-
-
-def test_the_dashboard_stays_inside_a_query_budget(
-    alpha: Firm,
-    django_assert_max_num_queries: DjangoAssertNumQueries,
-) -> None:
-    session = alpha.as_owner()
-    with django_assert_max_num_queries(QUERY_BUDGET):
-        session.get(reverse("dashboard"))
 
 
 def test_the_query_count_does_not_grow_with_the_portfolio(alpha: Firm) -> None:

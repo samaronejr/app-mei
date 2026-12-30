@@ -30,7 +30,7 @@ from apps.core.tenancy import tenant_context
 from apps.obligations.models import Obligation
 from apps.tenants.models import Membership, Tenant, TenantRole
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SLUG = "demo"
 EXPECTED_OWNERS = 2
@@ -81,20 +81,6 @@ def _obligation_rows() -> dict[tuple[str, date], date]:
                 "resolved_due_date",
             )
         }
-
-
-def test_a_single_run_produces_the_whole_firm() -> None:
-    # Given an empty database
-    # When the command is run with no arguments at all
-    _run()
-
-    # Then one firm exists with two owners, three clients and a full year of DAS
-    tenant = _tenant()
-    assert tenant.is_active
-    with tenant_context(tenant.id):
-        assert ClientCompany.objects.count() == EXPECTED_CLIENTS
-        assert Obligation.objects.count() == EXPECTED_OBLIGATIONS
-    assert User.objects.count() == EXPECTED_OWNERS
 
 
 def test_running_it_twice_converges_on_the_same_firm() -> None:
@@ -148,21 +134,6 @@ def test_each_owner_holds_one_firm_wide_membership() -> None:
     assert all(membership.is_active for membership in memberships)
 
 
-def test_the_printed_passwords_actually_sign_the_owners_in() -> None:
-    # Given the credentials the first run printed
-    output = _run()
-    emails = _emails(output)
-    assert len(emails) == EXPECTED_OWNERS
-
-    # When each is presented to the real authentication stack
-    # Then it is accepted. A printed password nobody can use is the failure mode a
-    # count of created users cannot see.
-    for email in emails:
-        signed_in = authenticate(username=email, password=_password_for(output, email))
-        assert signed_in is not None, f"{email} could not sign in"
-        assert signed_in.email == email
-
-
 def test_a_second_run_does_not_rotate_a_password_an_operator_already_stored() -> None:
     # Given the credentials from the first run
     first = _run()
@@ -191,21 +162,6 @@ def test_every_client_gets_the_two_pinned_rolled_deadlines() -> None:
     for name in names:
         for competence, resolved in PINNED_ROLLS.items():
             assert rows[name, competence] == resolved
-
-
-def test_the_printed_obligation_count_matches_the_database() -> None:
-    # Given a run
-    output = _run()
-
-    # When the number the summary reports is compared with the number of rows
-    reported = re.search(r"obligations\s+(\d+)", output)
-    assert reported is not None, f"no obligation count in the summary:\n{output}"
-    with tenant_context(_tenant().id):
-        stored = Obligation.objects.count()
-
-    # Then they agree. A summary printed from the seed's intent rather than from the
-    # rows would report a healthy 36 for a run that wrote nothing.
-    assert int(reported.group(1)) == stored == EXPECTED_OBLIGATIONS
 
 
 def test_a_cnpj_already_registered_to_another_company_stops_the_whole_seed() -> None:

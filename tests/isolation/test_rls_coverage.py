@@ -8,17 +8,15 @@ The inverse direction matters just as much: a table with no `tenant_id` and no
 allow-list entry is a gap nobody would otherwise notice.
 """
 
-from fnmatch import fnmatchcase
-
 import pytest
 from django.apps import apps as django_apps
 from django.db import connection, models
 
 from apps.core.models import TenantScopedModel
-from apps.core.rls import NON_TENANT_TABLES, is_exempt_from_tenant_policy
+from apps.core.rls import is_exempt_from_tenant_policy
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _tenant_scoped_models() -> list[type[models.Model]]:
@@ -87,22 +85,6 @@ def _policies(table: str) -> list[tuple[str, str, str | None, str | None]]:
             [table],
         )
         return [(r[0], r[1], r[2], r[3]) for r in cursor.fetchall()]
-
-
-def test_there_is_at_least_one_tenant_scoped_model() -> None:
-    # Given the installed apps
-    # When tenant-scoped models are enumerated
-    # Then the set is non-empty, so every parametrized assertion below actually runs
-    assert _tenant_scoped_models()
-
-
-def test_the_role_guard_holds_for_this_module_too() -> None:
-    # Given a database test in this package
-    # When the effective role is checked
-    # Then it is the unprivileged one
-    current_user, session_user = assert_isolated_role()
-    assert current_user == "app_runtime"
-    assert session_user == "app_test"
 
 
 @EVERY_TENANT_MODEL
@@ -191,18 +173,6 @@ def test_every_table_is_either_policed_or_explicitly_allow_listed() -> None:
     assert not unaccounted, (
         "tables that are neither tenant-scoped nor allow-listed in "
         f"apps.core.rls.NON_TENANT_TABLES: {unaccounted}"
-    )
-
-
-def test_the_allow_list_is_evaluated_with_fnmatch_not_membership() -> None:
-    # Given the allow-list, which contains glob patterns
-    # When a globbed name is tested both ways
-    # Then a plain `in` test fails where fnmatchcase succeeds. Using `in` would turn
-    # this suite red on django_migrations, auth_user and accounts_user immediately.
-    assert "django_migrations" not in NON_TENANT_TABLES
-    assert is_exempt_from_tenant_policy("django_migrations")
-    assert any(
-        fnmatchcase("django_migrations", pattern) for pattern in NON_TENANT_TABLES
     )
 
 

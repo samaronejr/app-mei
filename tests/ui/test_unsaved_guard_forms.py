@@ -33,7 +33,7 @@ from apps.cycles.rules import StepSpec
 from apps.cycles.services import playbooks
 from tests.ui.factories import Firm, assign, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 GUARD: Final = "unsavedGuard"
 BOTH_FLAGS: Final = ("cycles_r1", "import_r1")

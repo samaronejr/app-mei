@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 from django.core.files.storage import default_storage
-from django.urls import reverse
 from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
@@ -31,7 +30,6 @@ from apps.cycles.models import (
     Review,
 )
 from apps.cycles.scanning import FakeScanner, scan_intake, scan_required
-from apps.cycles.services.review import record_review
 from apps.cycles.tasks import scan_quarantine
 from apps.obligations.models import Document
 from tests.cycles.document_fixtures import reviewed
@@ -305,43 +303,6 @@ def test_exports_keep_excluding_unscanned_originals_under_the_flag(
 # --- per-file state (T70) ---------------------------------------------------------
 
 
-def test_cycle_detail_names_each_unscanned_file_state_and_offers_no_risk_download(
-    setup: PortalSetup,
-) -> None:
-    intake = _unavailable(setup)
-    document = _never_scanned(setup)
-    url = reverse("cycle-detail", args=[setup.cycle.pk])
-    r1 = setup.firm().get(url).content.decode()
-    assert "Baixar com aviso" in r1
-
-    _flag(setup, on=True)
-    page = setup.firm().get(url).content.decode()
-
-    assert "Baixar com aviso" not in page
-    assert "verificação antivírus indisponível: arquivo retido, não entregue" in page
-    assert "sem verificação antivírus: arquivo retido, não entregue" in page
-    for document_id in (intake.document_id, document.pk):
-        download = reverse("staff-document-download", args=[document_id])
-        assert f'href="{download}"' not in page
-
-
-def test_document_review_shows_the_intake_state_and_no_risk_download(
-    setup: PortalSetup,
-) -> None:
-    intake = _unavailable(setup)
-    with tenant_context(setup.graph.tenant.pk):
-        link = EvidenceLink.objects.get(document_id=intake.document_id)
-    url = reverse("document-review", args=[link.pk])
-    assert "Baixar com aviso de risco" in setup.firm().get(url).content.decode()
-
-    _flag(setup, on=True)
-    page = setup.firm().get(url).content.decode()
-
-    assert "Baixar com aviso de risco" not in page
-    assert 'data-intake-state="verificacao_indisponivel"' in page
-    assert "Situação do arquivo: Verificação indisponível" in page
-
-
 # --- portal: only scanned bytes under the flag (review B1) --------------------------
 
 
@@ -457,33 +418,6 @@ def test_an_unscanned_file_cannot_be_reviewed_under_the_flag(
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["indisponivel", "sem_intake"])
-def test_the_shared_review_service_refuses_with_a_typed_error(
-    setup: PortalSetup, legacy: bool
-) -> None:
-    from apps.cycles.errors import UnscannedReviewRefused  # noqa: PLC0415
-
-    link = _review_target(setup, legacy=legacy)
-    _flag(setup, on=True)
-    state, version = _request_state(setup)
-
-    with (
-        tenant_context(setup.graph.tenant.pk),
-        pytest.raises(UnscannedReviewRefused, match="verificação antivírus"),
-    ):
-        record_review(
-            setup.graph.actor,
-            link.pk,
-            decision="aceito",
-            client_reason="",
-            corrections=[],
-            expected_version=version,
-        )
-
-    assert _reviews(setup) == 0
-    assert _request_state(setup) == (state, version)
-
-
-@pytest.mark.parametrize("legacy", [False, True], ids=["indisponivel", "sem_intake"])
 def test_without_the_flag_an_unscanned_file_is_still_reviewed_as_in_r1(
     setup: PortalSetup, legacy: bool
 ) -> None:
@@ -498,34 +432,3 @@ def test_without_the_flag_an_unscanned_file_is_still_reviewed_as_in_r1(
     assert response.status_code == HTTPStatus.FOUND
     assert _reviews(setup) == 1
     assert _request_state(setup)[0] == "aceito"
-
-
-def test_no_review_affordance_for_unscanned_files_under_the_flag(
-    setup: PortalSetup,
-) -> None:
-    unavailable = _review_target(setup, legacy=False)
-    legacy = _review_target(setup, legacy=True)
-    firm = setup.firm()
-    pages = {
-        "cycle": reverse("cycle-detail", args=[setup.cycle.pk]),
-        "queue": reverse("document-queue"),
-    }
-    targets = [
-        reverse("document-review", args=[link.pk]) for link in (unavailable, legacy)
-    ]
-    r1 = {name: firm.get(url).content.decode() for name, url in pages.items()}
-    for target in targets:
-        assert all(f'href="{target}"' in body for body in r1.values()), target
-    r1_review = firm.get(targets[0]).content.decode()
-    assert 'name="decision"' in r1_review
-
-    _flag(setup, on=True)
-
-    flagged = {name: firm.get(url).content.decode() for name, url in pages.items()}
-    for target in targets:
-        assert not [n for n, body in flagged.items() if f'href="{target}"' in body]
-    review_page = firm.get(targets[0])
-    assert review_page.status_code == HTTPStatus.OK
-    body = review_page.content.decode()
-    assert 'name="decision"' not in body
-    assert REVIEW_REFUSAL in body

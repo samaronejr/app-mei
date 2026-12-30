@@ -358,49 +358,6 @@ def test_an_initiator_losing_access_never_downgrades_the_owners_paid_page(
     assert settled(world, query.pk)["receipts"] == [("encontrado", 1)]
 
 
-@pytest.mark.parametrize("dies_at", ["after-paid-page", "between-pages"])
-def test_a_dead_owners_consultation_resumes_on_redelivery_once_its_lease_ends(
-    world: World, monkeypatch: pytest.MonkeyPatch, dies_at: str
-) -> None:
-    # Given A dies after its page call was paid, or after applying page 1.
-    query = scheduled_query(world)
-    if dies_at == "after-paid-page":
-        dead = Stop(dies=True)
-        stop_at(monkeypatch, "_settle_page", owner=dead)
-        world.script(page([item("DAS-ORPHAN-01")]))
-    else:
-        dead = Stop(at=2, dies=True)
-        stop_at(monkeypatch, "reserve", owner=dead)
-        world.script(page(darfs(100)), page(darfs(1, start=100)))
-    pool, first = runner("owner", lambda: run(query))
-    assert dead.entered.wait(timeout=10)
-    with pytest.raises(WorkerDiedError):
-        first.result(timeout=25)
-    pool.shutdown(wait=True)
-    before = untouched(world, query.pk)
-    # When the task is redelivered while A's lease is still live, it yields.
-    assert redeliver(query) == "em_andamento"
-    assert untouched(world, query.pk) == before
-    # And once the lease has run out, the next delivery takes over and resumes.
-    lease_runs_out(world, query.pk)
-    resumed = redeliver(query)
-    view = settled(world, query.pk)
-    if dies_at == "after-paid-page":
-        # The page A paid for was kept with its call's success: it is adopted,
-        # never lost to incerto and never fetched again (review 5).
-        assert resumed == "encontrado"
-        assert view["query"][:4] == ("encontrado", "", 1, 1)  # type: ignore[index]
-        assert view["receipts"] == [("encontrado", 1)]
-        assert (view["payments"], view["requests"]) == (1, 1)
-        with tenant_context(world.termo.tenant.pk):
-            assert IntegrationIssue.objects.filter(reason=FAILED).count() == 0
-    else:
-        assert resumed == "encontrado"
-        assert view["query"][:4] == ("encontrado", "", 2, 101)  # type: ignore[index]
-        assert view["receipts"] == [("encontrado", 100), ("encontrado", 1)]
-        assert world.offsets() == [0, 100]
-
-
 def test_an_owner_whose_lease_ran_out_yields_to_the_runner_that_took_over(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

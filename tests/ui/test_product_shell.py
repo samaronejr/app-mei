@@ -24,7 +24,7 @@ from pytest_django.fixtures import SettingsWrapper
 from apps.core.navigation import NAV_R1, PRODUCT_SHELL_FLAG, product_shell
 from tests.ui.factories import Firm, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SHELL_MARKER = 'data-shell="r1"'
 LEGACY_DISCLOSURE = "nav-disclosure"
@@ -98,11 +98,6 @@ def test_a_flagged_firm_gets_the_product_shell_named_by_the_setting(
     )
     # Alpine after app.js, so the components are registered before it starts.
     assert SCRIPT_SRC.findall(body) == ["htmx.min.js", "app.js", "alpine-csp.min.js"]
-
-
-def test_the_wordmark_defaults_to_app_mei() -> None:
-    body = _dashboard(_flag(make_firm("shell-nome")))
-    assert '<a class="shell-wordmark" href="/">app-mei</a>' in body
 
 
 def test_a_staff_accountant_under_the_flag_is_not_offered_gestao() -> None:

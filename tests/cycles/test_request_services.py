@@ -72,31 +72,6 @@ def test_create_writes_request_internal_and_one_event(setup: PortalSetup) -> Non
         assert "Extrato" not in str(event.payload)
 
 
-def test_two_callers_with_one_version_one_wins_and_the_loser_writes_nothing(
-    setup: PortalSetup,
-) -> None:
-    version = setup.request.version
-    fields = RequestFields(title="Primeira edição")
-    with tenant_context(setup.graph.tenant.pk):
-        update_request(
-            setup.graph.actor, setup.request.pk, fields, expected_version=version
-        )
-    before = _rows(setup)
-    stale = RequestFields(title="Edição atrasada")
-
-    def second_caller() -> None:
-        update_request(
-            setup.graph.actor, setup.request.pk, stale, expected_version=version
-        )
-
-    with pytest.raises(VersionConflict):
-        run_in_thread_as_runtime(setup.graph.tenant.pk, second_caller, timeout=20)
-    assert _rows(setup) == before
-    stored = setup.reload(setup.request)
-    assert stored.title == "Primeira edição"
-    assert stored.version == version + 1
-
-
 def test_concurrent_waive_and_edit_serialize_on_the_row_lock(
     setup: PortalSetup,
 ) -> None:

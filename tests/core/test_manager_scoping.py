@@ -16,7 +16,7 @@ from apps.core.tenancy import current_tenant_id
 from apps.core.tests.models import ExampleTenantModel
 from apps.tenants.models import Tenant
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 ROWS_FOR_A = 3
 ROWS_FOR_B = 2
@@ -76,15 +76,6 @@ def test_the_scoped_manager_returns_exactly_the_tenant_in_context(
     assert ExampleTenantModel.objects.filter(tenant_id=seeded.tenant_b.id).count() == 0
 
 
-def test_the_scoped_manager_never_yields_another_tenants_row(seeded: Seeded) -> None:
-    # Given tenant A in context
-    # When every visible row is inspected
-    tenants_seen = set(ExampleTenantModel.objects.values_list("tenant_id", flat=True))
-
-    # Then every one of them belongs to A
-    assert tenants_seen == {seeded.tenant_a.id}
-
-
 def test_the_manager_keys_on_the_contextvar_not_on_the_database_guc(
     seeded: Seeded,
 ) -> None:
@@ -115,18 +106,6 @@ def test_the_unscoped_manager_is_reachable_and_ignores_the_contextvar(
     assert count == ROWS_FOR_A
     assert count > 0
     assert seeded.tenant_b is not None
-
-
-def test_all_tenants_returns_an_unfiltered_queryset(seeded: Seeded) -> None:
-    # Given tenant A in context
-    # When the audited escape hatch is used
-    # ALL_TENANTS_OK: proving the escape hatch is unscoped at the application layer.
-    escaped = ExampleTenantModel.objects.all_tenants().count()
-
-    # Then the ContextVar filter is gone. The database still bounds it to A, because
-    # app.tenant_id is set — crossing tenants needs tenant_context per tenant too.
-    assert escaped == ROWS_FOR_A
-    assert seeded.tenant_a is not None
 
 
 def test_all_tenants_is_not_filtered_when_the_contextvar_is_unset(

@@ -21,7 +21,7 @@ from apps.integrations.serpro.work import AUTH_FAILED, PROC_MISSING, own_firm_co
 from apps.tenants.models import Membership, TenantRole
 from tests.integrations.serpro_support import CONTRATANTE, FIRM
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture

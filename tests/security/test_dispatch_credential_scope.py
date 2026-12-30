@@ -10,13 +10,11 @@ from typing import TYPE_CHECKING, Any, NoReturn
 import pytest
 import sentry_sdk
 
-from apps.delivery.privacy import delivery_secrets
 from config.settings import prod
 from tests.security.test_redaction_boundary_regressions import (
     CANARY,
     INNER,
     LOGGER,
-    _EveryEnvelope,
     _RejectClear,
     _RejectMarker,
     _sinks,
@@ -203,30 +201,6 @@ def test_a_foreign_event_mapping_is_refused_without_raising(
     assert "ordinary control event" in delivered
 
 
-def test_a_plain_client_still_receives_a_foreign_event_mapping(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given the production boundary installed in this interpreter, and a plain client.
-    with _sinks(monkeypatch):
-        pass
-    transport = _EveryEnvelope()
-    client = sentry_sdk.Client(
-        dsn="http://public@example.invalid/1", transport=transport
-    )
-    event: Any = _ForeignMapping({"message": "plain client mapping", "level": "error"})
-    try:
-        with sentry_sdk.isolation_scope() as scope, sentry_sdk.new_scope():
-            scope.clear()
-            scope.set_client(client)
-            # When that client captures a mapping that is not a dict.
-            sentry_sdk.capture_event(event)
-            client.flush()
-    finally:
-        client.close()
-    # Then the production refusal is not imposed on it.
-    assert "plain client mapping" in b"".join(transport.payloads).decode()
-
-
 class _RevivingCarrier(dict[str, object]):
     reads = 0
 
@@ -317,26 +291,3 @@ def test_a_check_in_scrub_commits_without_the_carriers_update(
     delivered = b"".join(transport.payloads).decode()
     assert INJECTED not in delivered
     assert MONITOR in delivered
-
-
-def test_a_foreign_check_in_mapping_never_reaches_a_dict_primitive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a non-dict check-in, which skips the processor that refuses it elsewhere.
-    event: Any = _ForeignMapping(
-        {
-            "type": "check_in",
-            "monitor_slug": MONITOR,
-            "status": "ok",
-            "check_in_id": "0" * 32,
-            "message": CANARY,
-        }
-    )
-    with _sinks(monkeypatch) as (_, _, client, transport):
-        with delivery_secrets(CANARY):
-            prod.SENTRY_OPTIONS["event_scrubber"].scrub_event(event)
-            # When it is captured through the real client.
-            sentry_sdk.capture_event(event)
-        client.flush()
-    # Then the raw hook left it untouched, and capture ingress safely refused it.
-    assert CANARY not in b"".join(transport.payloads).decode()

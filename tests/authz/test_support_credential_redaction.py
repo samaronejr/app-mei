@@ -15,7 +15,7 @@ from tests.authz.test_support_grant import (
 )
 from tests.tenants.test_cancellation_retention import enabled_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_support_audit_redacts_registered_path_credentials() -> None:

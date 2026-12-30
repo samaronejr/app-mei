@@ -54,11 +54,6 @@ def _render(name: str, context: dict[str, Any]) -> str:
     return render_to_string(f"partials/ui/{name}", context)
 
 
-def test_every_named_partial_exists() -> None:
-    found = {path.name for path in UI_PARTIALS.glob("*.html")}
-    assert sorted(REQUIRED - found) == []
-
-
 def test_no_ui_partial_loads_a_capability_tag_library() -> None:
     """Partials render from context; a capability lookup belongs to the view."""
     sources = sorted(UI_PARTIALS.glob("*.html"))

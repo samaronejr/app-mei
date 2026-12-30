@@ -19,7 +19,7 @@ from tests.cycles.cycle_fixtures import PERIOD, CycleSetup, cycle_setup
 from tests.cycles.observation_fixtures import payment_claim
 from tests.ui.factories import make_cnpj
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 CLOCK = datetime(2026, 10, 7, 12, tzinfo=UTC)
 STATES = (
     CoverageState.UNKNOWN,

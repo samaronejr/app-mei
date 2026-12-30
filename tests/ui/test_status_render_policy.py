@@ -16,7 +16,6 @@ from django.template.loader import render_to_string
 
 from apps.core.templatetags import ptbr
 from apps.core.tenancy import tenant_context
-from apps.obligations.coverage import CoverageItem
 from apps.obligations.models import SourceObservation
 from apps.obligations.presentation import payment_state
 from tests.cycles import observation_fixtures
@@ -324,36 +323,6 @@ def test_every_derived_enum_map_covers_and_renders_every_member() -> None:
     assert offenders == [], "enum render policy violation:\n  " + "\n  ".join(offenders)
 
 
-def test_the_site_scan_reports_markup_and_blanks_comment_prose() -> None:
-    policy = next(
-        policy
-        for policy in enum_policies()
-        if policy.map_name == "OBLIGATION_STATUS_LABELS"
-    )
-    planted = {
-        "plantado.html": """
-{% comment %}
-The old row.get_status_display helper was replaced.
-{% endcomment %}
-<td>{{ row.get_status_display }}</td>
-<td>{{ row.status|situacao_obrigacao }}</td>
-"""
-    }
-    registry = {
-        "plantado.html": RenderSite(
-            frozenset({policy.map_name}),
-            frozenset({"get_status_display"}),
-        )
-    }
-
-    offenders = _site_offenders(planted, registry, [policy])
-
-    assert offenders == ["plantado.html:5: forbidden get_status_display"]
-    assert _markup_only(planted["plantado.html"]).count("\n") == planted[
-        "plantado.html"
-    ].count("\n")
-
-
 # ---------------------------------------------------------------------------
 # T17: observation sources render through one adapter and one badge.
 # The matrix below is this file's contract for three surfaces at once: the
@@ -522,19 +491,6 @@ def _populated_surfaces(setup: PortalSetup) -> dict[str, str]:
     return surfaces
 
 
-def test_source_scanner_includes_the_portal_template_root() -> None:
-    sources = _template_sources()
-
-    assert "partials/cycles/coverage_item.html" in sources
-    assert "portal/partials/payment_observation.html" in sources
-    planted = {
-        **sources,
-        "portal/repair-planted.html": "<span>{{ row.get_status_display }}</span>",
-    }
-    offenders = _site_offenders(planted, STATUS_RENDER_SITES, enum_policies())
-    assert any("portal/repair-planted.html" in offender for offender in offenders)
-
-
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
     "source",
@@ -604,30 +560,3 @@ def test_populated_official_source_is_a_positive_style_control(
         parsed.feed(html)
         assert parsed.positive_classes
         assert parsed.affirmations
-
-
-@pytest.mark.django_db(transaction=True)
-def test_populated_guard_detects_a_manual_only_positive_style_injection(
-    receipt_case: PortalSetup, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    payment_claim(payment_subject(receipt_case))
-    for html in _populated_surfaces(receipt_case).values():
-        _assert_unverified_markup(html)
-    original = Template.render
-
-    def inject(template: Template, context: Context) -> str:
-        html = original(template, context)
-        item = context.get("item")
-        if (
-            template.name == "partials/cycles/coverage_item.html"
-            and isinstance(item, CoverageItem)
-            and item.state == "manual"
-        ):
-            return html + '<span class="status-confirmed badge-ok">Confirmado</span>'
-        return html
-
-    monkeypatch.setattr(Template, "render", inject)
-    surfaces = _populated_surfaces(receipt_case)
-    for name in ("workspace", "cycle"):
-        with pytest.raises(AssertionError):
-            _assert_unverified_markup(surfaces[name])

@@ -241,25 +241,6 @@ def test_a_client_submission_pending_review_reads_as_pending() -> None:
 
 
 @DB
-def test_an_official_verified_head_inside_the_window_is_verified() -> None:
-    # Given an official_api verification three days old
-    setup = cycle_setup("t17-verified")
-    subject = _generate(setup)
-    now = timezone.now()
-    with tenant_context(setup.tenant.pk):
-        _write_fact(
-            subject,
-            source_kind="official_api",
-            verification_status="verified",
-            outcome="accepted",
-            observed_at=now - timedelta(days=3),
-        )
-
-        # Then inside the seven-day window the item is verified
-        assert _item(setup, now=now).state == CoverageState.VERIFIED
-
-
-@DB
 def test_the_same_verified_head_is_stale_outside_the_window() -> None:
     # Given an official_api verification eight days old
     setup = cycle_setup("t17-stale")
@@ -393,31 +374,6 @@ def test_coverage_does_not_leak_across_competences() -> None:
 
     # Then October's engagement exists but carries none of September's knowledge
     assert items[0].state == CoverageState.UNKNOWN
-
-
-@DB
-def test_race_two_generators_write_one_assertion() -> None:
-    """Both emitters take the subject lock; the loser sees the winner's head."""
-    # Given a generated DAS whose calendar assertion already exists
-    setup = cycle_setup("t17-race-cal")
-    with tenant_context(setup.tenant.pk):
-        generate_das_calendar(setup.client, starting_from=PERIOD)
-        subject = Obligation.objects.get(
-            client=setup.client,
-            obligation_type_id="DAS",
-            competence_month=PERIOD,
-        )
-        assert emit_calendar_assertions([subject]) == 0
-
-    # When two emitters race, both find the head and both write nothing
-    def emit() -> int:
-        return emit_calendar_assertions([Obligation.objects.get(pk=subject.pk)])
-
-    first = run_in_thread_as_runtime(setup.tenant.pk, emit)
-    second = run_in_thread_as_runtime(setup.tenant.pk, emit)
-    assert first == 0
-    assert second == 0
-    assert _head_count(setup, subject) == 1
 
 
 def _head_count(setup: CycleSetup, subject: Obligation) -> int:

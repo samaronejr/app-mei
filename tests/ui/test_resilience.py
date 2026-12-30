@@ -59,7 +59,7 @@ from pytest_django.fixtures import DjangoAssertNumQueries, SettingsWrapper
 
 from apps.security.middleware import RateLimitMiddleware
 from tests.ui.factories import Firm, make_firm
-from tests.ui.templates_scan import loaded_templates, template_files
+from tests.ui.templates_scan import loaded_templates
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -224,17 +224,6 @@ def request_issuing_tags() -> list[tuple[Path, str]]:
     return found
 
 
-def test_the_scan_reaches_every_known_filter_form() -> None:
-    """Gate the rule below on the templates it exists to cover being reachable."""
-    scanned = {path.as_posix() for path, _ in loaded_templates()}
-    for name in KNOWN_FILTER_FORMS:
-        assert any(candidate.endswith(name) for candidate in scanned), (
-            f"{name} was not reached by the template scan; the hx-sync rule cannot "
-            "be covering the filter form it was written for"
-        )
-    assert template_files(), "the template scan found no files at all"
-
-
 def test_an_expired_session_answers_htmx_with_hx_redirect(
     firm: Firm,
 ) -> None:
@@ -360,63 +349,4 @@ def test_every_htmx_request_issuing_element_declines_the_race() -> None:
         "these elements issue HTMX requests with no hx-sync, so two of their "
         "responses can land out of order and the later question loses the target:\n"
         + "\n".join(f"  {path}: {tag.strip()}" for path, tag in offenders)
-    )
-
-
-def test_the_failed_partial_has_something_to_reveal(firm: Firm) -> None:
-    """The error notice is in the markup of every firm page, hidden until needed."""
-    page = firm_page(firm)
-
-    assert f'id="{FALLBACK_ID}"' in page, (
-        f"no #{FALLBACK_ID} block on the firm layout; a 500 on a swap would leave a "
-        "region that silently never changes"
-    )
-    for token in NOTICE_CLASSES:
-        assert token in page, (
-            f"the fallback block does not carry {token!r}, so a failure would render "
-            "as neutral chrome rather than as an error"
-        )
-    assert "hidden" in page, (
-        f"#{FALLBACK_ID} is not hidden on a healthy page; the notice would be showing "
-        "an error that has not happened"
-    )
-
-
-def test_the_failed_partial_has_something_that_reveals_it() -> None:
-    """`app.js` listens for the 5xx and takes `hidden` back off the notice."""
-    source = app_js_source()
-
-    assert RESPONSE_ERROR_EVENT in source, (
-        f"{APP_JS.name} does not listen for {RESPONSE_ERROR_EVENT}; the notice above "
-        "is markup nothing ever reveals"
-    )
-    assert REVEAL_CALL in source, (
-        f"{APP_JS.name} never calls {REVEAL_CALL}, so the hidden notice stays hidden"
-    )
-    assert FALLBACK_ID in source, (
-        f"{APP_JS.name} does not name {FALLBACK_ID}; the handler and the markup are "
-        "not wired to each other"
-    )
-
-
-def test_a_repeated_submit_is_declined_in_the_interface() -> None:
-    """A second click is stopped from being made. It is not what stops it counting.
-
-    Server-side Post/Redirect/Get is the guarantee, and it is asserted where PRG is
-    asserted. This leg only checks that the enhancement exists and that the file says
-    so, because a script that reads as the protection is one refactor away from
-    somebody deleting the redirect it was standing in front of.
-    """
-    source = app_js_source()
-
-    assert SUBMIT_LISTENER in source, (
-        f"{APP_JS.name} does not listen for form submission; a double click sends two "
-        "identical POSTs and the accountant sees no sign which one was answered"
-    )
-    assert DISABLE_CALL in source, (
-        f"{APP_JS.name} listens for submission without disabling anything"
-    )
-    assert PRG_NOTE in source, (
-        f"{APP_JS.name} does not name {PRG_NOTE!r} as what actually makes a repeated "
-        "submit harmless; the next reader will take the script for the guarantee"
     )

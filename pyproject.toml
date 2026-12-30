@@ -172,6 +172,9 @@ ignore_missing_imports = true
 module = ["botocore", "botocore.*"]
 ignore_missing_imports = true
 
+[tool.coverage.run]
+core = "sysmon"
+
 [tool.pytest.ini_options]
 minversion = "8.0"
 # Browser tests need a Chromium binary (`uv run playwright install chromium`) and are

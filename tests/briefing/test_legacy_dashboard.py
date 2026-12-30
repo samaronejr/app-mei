@@ -6,7 +6,7 @@ import pytest
 
 from tests.briefing.legacy_fixtures import legacy_response
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 REFERENCES = Path(__file__).resolve().parents[1] / "fixtures" / "briefing"
 
 

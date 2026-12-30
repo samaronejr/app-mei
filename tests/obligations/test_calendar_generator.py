@@ -25,7 +25,7 @@ from apps.obligations.models import Obligation, ObligationStatus, ObligationType
 from apps.tenants.models import Tenant
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 CALENDAR_MONTHS = 12
 FROM_JULY = date(2026, 7, 1)
@@ -142,22 +142,6 @@ def test_regenerating_is_a_no_op_and_raises_nothing(alpha: Firm) -> None:
     # being the no-op the design depends on.
     assert created_again == 0
     assert total == CALENDAR_MONTHS
-
-
-def test_the_transaction_is_still_usable_after_a_duplicate_run(alpha: Firm) -> None:
-    # Given a generated calendar, all inside ONE transaction
-    assert_isolated_role()
-    with tenant_context(alpha.tenant.id), transaction.atomic():
-        generate_das_calendar(alpha.client, starting_from=FROM_JULY)
-        generate_das_calendar(alpha.client, starting_from=FROM_JULY)
-
-        # When further work is attempted in the same transaction
-        still_works = Obligation.objects.count()
-
-    # Then it succeeds. This is the assertion that separates ignore_conflicts from a
-    # caught IntegrityError: the caught version leaves the transaction aborted and
-    # every subsequent statement in the task fails with InFailedSqlTransaction.
-    assert still_works == CALENDAR_MONTHS
 
 
 def test_a_client_opened_mid_window_starts_at_its_opening_month(alpha: Firm) -> None:

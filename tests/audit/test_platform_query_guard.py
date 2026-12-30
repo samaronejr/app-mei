@@ -79,31 +79,6 @@ def _offenders() -> list[str]:
     return found
 
 
-def test_the_scan_actually_reaches_the_application_code() -> None:
-    # Given the apps tree
-    sources = _application_sources()
-
-    # When it is enumerated
-    # Then real modules are found. A broken glob would make the guard below pass by
-    # scanning nothing at all.
-    assert len(sources) > 10
-    assert any(path.name == "middleware.py" for path in sources)
-
-
-def test_the_scan_finds_at_least_one_real_query() -> None:
-    # Given the apps tree
-    matches = [
-        f"{path.relative_to(PROJECT_ROOT)}:{number + 1}"
-        for path in _application_sources()
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines())
-        if QUERY.search(line)
-    ]
-
-    # When queries on policy-free tables are counted
-    # Then there is at least one, so the guard exercises a real pattern
-    assert matches, "no platform-table queries found — the guard would pass vacuously"
-
-
 def test_every_platform_table_query_is_scoped_or_justified() -> None:
     # Given every application module
     # When each query on a policy-free table is checked

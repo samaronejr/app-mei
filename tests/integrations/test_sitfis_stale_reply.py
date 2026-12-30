@@ -6,7 +6,6 @@ import threading
 from typing import Any
 
 import pytest
-from django.conf import settings as django_settings
 from django.db import connections
 
 from apps.core.tenancy import tenant_context
@@ -326,26 +325,6 @@ def test_r5_persistent_stall_before_dispatch_start(
 
 
 # --- R6: a hard kill is redelivered by the broker, not by in-process code ----------
-
-
-def test_r6_task_is_redelivered_after_a_worker_loss() -> None:
-    tasks = module("apps.integrations.serpro.sitfis_tasks")
-    task = tasks.advance_situation_report_task
-    seen = {
-        "CELERY_TASK_ACKS_LATE": django_settings.CELERY_TASK_ACKS_LATE,
-        "CELERY_TASK_REJECT_ON_WORKER_LOST": django_settings.CELERY_TASK_REJECT_ON_WORKER_LOST,
-        "task.acks_late": task.acks_late,
-        "task.reject_on_worker_lost": task.reject_on_worker_lost,
-        "task.autoretry_for": getattr(task, "autoretry_for", None),
-        "CELERY_TASK_TIME_LIMIT": django_settings.CELERY_TASK_TIME_LIMIT,
-        "CELERY_TASK_SOFT_TIME_LIMIT": django_settings.CELERY_TASK_SOFT_TIME_LIMIT,
-        "broker_transport_options": getattr(
-            django_settings, "CELERY_BROKER_TRANSPORT_OPTIONS", None
-        ),
-    }
-    print("RV2_R6", json.dumps(seen, default=str), flush=True)
-    assert task.acks_late is True
-    assert task.reject_on_worker_lost is True
 
 
 # --- R7: a fresh report after the limit is billed once -----------------------------

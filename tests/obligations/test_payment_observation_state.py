@@ -1,8 +1,11 @@
 """Payment provenance, never the work column, controls pilot payment badges."""
 
+import datetime as dt
 import re
 from datetime import timedelta
+from http import HTTPStatus
 from pathlib import Path
+from typing import Final
 
 import pytest
 from django.db import connection
@@ -10,25 +13,90 @@ from django.template import engines
 from django.template.loader import render_to_string
 from django.test import Client, override_settings
 from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
 from django.utils import timezone
+from pytest_django.fixtures import SettingsWrapper
 
+from apps.accounts.models import User
+from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
 from apps.obligations.models import (
     Obligation,
     ObligationStatus,
+    ObligationType,
     ObservationSourceKind,
     ObservationVerificationStatus,
     SourceObservation,
 )
-from tests.obligations import test_payment_observation_labels as label_tests
-from tests.obligations.test_payment_observation_labels import (
-    COMPETENCE,
-    _firm,
-    _payments,
-)
+from apps.tenants.models import Membership, Tenant, TenantRole
+from tests.support import enrol_totp
 
 pytestmark = pytest.mark.django_db(transaction=True)
-_portal_urls = label_tests._portal_urls
+
+PORTAL_URLCONF: Final = "apps.portal.urls"
+PASSWORD: Final = "sufficiently-long-passphrase"  # noqa: S105
+COMPETENCE: Final = dt.date(2026, 9, 1)
+
+
+@pytest.fixture(autouse=True)
+def _portal_urls(settings: SettingsWrapper, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings.ALLOWED_HOSTS = ["testserver", ".localhost", "localhost"]
+    monkeypatch.setattr("apps.portal.middleware.PORTAL_URLCONF", PORTAL_URLCONF)
+
+
+def _firm(slug: str, *, features: list[str]) -> tuple[Tenant, ClientCompany, User]:
+    """One firm, one client with a legacy-paid obligation, one signed-in owner."""
+    tenant = Tenant.objects.create(name=slug.title(), slug=slug, features=features)
+    with tenant_context(tenant.id):
+        client = ClientCompany.objects.create(
+            tenant=tenant,
+            legal_name=f"CLIENTE {slug.upper()}",
+            cnpj="11222333000181",
+            is_mei=True,
+        )
+        obligation = Obligation.objects.create(
+            tenant=tenant,
+            client=client,
+            obligation_type=ObligationType.objects.get(pk="DAS"),
+            competence_month=COMPETENCE,
+            nominal_due_date=dt.date(2026, 10, 20),
+            resolved_due_date=dt.date(2026, 10, 20),
+            status=ObligationStatus.PAID,
+        )
+        SourceObservation.objects.create(
+            tenant=tenant,
+            client=client,
+            subject_ref=obligation,
+            kind="payment",
+            period=COMPETENCE,
+            source_kind="legacy_status",
+            observed_at=timezone.now(),
+            verification_status="unknown",
+        )
+    owner = User.objects.create_user(
+        email=f"dono@{slug}.example",
+        password=PASSWORD,
+    )
+    enrol_totp(owner)
+    Membership.objects.create(
+        user=owner,
+        tenant=tenant,
+        role=TenantRole.CLIENT_OWNER,
+        client=client,
+    )
+    return tenant, client, owner
+
+
+def _payments(tenant: Tenant, owner: User) -> str:
+    """GET the payments page as `owner` on `tenant`'s own portal host."""
+    http = Client()
+    http.force_login(owner)
+    response = http.get(
+        str(reverse("portal-payments", urlconf=PORTAL_URLCONF)),
+        headers={"host": f"{tenant.slug}-portal.localhost"},
+    )
+    assert response.status_code == HTTPStatus.OK
+    return str(response.content.decode())
 
 
 @pytest.mark.parametrize(

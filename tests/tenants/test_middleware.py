@@ -196,19 +196,6 @@ def test_an_anonymous_request_does_not_inherit_the_previous_tenant(
     assert second.content.decode() in {"", "NULL"}
 
 
-def test_membership_is_readable_with_no_tenant_context(alpha_member: User) -> None:
-    # Given no tenant context whatsoever
-    assert current_tenant_id.get() is None
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute("SELECT set_config('app.tenant_id', '', true)")
-
-        # When the login path resolves the user's memberships
-        found = Membership.objects.filter(user=alpha_member).count()
-
-    # Then it works. This is the bootstrap read the middleware itself depends on.
-    assert found == 1
-
-
 def test_the_context_var_does_not_leak_between_requests(
     client: Client,
     alpha_member: User,

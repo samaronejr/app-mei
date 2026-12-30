@@ -28,7 +28,7 @@ from apps.clients.services import (
 from apps.core.tenancy import tenant_context
 from apps.tenants.models import Membership, Tenant, TenantRole
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture
