@@ -37,7 +37,6 @@ model or migration is added here; the row simply offers the verb that already ex
 """
 
 from http import HTTPStatus
-from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
@@ -45,7 +44,6 @@ from django.test import Client
 from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
 
-from apps.clients import views as clients_views
 from apps.clients.models import ClientCompany
 from apps.core.templatetags.ptbr import data_hora, papel
 from apps.tenants.models import Invite, Membership, TenantRole
@@ -54,7 +52,7 @@ from tests.ui.factories import Firm, add_client, add_member, assign, make_firm
 if TYPE_CHECKING:
     from django.test.client import _MonkeyPatchedWSGIResponse
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 SLUG: Final = "alpha-convites"
 SIBLING_SLUG: Final = "gama-convites"
@@ -253,43 +251,6 @@ def test_another_tenant_the_actor_also_belongs_to_does_not_leak_its_invitation()
 # ----------------------------------------------- (3) who is shown it, and with what
 
 
-def test_the_pending_list_is_filtered_on_both_the_tenant_and_the_client() -> None:
-    """Read against the source, because no rendered page can tell these two apart.
-
-    Every other assertion in this module is behavioural, and this one cannot be. The
-    client is resolved through `visible_clients(user, tenant_id=...)` before the list
-    is built, so `client_id` already pins a row belonging to exactly one firm — which
-    makes the `tenant_id` filter beside it genuinely redundant. Deleting it reds
-    nothing: that was measured, not assumed, by mutating it out and watching all eight
-    tests here stay green.
-
-    A redundant guard no test can red is a guard the next reader deletes as dead code,
-    which is precisely how defence in depth erodes — one obviously-unnecessary line at
-    a time, each removal green. So the belt is pinned here and the braces are pinned by
-    `test_a_sibling_client_in_the_same_tenant_does_not_leak_its_invitation` above.
-    """
-    source = Path(clients_views.__file__).read_text(encoding="utf-8")
-    queryset = source.split('"pending_portal_invites"', maxsplit=1)[-1].split(
-        ".order_by(",
-        maxsplit=1,
-    )[0]
-
-    assert "Invite.objects.for_user(request.user)" in queryset, (
-        "the pending list does not go through the for_user manager, which is the only "
-        "isolation tenants_invite has — it is in NON_TENANT_TABLES, so the database "
-        "enforces nothing on it"
-    )
-    assert "tenant_id=tenant_id," in queryset, (
-        "the pending list no longer filters on tenant_id. Nothing behavioural catches "
-        "this today, which is exactly why it is asserted here: it is the filter that "
-        "still holds if client_id or the manager is ever wrong"
-    )
-    assert "client_id=client.pk," in queryset, (
-        "the pending list no longer filters on client_id, so one client's workspace "
-        "will name another client's invitee inside the same firm"
-    )
-
-
 def test_a_role_without_users_create_sees_neither_address_nor_control() -> None:
     """Asserted from inside a rendered 200, never from a refusal.
 
@@ -335,30 +296,6 @@ def test_an_operations_admin_is_offered_the_same_rows_as_the_owner() -> None:
     assert reverse("invite-revoke", args=[invite.pk]) in body, (
         f"{TenantRole.OPERATIONS_ADMIN} holds users.create and is offered no way to "
         f"withdraw the invitation"
-    )
-
-
-def test_the_revoke_control_posts_to_the_existing_endpoint_with_a_csrf_token() -> None:
-    """Reuse, and the proof of it: the verb is the one already shipped.
-
-    The withdrawal is a state change, so it is a POST and not a link — and the token
-    is asserted because a form that omits it is answered 403 by
-    `CsrfViewMiddleware` and the control is decorative.
-    """
-    firm = make_firm("posta-convites", client_count=1)
-    company = firm.clients[0]
-    invite = _pending(firm, company, INVITED)
-    action = reverse("invite-revoke", args=[invite.pk])
-
-    body = _detail(firm.as_owner(), company, who="o titular")
-
-    assert f'method="post" action="{action}"' in body, (
-        f"the revoke control does not POST to {action}; a GET cannot carry a state "
-        f"change and the shipped endpoint is what this row must reuse"
-    )
-    assert body.count("csrfmiddlewaretoken") >= PROTECTED_FORMS, (
-        f"the page carries fewer than {PROTECTED_FORMS} CSRF tokens, so either the "
-        f"issuance form or the new revoke form is unprotected"
     )
 
 

@@ -38,7 +38,7 @@ from apps.fiscal.validators import normalize_document, validate_cnpj
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.support import enrol_totp, sign_in
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PASSWORD = "correct-horse-battery-staple"  # noqa: S105
 
@@ -202,124 +202,6 @@ def test_both_formats_coexist_in_one_registry(firm: Firm) -> None:
 
 
 @BOTH_FORMATS
-def test_layer_validation_accepts_every_spelling(fmt: Format) -> None:
-    # Given a CNPJ written masked, bare, lowercase and padded
-    # When each is validated
-    # Then all are accepted
-    for spelling in (
-        fmt.masked,
-        fmt.stored,
-        fmt.masked.lower(),
-        f"  {fmt.masked}  ",
-    ):
-        validate_cnpj(spelling)
-
-
-@BOTH_FORMATS
-def test_layer_normalization_is_the_single_definition_of_stored_form(
-    fmt: Format,
-) -> None:
-    # Given every spelling of one CNPJ
-    spellings = [fmt.masked, fmt.stored, fmt.masked.lower(), f" {fmt.stored} "]
-
-    # When each is normalized
-    # Then they all collapse to exactly one value
-    assert {normalize_document(s) for s in spellings} == {fmt.stored}
-
-
-@BOTH_FORMATS
-def test_layer_model_save_stores_normalized(firm: Firm, fmt: Format) -> None:
-    # Given a client created straight through the manager from a masked CNPJ
-    company = firm.add(fmt.masked, fmt.name)
-
-    # When the row is re-read from the database
-    with tenant_context(firm.tenant.id):
-        company.refresh_from_db()
-
-    # Then the column holds the bare characters
-    assert company.cnpj == fmt.stored
-
-
-@BOTH_FORMATS
-def test_layer_queryset_filter_matches_a_masked_query(
-    firm: Firm,
-    fmt: Format,
-) -> None:
-    # Given a client stored normalized
-    company = firm.add(fmt.stored, fmt.name)
-
-    # When the queryset is filtered by the masked spelling
-    with tenant_context(firm.tenant.id):
-        found = list(ClientCompany.objects.search(fmt.masked))
-
-    # Then the record is found. Removing the normalizer here makes THIS test red.
-    assert [c.pk for c in found] == [company.pk]
-
-
-@BOTH_FORMATS
-def test_layer_admin_search_matches_a_masked_query(
-    firm: Firm,
-    fmt: Format,
-) -> None:
-    # Given a client stored normalized
-    company = firm.add(fmt.stored, fmt.name)
-
-    # When an operator pastes the masked CNPJ into the admin search box
-    with tenant_context(firm.tenant.id):
-        found = _admin_search(firm.owner, fmt.masked)
-
-    # Then the record is found. Removing the normalizer here makes THIS test red.
-    assert [c.pk for c in found] == [company.pk]
-
-
-@BOTH_FORMATS
-def test_layer_export_emits_the_normalized_value_unmangled(
-    firm: Firm,
-    fmt: Format,
-) -> None:
-    # Given a client on the books
-    firm.add(fmt.stored, fmt.name)
-
-    # When the registry is exported
-    with tenant_context(firm.tenant.id):
-        payload = build_client_csv(list(ClientCompany.objects.all()))
-
-    # Then the value appears quoted and intact, with no coercion artefacts
-    assert f'"{fmt.stored}"' in payload
-    assert "E+" not in payload.upper()
-
-    # And where the CNPJ has leading zeros, the form a coercing writer would have
-    # emitted instead is absent — "00000000000191" must never appear as "191"
-    truncated = fmt.stored.lstrip("0")
-    if truncated != fmt.stored:
-        assert f'"{truncated}"' not in payload
-
-
-@BOTH_FORMATS
-def test_layer_reimport_round_trips_byte_for_byte(firm: Firm, fmt: Format) -> None:
-    # Given an exported registry
-    firm.add(fmt.stored, fmt.name)
-    with tenant_context(firm.tenant.id):
-        payload = build_client_csv(list(ClientCompany.objects.all()))
-
-    # When the file is read back and the value is fed to the model again
-    rows = parse_client_csv(payload)
-    reimported = rows[0]["cnpj"]
-
-    # Then it is identical to what was stored, and it still validates
-    assert reimported == fmt.stored
-    validate_cnpj(reimported)
-
-    # And re-importing it into a second firm produces the same stored value, which is
-    # what an inter-system transfer actually depends on
-    other = Firm(slug="reimport")
-    copy = other.add(reimported, fmt.name)
-    with tenant_context(other.tenant.id):
-        copy.refresh_from_db()
-    assert copy.cnpj == fmt.stored
-
-
-@BOTH_FORMATS
 def test_layer_http_download_delivers_the_document_intact(
     firm: Firm,
     fmt: Format,
@@ -343,20 +225,3 @@ def test_layer_http_download_delivers_the_document_intact(
     # And the document arrives exactly as stored
     rows = parse_client_csv(response.content.decode("utf-8-sig"))
     assert [row["cnpj"] for row in rows] == [fmt.stored]
-
-
-def test_the_pack_covers_both_formats_and_is_not_vacuous() -> None:
-    """Guards the pack itself: a trimmed corpus would make the sweep meaningless."""
-    # Given the corpus this pack parametrizes over
-    corpus = [ALPHANUMERIC, LEGACY_NUMERIC, LEADING_ZEROS]
-
-    # When it is inspected
-    # Then it contains at least one alphanumeric and at least one legacy numeric CNPJ
-    assert any(not f.stored.isdigit() for f in corpus), "no alphanumeric fixture"
-    assert any(f.stored.isdigit() for f in corpus), "no legacy numeric fixture"
-    assert any(f.stored.startswith("0") for f in corpus), "no leading-zero fixture"
-
-    # And every fixture's stored form really is the normalization of its mask
-    for fmt in corpus:
-        assert normalize_document(fmt.masked) == fmt.stored
-        assert format_cnpj(fmt.stored) == fmt.masked

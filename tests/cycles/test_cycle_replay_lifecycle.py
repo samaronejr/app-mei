@@ -14,7 +14,7 @@ from apps.cycles.services import playbooks
 from apps.cycles.services.cycle import open_cycle
 from tests.cycles.cycle_fixtures import PERIOD, CycleSetup, cycle_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _publish_distinct_version(

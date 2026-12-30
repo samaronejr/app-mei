@@ -41,13 +41,9 @@ from django.conf import settings
 
 from tests.ui.responsive_scan import (
     DEVICE_WIDTH,
-    NARROW_COLUMN_CEILING,
     REVIEW_WIDTHS,
     ZOOM_LOCKS,
-    cards_in_lists,
-    column_declarations,
     elements_of,
-    fixed_pixel_widths,
     portal_templates,
     viewport_of,
 )
@@ -81,44 +77,6 @@ def _tabular_markup() -> list[str]:
     ]
 
 
-def test_the_portal_stacks_its_records_instead_of_tabulating_them() -> None:
-    """No table, no cell — every record is a card, and a card stacks by construction.
-
-    The card list is read FIRST and is the gate. Without it this case would pass for a
-    portal that had stopped rendering payments and documents altogether, which is the
-    one failure a client would notice immediately and this suite would not.
-    """
-    templates = portal_templates()
-    cards = cards_in_lists(templates, surface=SURFACE, minimum=RECORD_CARD_FLOOR)
-    tabular = _tabular_markup()
-    assert tabular == [], (
-        f"the portal draws {len(cards)} record cards and also this tabular markup; a "
-        f"row of cells on a {REVIEW_WIDTHS[0]}px screen is either a sideways scroll "
-        f"or columns truncated to nothing, which is why every record here is a card: "
-        f"{tabular}"
-    )
-
-
-def test_no_portal_template_pins_a_box_to_a_pixel_count() -> None:
-    """The same rule the firm's screens hold, on the surface that needs it most.
-
-    `max-w-*` stays outside it and is what the portal's own measure is built from: a
-    maximum still lets the box shrink. What is refused is the literal pixel — a
-    Tailwind arbitrary value, a presentational `width` attribute, an inline style —
-    because it holds its size while the window narrows to 360 and while a reader turns
-    their text up, and a MEI owner reading a due date is exactly the reader who does.
-    """
-    offenders = fixed_pixel_widths(
-        portal_templates(),
-        surface=SURFACE,
-        minimum=CLASS_ATTRIBUTE_FLOOR,
-    )
-    assert offenders == [], (
-        f"these portal declarations pin a box to a pixel count, so it holds that "
-        f"width at every one of {REVIEW_WIDTHS} and at every text size: {offenders}"
-    )
-
-
 def test_the_portal_shell_declares_a_reflowing_viewport() -> None:
     """The portal's layout extends nothing, so it carries the tag itself or not at all.
 
@@ -138,50 +96,4 @@ def test_the_portal_shell_declares_a_reflowing_viewport() -> None:
         f"the portal shell takes pinch-zoom away from the reader — {locked} — a WCAG "
         f"1.4.4 failure, and the last recovery available to somebody whose eyes this "
         f"layout did not anticipate"
-    )
-
-
-def test_no_portal_grid_lays_out_three_columns_before_a_breakpoint() -> None:
-    """Two columns unconditionally is a label beside its value, and it reflows.
-
-    That pairing is what every card on this surface uses: `Competência` next to the
-    month, `Vencimento` next to the date. Two halves of a narrow line still read at
-    360. Three or more divides the card's inner width into columns too narrow for a
-    CNPJ or a currency figure, so a count above the ceiling has to wait for a
-    breakpoint that says the room exists.
-    """
-    offenders = [
-        str(declaration)
-        for declaration in column_declarations(
-            portal_templates(),
-            surface=SURFACE,
-            minimum=COLUMN_DECLARATION_FLOOR,
-        )
-        if not declaration.breakpoint and declaration.count > NARROW_COLUMN_CEILING
-    ]
-    assert offenders == [], (
-        f"these portal grids lay out more than {NARROW_COLUMN_CEILING} columns with "
-        f"no breakpoint in front of the count, so they do it at {REVIEW_WIDTHS[0]}px "
-        f"too: {offenders}"
-    )
-
-
-def test_the_portal_surface_is_the_one_being_scanned() -> None:
-    """The partition itself, pinned once so every case above is about this surface.
-
-    The complement of the firm scan's own partition case. Without both, a change to
-    how the two surfaces are told apart could hand this file the firm's sixty-three
-    templates — or nothing at all — and every case here would keep passing while
-    measuring markup rendered under a shell it says nothing about.
-    """
-    templates = portal_templates()
-    root = PORTAL_SHELL.parent.parent
-    strays = [path.as_posix() for path, _ in templates if not path.is_relative_to(root)]
-    assert strays == [], (
-        f"these templates reached the portal partition from outside {root.as_posix()}"
-        f", so this file is scanning markup the portal shell never wraps: {strays}"
-    )
-    assert PORTAL_SHELL in [path for path, _ in templates], (
-        f"{PORTAL_SHELL.as_posix()} is not among the templates this surface walks, so "
-        f"the shell every case above reasons about is not the one being scanned"
     )

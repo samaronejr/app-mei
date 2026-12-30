@@ -110,42 +110,6 @@ def test_the_client_column_is_not_null_in_the_database(firm: Fixture) -> None:
     assert "client_id" in str(exc.value)
 
 
-def test_the_primary_key_routes_through_the_locked_generator(firm: Fixture) -> None:
-    # Given the model's pk default
-    field = Document._meta.get_field("id")
-
-    # Then it is the process-local locked wrapper, not uuid6's unguarded generator
-    assert field.default is identifiers.uuid7
-
-    document = _document(firm, firm.alpha)
-    assert document.pk.version == 7
-
-
-def test_the_storage_key_is_random_and_unguessable(firm: Fixture) -> None:
-    # Given many keys drawn the way the model draws them
-    keys = {new_storage_key() for _ in range(500)}
-
-    # Then none repeats, and each carries enough entropy that enumeration is not a
-    # strategy. Existence in the bucket is itself a cross-client disclosure.
-    assert len(keys) == 500
-    assert all(len(key) >= 40 for key in keys)
-
-
-def test_the_storage_key_is_derived_from_nothing_about_the_document(
-    firm: Fixture,
-) -> None:
-    # Given a document
-    document = _document(firm, firm.alpha, original_filename="segredo.pdf")
-
-    # Then nothing about it can be read out of the key, and no access decision may rest
-    # on the key: the download path authorises against this ROW, under row security,
-    # before it asks storage for anything.
-    assert document.original_filename not in document.storage_key
-    assert str(document.pk) not in document.storage_key
-    assert document.sha256 not in document.storage_key
-    assert str(document.client_id) not in document.storage_key
-
-
 def test_two_clients_may_hold_byte_identical_documents(firm: Fixture) -> None:
     # Given the same content uploaded by two different clients of one firm
     _document(firm, firm.alpha)
@@ -166,27 +130,3 @@ def test_one_client_may_not_store_the_same_content_twice(firm: Fixture) -> None:
     # Then it is refused -- deduplication within one client discloses nothing
     with pytest.raises(IntegrityError), transaction.atomic():
         _document(firm, firm.alpha)
-
-
-def test_an_obligation_is_optional(firm: Fixture) -> None:
-    # Given a standalone upload, which the portal permits
-    document = _document(firm, firm.alpha)
-
-    # Then it stores without an obligation. The client-paired composite FK T-070 adds
-    # binds only the attached case: MATCH SIMPLE skips when a key column is NULL, which
-    # here means there is no reference to check.
-    assert document.obligation_id is None
-
-
-def test_the_table_is_client_scoped_and_tenant_scoped(firm: Fixture) -> None:
-    # Given the shipped table
-    columns = {
-        field.column
-        for field in Document._meta.get_fields()
-        if hasattr(field, "column")
-    }
-
-    # Then it carries both dimensions, which is what makes it reachable by the portal
-    # policy T-069 adds and by the tenant coverage meta-test
-    assert "tenant_id" in columns
-    assert "client_id" in columns

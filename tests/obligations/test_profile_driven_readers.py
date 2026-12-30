@@ -32,7 +32,7 @@ from apps.obligations.threshold import ThresholdBand, threshold_status
 from apps.tenants.models import Tenant
 from tests.ui.factories import client_base, make_cnpj
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 COMMON_CEILING = Decimal("81000.00")
 CAMINHONEIRO_CEILING = Decimal("251600.00")

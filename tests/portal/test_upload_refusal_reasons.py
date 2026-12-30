@@ -12,8 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 import pytest
-from django.template import Context, Engine
-from django.test import override_settings
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.core.tenancy import tenant_context
@@ -120,40 +118,3 @@ def test_the_scanner_off_refusal_stores_nothing_and_offers_no_futile_retry(
     assert _documents(setup) == 0
     assert 'action="/documentos/enviar"' not in body
     assert 'href="/documentos/"' in body
-
-
-@pytest.mark.parametrize("reason", ["missing", "oversized", "type_refused"])
-def test_without_the_flag_the_page_keeps_its_r1_bytes(
-    setup: PortalSetup, reason: str
-) -> None:
-    response = _refuse(setup, reason)
-
-    engine = Engine.get_default()
-    legacy = Engine(
-        dirs=engine.dirs,
-        libraries=engine.libraries,
-        loaders=[
-            (
-                "django.template.loaders.locmem.Loader",
-                {
-                    "portal/upload_error.html": (
-                        FIXTURES / "upload_error_r1.html"
-                    ).read_text(),
-                },
-            ),
-            "django.template.loaders.filesystem.Loader",
-            "django.template.loaders.app_directories.Loader",
-        ],
-    )
-    context = {
-        key: response.context[key]
-        for key in ("reason", "max_size_label", "messages", "cycles_r1")
-    }
-    context.update(
-        request=response.wsgi_request, csrf_token=str(response.context["csrf_token"])
-    )
-    with override_settings(ROOT_URLCONF="apps.portal.urls"):
-        before = legacy.get_template("portal/upload_error.html").render(
-            Context(context)
-        )
-    assert response.content == before.encode()

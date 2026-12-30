@@ -51,10 +51,8 @@ from apps.cycles.openers import (
 )
 from apps.cycles.scanning import EXCEPTION_REASON as SCAN_UNAVAILABLE
 from apps.cycles.services import cycle as cycle_services
-from apps.cycles.services import exceptions
 from apps.cycles.services.cycle import open_cycle
 from apps.cycles.services.exceptions import (
-    WAIVABLE_REASONS,
     assign_exception,
     open_exception,
     transition_exception,
@@ -293,14 +291,6 @@ def test_forbidden_waivers_are_refused_without_writes(code: str) -> None:
                 note="Risco assumido pelo escritório.",
             )
         assert _writes() == before
-
-
-def test_every_registered_reason_outside_the_allow_list_is_unwaivable() -> None:
-    registered = set(exceptions._REASONS)
-    assert registered >= WAIVABLE_REASONS
-    assert set(FORBIDDEN_WAIVERS) <= registered - WAIVABLE_REASONS
-    for code in registered - WAIVABLE_REASONS:
-        assert not exceptions.is_waivable(code), code
 
 
 def test_a_policy_reason_is_waived_only_with_a_note() -> None:

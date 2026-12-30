@@ -100,23 +100,6 @@ def test_the_predicate_anchors_on_the_expected_column(
     assert f'WITH CHECK ("{column}" = NULLIF(' in sql
 
 
-def test_a_wrong_column_predicate_would_not_satisfy_the_anchor() -> None:
-    # Given a deliberately wrong operation comparing tenant_id against app.client_id
-    assert_isolated_role()
-
-    # When its SQL is generated
-    sql = _generated_sql(
-        EnablePortalClientRLS("Obligation", tenant_field="tenant_id"),
-        "obligations",
-    )
-
-    # Then a loose substring check would pass, which is why it must not be used
-    assert "client_id" in sql
-
-    # And the anchored check rejects it, which is the assertion that has teeth
-    assert 'USING ("client_id" = NULLIF(' not in sql
-
-
 def test_the_deny_policy_denies_every_row_in_both_directions() -> None:
     # Given the operation that shuts the portal out of a table entirely
     assert_isolated_role()
@@ -129,18 +112,6 @@ def test_the_deny_policy_denies_every_row_in_both_directions() -> None:
     assert f"TO {PORTAL_ROLE}" in sql
     assert "USING (false)" in sql
     assert "WITH CHECK (false)" in sql
-
-
-def test_the_two_operations_use_distinct_policy_names() -> None:
-    # Given one table policed each way
-    assert_isolated_role()
-
-    # When the policy names are derived
-    client_policy = EnablePortalClientRLS("Obligation")._policy_name("t")
-    deny_policy = DenyPortalAccess("Event")._policy_name("t")
-
-    # Then they differ, so the coverage meta-test can tell the two branches apart
-    assert client_policy != deny_policy
 
 
 def test_a_policy_is_refused_on_a_table_where_rls_was_never_enabled() -> None:

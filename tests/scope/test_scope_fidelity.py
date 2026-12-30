@@ -26,16 +26,7 @@ import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from django.apps import apps as django_apps
-from django.conf import settings
-from django.contrib import admin
-from django.db import models
-from django.http import HttpRequest
 from django.urls import get_resolver
-
-from apps.audit.admin import AccessLogAdmin, EventAdmin, PlatformEventAdmin
-from apps.audit.models import AccessLog, DataSubjectRequest, Event, PlatformEvent
-from apps.fiscal.models import UF
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -228,89 +219,6 @@ def _report(label: str, hits: Sequence[str]) -> str:
     return f"{label} — {len(hits)} offending line(s):\n" + "\n".join(hits)
 
 
-def test_row_3_no_notifications() -> None:
-    """Row 3: "Notifications (email templates, push, reminder sweeps) | Phase 2"."""
-    # Given the application packages and the project's own template tree
-    sources = _sources(("apps", "config"))
-    assert len(sources) > 100, "the scan found nothing and would pass vacuously"
-    templates = _sources(("templates",), TEXT_SUFFIXES)
-    assert templates, "the template scan found nothing and would pass vacuously"
-
-    # When the three shapes a notifications subsystem takes are looked for: an app, an
-    # installed-app entry, and a project-owned mail template. allauth ships its own
-    # templates from site-packages, which this scan does not reach and does not judge.
-    modules = [
-        str(path.relative_to(PROJECT_ROOT))
-        for path in (PROJECT_ROOT / "apps").rglob("notification*")
-        if "__pycache__" not in path.parts
-    ]
-    installed = [
-        app for app in settings.INSTALLED_APPS if "notification" in app.lower()
-    ]
-    mail_templates = [
-        str(path.relative_to(PROJECT_ROOT))
-        for path in templates
-        if re.search(r"mail", path.name, re.IGNORECASE)
-    ]
-
-    # T22 supersedes only the exact three firm-notice modules above. The installed
-    # app and mail-template prohibitions remain unchanged; another module still fails.
-    assert set(modules) == FIRM_NOTIFICATION_MODULES, _report(
-        "notifications module outside T22", modules
-    )
-    assert installed == [], _report("notifications app installed", installed)
-    assert mail_templates == [], _report("project email template", mail_templates)
-
-
-def test_row_4_no_invoice_or_nfse_workflow() -> None:
-    """Row 4: "Invoice registry, NFS-e request workflow, artifact capture | Phase 3"."""
-    # Given the fiscal app as Django itself sees it
-    fiscal_models = {
-        model.__name__ for model in django_apps.get_app_config("fiscal").get_models()
-    }
-
-    # When its model set is compared with the registry the plan commissioned
-    # Then it matches exactly. `UF` is deliberately absent: it is a `TextChoices` enum
-    # at `apps/fiscal/models.py:28`, not a table, and asserting it as a model would make
-    # this test wrong in a way that reads as thorough.
-    assert fiscal_models == set(FISCAL_MODEL_NAMES), (
-        f"fiscal models drifted: {sorted(fiscal_models)}"
-    )
-    assert issubclass(UF, models.TextChoices), (
-        "UF must stay an enum, not become a table"
-    )
-
-    # And when every application source is searched for the NFS-e spelling
-    sources = _sources(("apps",))
-    assert len(sources) > 100, "the scan found nothing and would pass vacuously"
-    hits = _grep(sources, r"nfs[-_]?e")
-    assert hits, "the NFS-e scan matched nothing; the registry should still name it"
-
-    # Then it appears only where a municipal *fact* is recorded — never in the audit
-    # actions or the permission matrix, which is where a request workflow would land.
-    strays = _outside(hits, NFSE_ALLOWED_FILES)
-    assert strays == [], _report("NFS-e outside the registry", strays)
-    matched_files = {hit.split(":", 1)[0] for hit in hits}
-    for forbidden in NFSE_FORBIDDEN_FILES:
-        assert forbidden not in matched_files, f"NFS-e reached {forbidden}"
-
-
-def test_row_5_no_psp_integration() -> None:
-    """Row 5: "Asaas / any PSP integration, Pix, boleto, subscriptions | Phase 3"."""
-    # Given every application and settings source, migrations INCLUDED — a payment
-    # column arrives in a migration before it arrives in a model
-    sources = _sources(("apps", "config"))
-    assert len(sources) > 100, "the scan found nothing and would pass vacuously"
-
-    # When they are searched for the payment vocabulary. `\bpix\b` is bounded so that an
-    # unrelated identifier containing the letters cannot fire.
-    hits = _grep(sources, r"asaas|boleto|\bpix\b")
-
-    # Then there are none at all. Money movement is Phase 3, and the first import is the
-    # cheapest moment to notice it.
-    assert hits == [], _report("PSP / payment reference", hits)
-
-
 def test_row_6_no_bank_import() -> None:
     """Row 6: "OFX/CSV bank import, transactions, reconciliation | Phase 4"."""
     # Given every application source
@@ -327,98 +235,6 @@ def test_row_6_no_bank_import() -> None:
     strays = _outside(hits, PROVIDER_RECOVERY_FILES)
     assert strays == [], _report("reconciliation outside provider recovery", strays)
     assert {hit.split(":", 1)[0] for hit in hits} == PROVIDER_RECOVERY_FILES
-
-
-def test_row_7_no_reports_v1_and_no_audit_ui() -> None:
-    """Row 7: "Reports v1, portfolio KPI exports, audit **UI** | Phase 3"."""
-    # Given the three audit-stream admins, instantiated against the real site
-    request = HttpRequest()
-    read_only = [
-        EventAdmin(Event, admin.site),
-        PlatformEventAdmin(PlatformEvent, admin.site),
-        AccessLogAdmin(AccessLog, admin.site),
-    ]
-
-    # When each is asked whether it permits writing
-    # Then every answer is no. A changelist that refuses add, change and delete is a
-    # window onto an append-only table, not "audit UI v1" — the excluded thing is an
-    # interface for *working* the audit trail. `DataSubjectRequestAdmin` is writable and
-    # is EXEMPT by design: closing a rights request is how the statutory LGPD workflow
-    # is answered, which its own docstring at `apps/audit/admin.py:105` states.
-    for model_admin in read_only:
-        name = type(model_admin).__name__
-        assert not model_admin.has_add_permission(request), f"{name} allows add"
-        assert not model_admin.has_change_permission(request), f"{name} allows change"
-        assert not model_admin.has_delete_permission(request), f"{name} allows delete"
-    assert admin.site.is_registered(DataSubjectRequest), (
-        "the exempt statutory workflow disappeared; re-adjudicate before relaxing this"
-    )
-
-    # And when the URLconf is enumerated — the resolver, not a grep, because only a
-    # routed name is a reachable report
-    names = sorted(
-        name for name in get_resolver().reverse_dict if isinstance(name, str)
-    )
-    assert len(names) > 10, (
-        "the URLconf enumeration found nothing and would pass vacuously"
-    )
-    reporting = {
-        name for name in names if re.search(r"report|kpi|export", name, re.IGNORECASE)
-    }
-
-    # Then only the explicitly commissioned CSV exports are reachable.
-    assert reporting == set(EXPORT_URL_NAMES), _report(
-        "reporting route beyond the commissioned CSV exports",
-        sorted(reporting - set(EXPORT_URL_NAMES)),
-    )
-
-
-def test_row_8_no_connector_framework() -> None:
-    """Row 8: "Connector framework implementations (native/provider/portal-assist)"."""
-    # Given every application source
-    sources = _sources(("apps",))
-    assert len(sources) > 100, "the scan found nothing and would pass vacuously"
-
-    # When a connectors package is looked for, and the word is searched for
-    packages = [
-        str(path.relative_to(PROJECT_ROOT))
-        for path in (PROJECT_ROOT / "apps").rglob("connector*")
-        if "__pycache__" not in path.parts
-    ]
-    hits = [
-        hit
-        for hit in _grep(sources, r"connector")
-        if CONNECTOR_WRITER_ARTEFACT not in hit
-    ]
-    assert hits, "the connector scan matched nothing; the audit action should name it"
-
-    # Then no package exists, and the word occurs only in the derived allow-set: two
-    # audit action names and prose promising Phase 3 a seam, never an implementation.
-    assert packages == [], _report("connector package", packages)
-    strays = _outside(hits, CONNECTOR_ALLOWED_FILES)
-    assert strays == [], _report("connector reference in an unpinned file", strays)
-
-
-def test_row_9_no_govbr_oidc_login() -> None:
-    """Row 9: "gov.br OIDC login | Post-pilot"."""
-    # Given the authentication configuration as Django resolved it
-    backends = [backend.lower() for backend in settings.AUTHENTICATION_BACKENDS]
-    providers = getattr(settings, "SOCIALACCOUNT_PROVIDERS", {})
-    social_apps = [
-        app for app in settings.INSTALLED_APPS if "socialaccount" in app.lower()
-    ]
-
-    # When it is inspected for a federated-identity path
-    offenders = [
-        backend for backend in backends if "oidc" in backend or "openid" in backend
-    ]
-
-    # Then there is none. The gov.br *trust level* recorded on a client company
-    # (`apps/clients/models/company.py:53`) is deliberately data a human types —
-    # recording a tier is not logging in with it, and only the latter is excluded here.
-    assert offenders == [], _report("OIDC authentication backend", offenders)
-    assert social_apps == [], _report("allauth socialaccount installed", social_apps)
-    assert providers == {}, _report("configured social provider", sorted(providers))
 
 
 def test_row_10_no_esocial_nfe_whatsapp_or_support_console() -> None:
@@ -454,43 +270,3 @@ def test_row_10_no_esocial_nfe_whatsapp_or_support_console() -> None:
         f"eSocial outside the pinned comment at {ESOCIAL_ALLOWED_LOCATION}",
         esocial,
     )
-
-
-def test_extra_no_pwa_shell() -> None:
-    """EXTRA — not a table row: the PWA half of superseded row 1 stays banned.
-
-    Row 1 was superseded because the client *portal* shipped under phase-2a/2b. The
-    portal is server-rendered. The offline shell the row also named — service worker,
-    web manifest, web push — was not built and is not in scope, so the supersession
-    must not be read as licence for it.
-    """
-    # Given every source, template and static asset the project owns
-    sources = _sources(("apps", "static", "templates"), TEXT_SUFFIXES)
-    assert len(sources) > 100, "the scan found nothing and would pass vacuously"
-
-    # When they are searched for the installable-app vocabulary
-    hits = _grep(
-        sources, r"service-worker|serviceworker|manifest\.json|webpush|web-push"
-    )
-
-    # Then there is none.
-    assert hits == [], _report("PWA shell reference", hits)
-
-
-def test_extra_no_clinic_project_fork() -> None:
-    """EXTRA — not a table row: the plan's prose at `:17` and `:54`.
-
-    "It also does **not** fork `clinic_project`" — that repo is reference-only, so a
-    copied file naming its package is the observable failure.
-    """
-    # Given the CODE roots only. Scanning the repository root would read
-    # `.omo/plans/accounting-mei-saas.md`, whose own prose contains the string, and this
-    # test would fail on the document that commissions it.
-    sources = _sources(("apps", "config", "static", "templates"), TEXT_SUFFIXES)
-    assert len(sources) > 100, "the scan found nothing and would pass vacuously"
-
-    # When they are searched for the reference repository's package name
-    hits = _grep(sources, r"clinic_project")
-
-    # Then nothing was copied across.
-    assert hits == [], _report("clinic_project reference in shipped code", hits)

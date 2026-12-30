@@ -16,7 +16,7 @@ from apps.cycles.models import ServiceCycle
 from apps.cycles.services.cycle import open_cycle
 from tests.cycles.cycle_fixtures import PERIOD, cycle_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_import_rollback_refuses_and_lists_service_cycle() -> None:

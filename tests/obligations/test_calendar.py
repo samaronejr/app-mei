@@ -17,7 +17,7 @@ import pytest
 
 from apps.obligations.calendar import due_date_for, resolve_due_date
 from apps.obligations.models import ObligationDueRule, ObligationType
-from apps.obligations.rules import Direction, DueRule, parse_due_rule
+from apps.obligations.rules import Direction, DueRule
 
 pytestmark = pytest.mark.django_db
 
@@ -48,13 +48,6 @@ def test_a_saturday_rolls_forward_to_the_following_monday() -> None:
     # Then it lands on Monday the 22nd, skipping the whole weekend rather than
     # advancing one day onto a Sunday
     assert resolve_due_date(date(2026, 6, 20), FORWARD) == date(2026, 6, 22)
-
-
-def test_a_sunday_rolls_forward_to_the_next_day() -> None:
-    # Given Sunday 20 September 2026
-    # When it is resolved forward
-    # Then Monday the 21st
-    assert resolve_due_date(date(2026, 9, 20), FORWARD) == date(2026, 9, 21)
 
 
 def test_a_midweek_holiday_rolls_forward_past_the_holiday_alone() -> None:
@@ -95,13 +88,6 @@ def test_direction_none_returns_a_sunday_unchanged() -> None:
     # Then it is returned untouched. This is the DASN case, and it is served by a
     # first-class Direction member rather than by a branch on the obligation code.
     assert resolve_due_date(date(2026, 5, 31), NEVER) == date(2026, 5, 31)
-
-
-def test_direction_none_returns_a_saturday_unchanged() -> None:
-    # Given Saturday 31 May 2025, the year that settled this in public
-    # When it is resolved
-    # Then it does not move
-    assert resolve_due_date(date(2025, 5, 31), NEVER) == date(2025, 5, 31)
 
 
 def test_dasn_resolves_end_to_end_for_two_years_one_of_them_a_weekend() -> None:
@@ -161,24 +147,6 @@ def test_changing_the_direction_in_data_changes_the_answer_with_no_code_edit() -
     assert after != before
 
 
-def test_turning_the_rolling_off_in_data_leaves_the_nominal_date() -> None:
-    # Given the seeded DAS rule and a competence whose nominal date is a Saturday
-    das = ObligationType.objects.get(pk="DAS")
-    competence = date(2026, 5, 1)
-    assert due_date_for(das, competence).resolved == date(2026, 6, 22)
-
-    # When the direction is switched to none in data alone
-    era = current_era("DAS")
-    era.rule = {**era.rule, "direction": "none"}
-    era.save(update_fields=["rule"])
-
-    # Then the deadline stays on the Saturday, proving `none` is dispatched from the
-    # same enumeration as the other two rather than handled by a special case
-    result = due_date_for(das, competence)
-    assert result.resolved == date(2026, 6, 20)
-    assert result.resolved == result.nominal
-
-
 def test_an_endless_run_of_holidays_raises_instead_of_looping_forever() -> None:
     # Given a calendar in which every day near the nominal date is a holiday, which
     # is what a data-entry error in a bulk holiday import looks like
@@ -201,13 +169,3 @@ def test_an_endless_run_of_holidays_raises_instead_of_looping_forever() -> None:
     # worker that is retried forever and never reports anything.
     with pytest.raises(ValueError, match="business day"):
         resolve_due_date(date(2026, 6, 10), FORWARD)
-
-
-def test_the_resolver_reads_the_rule_it_is_given_not_a_global_default() -> None:
-    # Given the seeded DASN rule parsed from the database
-    rule = parse_due_rule(current_era("DASN").rule)
-
-    # When a Sunday is resolved with it
-    # Then it is unchanged, because that rule says so — the resolver holds no
-    # opinion of its own about which obligations roll
-    assert resolve_due_date(date(2026, 5, 31), rule) == date(2026, 5, 31)

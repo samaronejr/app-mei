@@ -23,7 +23,7 @@ from apps.cycles.models import (
 from apps.cycles.services.requests import waive_request
 from tests.cycles.display_fixtures import populated_detail
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture(autouse=True)

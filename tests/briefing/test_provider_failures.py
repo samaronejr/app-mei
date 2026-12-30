@@ -17,7 +17,7 @@ from tests.briefing.fixtures import briefing_setup
 from tests.briefing.http_fixtures import http_firm
 from tests.briefing.provider_fixtures import provider_graph
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _broken_delivery(context: SourceContext) -> SourceQuery:

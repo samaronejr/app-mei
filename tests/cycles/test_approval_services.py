@@ -18,7 +18,7 @@ from apps.cycles.services.approvals import approve, cancel, propose, reject, rev
 from apps.cycles.services.cycle import open_cycle
 from tests.cycles.cycle_fixtures import PERIOD, CycleSetup, cycle_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @dataclass(frozen=True, slots=True)

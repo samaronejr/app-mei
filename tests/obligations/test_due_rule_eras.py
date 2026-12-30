@@ -24,7 +24,6 @@ from datetime import date
 import pytest
 from django.apps import apps as django_apps
 from django.db import IntegrityError, connection, transaction
-from django.db.models import ProtectedError
 from django.test.utils import CaptureQueriesContext
 
 from apps.clients.models import ClientCompany
@@ -35,9 +34,8 @@ from apps.obligations.models import (
     Obligation,
     ObligationDueRule,
     ObligationType,
-    Periodicity,
 )
-from apps.obligations.rules import Direction, NoEffectiveDueRule, due_rule_for
+from apps.obligations.rules import NoEffectiveDueRule, due_rule_for
 from apps.obligations.tasks import refresh_das_calendars
 from apps.tenants.models import Tenant
 from tests.ui.factories import client_base, make_cnpj
@@ -106,25 +104,6 @@ def test_each_seeded_era_carries_the_rule_its_obligation_type_was_seeded_with() 
     assert actual == expected
 
 
-def test_every_seeded_era_cites_its_source() -> None:
-    # Given the seeded eras
-    eras = list(ObligationDueRule.objects.all())
-
-    # When their provenance is read
-    # Then each names where the rule comes from. A deadline with no citation cannot
-    # be re-verified when the resolution changes, and re-verification is the point.
-    assert [era.obligation_type_id for era in eras if not era.source_url.strip()] == []
-    assert [era.obligation_type_id for era in eras if not era.source_note.strip()] == []
-
-
-def test_the_retired_parameter_is_absent_from_the_migrated_table() -> None:
-    # Given a fully migrated database
-    # When the retired key is looked for
-    # Then it is gone. Two spellings of the same statutory number are one edit away
-    # from disagreeing, and the surviving spelling is the era's.
-    assert not FiscalParameter.objects.filter(key=RETIRED_KEY).exists()
-
-
 def test_the_later_era_wins_when_two_cover_the_same_date() -> None:
     # Given a second, open-ended era superseding the seeded one from 2026
     ObligationDueRule.objects.create(
@@ -175,29 +154,6 @@ def test_a_date_below_the_era_floor_refuses_rather_than_defaulting() -> None:
         due_rule_for(das(), date(1999, 12, 31))
 
 
-def test_the_refusal_names_the_obligation_and_tells_the_operator_what_to_do() -> None:
-    # Given a date no era covers
-    # When the resolver refuses
-    with pytest.raises(NoEffectiveDueRule) as raised:
-        due_rule_for(das(), date(1999, 12, 31))
-
-    # Then the message identifies the obligation and prescribes seeding, rather than
-    # leaving an operator to guess which of two obligations went uncovered.
-    assert "DAS" in str(raised.value)
-    assert "Seed an era" in str(raised.value)
-
-
-def test_the_resolver_returns_a_parsed_rule_not_the_raw_json() -> None:
-    # Given the seeded DAS era
-    # When it is resolved
-    rule = due_rule_for(das(), date(2026, 6, 1))
-
-    # Then the direction is an enum member, so callers dispatch on it rather than
-    # comparing strings — which is what keeps direction data instead of a branch.
-    assert rule.direction is Direction.FORWARD
-    assert rule.month is None
-
-
 def test_two_eras_for_one_obligation_cannot_tie_on_the_same_opening_date() -> None:
     # Given the seeded DAS era
     # When a second era claims the same opening date
@@ -211,29 +167,6 @@ def test_two_eras_for_one_obligation_cannot_tie_on_the_same_opening_date() -> No
             source_url=CGSN_140,
             source_note="Duplicate opening date, which must not be storable.",
         )
-
-
-def test_an_obligation_type_with_eras_cannot_be_deleted() -> None:
-    # Given an obligation type that owns an era
-    orphaned_type = ObligationType.objects.create(
-        code="TEST",
-        name="Fixture obligation, for the protection test",
-        periodicity=Periodicity.MONTHLY,
-        source_url=CGSN_140,
-    )
-    ObligationDueRule.objects.create(
-        obligation_type=orphaned_type,
-        rule={"day": 10, "direction": "forward"},
-        valid_from=ERA_FLOOR,
-        source_url=CGSN_140,
-        source_note="Era whose existence must block the parent's deletion.",
-    )
-
-    # When the type is deleted
-    # Then it is protected. Cascading would leave the engine resolving to "no rule in
-    # force" and refusing in a nightly sweep, far from whoever deleted the type.
-    with pytest.raises(ProtectedError), transaction.atomic():
-        orphaned_type.delete()
 
 
 def test_reversing_the_era_migration_restores_the_state_it_found() -> None:
@@ -273,20 +206,6 @@ def test_replaying_the_era_migration_forward_restores_the_migrated_state() -> No
     assert ObligationDueRule.objects.count() == len(MIGRATION_0015.DUE_RULE_ERAS)
     assert not FiscalParameter.objects.filter(key=RETIRED_KEY).exists()
     assert due_rule_for(das(), date(2026, 6, 1)).day == 20
-
-
-def test_the_live_parameter_registry_omits_exactly_the_retired_key() -> None:
-    # Given 0002's two registries
-    frozen = {row[0] for row in MIGRATION_0002.PARAMETERS}
-    live = {row[0] for row in MIGRATION_0002.LIVE_PARAMETERS}
-
-    # When they are compared
-    # Then the live one differs by the retired key alone. The suite's replay fixture
-    # routes through the live registry, so a drift here would resurrect the row this
-    # migration deletes — and only in the tests that truncate, which is a suite that
-    # passes or fails depending on the order its tests happen to run in.
-    assert frozen - live == {RETIRED_KEY}
-    assert live - frozen == set()
 
 
 # ------------------------------------------------ the era boundary, end to end

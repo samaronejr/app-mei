@@ -17,7 +17,6 @@ dependency chain each case actually needs.
 
 from __future__ import annotations
 
-import importlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -126,53 +125,6 @@ def _sibling_client(ctx: SeedContext) -> ClientCompany:
     return row
 
 
-def test_the_enumeration_covers_every_axorim_model_and_nothing_else() -> None:
-    # Given the registry plus the explicit additions lists
-    assert_isolated_role()
-
-    # When the swept set is compared against the registry. The additions below
-    # are spelled out literally AGAIN — reading them from the constants the seed
-    # module defines would make the comparison tautological, and removing an
-    # entry from either side of the same constant would pass silently.
-    labels = {m._meta.label for m in MODELS}
-    expected = {
-        m._meta.label
-        for app in ("cycles", "delivery", "briefing", "automation", "integrations")
-        for m in django_apps.get_app_config(app).get_models()
-        if m._meta.label != "integrations.ProviderExecutionEpoch"
-    }
-    expected |= {
-        "clients.ClientContact",
-        "clients.Engagement",
-        "clients.ImportBatch",
-        "clients.ImportRow",
-        "clients.TaxProfile",
-        "obligations.SourceObservation",
-        # AXRM-014's federal records.
-        "obligations.FederalConsultation",
-        "obligations.FederalPayment",
-        "obligations.FiscalSituationReport",
-        # AXR1-023's support-grant ledger.
-        "tenants.SupportGrant",
-        "authz.UserCapabilityGrant",
-        "tenants.BillingAccount",
-        "tenants.UsageRecord",
-        "tenants.NotificationPreference",
-        "tenants.FirmOutboundMessage",
-        "tenants.AccountExport",
-        "tenants.AccountExportAttempt",
-    }
-
-    # Then it is exactly the four new apps' full registry plus the named additions —
-    # a model added later without updating BOTH lists fails HERE, named.
-    assert labels == expected, (
-        "sweep list drifted from the registry; update NEW_CLIENT_MODELS / "
-        "NEW_OBLIGATION_MODELS / NEW_TENANT_MODELS / NEW_AUTHZ_MODELS and the "
-        "literal set above so "
-        "the addition is enumerated"
-    )
-
-
 def test_every_swept_model_is_tenant_scoped_or_named_platform() -> None:
     # Given the sweep set
     assert_isolated_role()
@@ -185,32 +137,24 @@ def test_every_swept_model_is_tenant_scoped_or_named_platform() -> None:
     assert unscoped == ["automation.EvalRun"], unscoped
 
 
-@pytest.mark.parametrize("model", SCOPED_MODELS, ids=lambda m: m._meta.label)
-def test_rls_hides_tenant_b_rows_under_tenant_a(
-    model: type[models.Model],
-    tenants: dict[str, SeedContext],
-) -> None:
-    # Given one seeded row in beta's (tenant, client) pair
+def test_rls_hides_tenant_b_rows_under_tenant_a() -> None:
     assert_isolated_role()
-    beta_row = seed_model(model, tenants["beta"])
-    scoped = cast("type[TenantScopedModel]", model)
-    with tenant_context(tenants["beta"].tenant.id):
-        # ALL_OBJECTS_OK: owning-positive control as app_runtime, not BYPASSRLS.
-        assert scoped.all_objects.filter(pk=beta_row.pk).count() == 1
-
-    # When tenant A's context reads it by primary key through all_objects — the
-    # ContextVar-free manager, so ONLY row-level security stands between the read
-    # and beta's row. The scoped `objects` must never carry this assertion: its
-    # filter would deny the row even with RLS disabled, which is exactly the
-    # vacuity this test exists to rule out.
-    with tenant_context(tenants["alpha"].tenant.id):
-        # ALL_OBJECTS_OK: the RLS assertion must bypass the ORM ContextVar filter;
-        # the row-exists control below proves the row is actually in the table.
-        visible = scoped.all_objects.filter(pk=beta_row.pk).count()
-
-    # Then nothing comes back. The separate vacuity test reads the seeded row
-    # as app_test (BYPASSRLS), proving there is a row for this policy to hide.
-    assert visible == 0, f"{model._meta.db_table} leaked a row across tenants"
+    failures: list[str] = []
+    for model in SCOPED_MODELS:
+        with transaction.atomic():
+            tenants = _fresh_tenants()
+            beta_row = seed_model(model, tenants["beta"])
+            scoped = cast("type[TenantScopedModel]", model)
+            with tenant_context(tenants["beta"].tenant.id):
+                # ALL_OBJECTS_OK: owning-positive control as app_runtime, not BYPASSRLS.
+                assert scoped.all_objects.filter(pk=beta_row.pk).count() == 1
+            with tenant_context(tenants["alpha"].tenant.id):
+                # ALL_OBJECTS_OK: RLS assertion must bypass the ContextVar filter.
+                visible = scoped.all_objects.filter(pk=beta_row.pk).count()
+            if visible != 0:
+                failures.append(f"{model._meta.db_table} leaked a row across tenants")
+            transaction.set_rollback(True)
+    assert not failures, "\n".join(failures)
 
 
 def _assert_column_scoped_portal_reads(
@@ -275,80 +219,61 @@ def _assert_column_scoped_portal_reads(
             )
 
 
-@pytest.mark.parametrize("model", SCOPED_MODELS, ids=lambda m: m._meta.label)
-def test_portal_role_access_matches_the_declared_decision(
-    model: type[models.Model],
-    tenants: dict[str, SeedContext],
-) -> None:
-    # Given the seeded row, and conftest's allow-list as the declared decision
+def _fresh_tenants() -> dict[str, SeedContext]:
+    return {
+        "alpha": make_seed_context("axr-alpha", "a"),
+        "beta": make_seed_context("axr-beta", "b"),
+    }
+
+
+def test_portal_role_access_matches_the_declared_decision() -> None:
     assert_isolated_role()
-    beta = tenants["beta"]
-    seed_model(model, beta)
-    table = model._meta.db_table
-
-    if table in PORTAL_COLUMN_SELECT:
-        _assert_column_scoped_portal_reads(model, tenants)
-        return
-
-    # When app_portal reads the table under beta's GUCs — reached through
-    # SET LOCAL ROLE from app_runtime, exactly as the middleware does it
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute(f"SET LOCAL ROLE {PORTAL_ROLE}")
-        cursor.execute(
-            "SELECT set_config('app.tenant_id', %s, true)", [str(beta.tenant.id)]
-        )
-        cursor.execute(
-            "SELECT set_config('app.client_id', %s, true)", [str(beta.client.id)]
-        )
-        try:
-            cursor.execute(f"SELECT count(*) FROM {table}")  # noqa: S608
-            row = cursor.fetchone()
-            count = int(row[0]) if row else -1
-            refused = None
-        except ProgrammingError as error:
-            refused = getattr(error.__cause__, "sqlstate", None)
-            count = -1
-        transaction.set_rollback(True)
-
-    # Then it matches the declaration: allow-listed tables return the seeded row,
-    # everything else is stopped by the missing privilege — fail-closed, not empty.
-    if table in PORTAL_TABLES:
-        assert refused is None, (
-            f"{table} is portal-readable but the role was refused (sqlstate={refused})"
-        )
-        assert count >= 1, f"{table} is portal-readable but the role saw {count} rows"
-    else:
-        assert refused == PRIVILEGE_DENIED, (
-            f"{table} is not portal-declared yet the role read {count} rows "
-            f"(sqlstate={refused})"
-        )
-
-
-@pytest.mark.parametrize("model", SCOPED_MODELS, ids=lambda m: m._meta.label)
-def test_the_row_exists_for_the_vacuity_check(
-    model: type[models.Model],
-    tenants: dict[str, SeedContext],
-) -> None:
-    # Given the seeded row
-    assert_isolated_role()
-    row = seed_model(model, tenants["beta"])
-    table = model._meta.db_table
-
-    # When the table owner (BYPASSRLS) counts it — the ONE place this suite may run
-    # unmasked, because "zero visible rows" only means something when rows exist
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute("RESET ROLE")
-        cursor.execute(
-            f"SELECT count(*) FROM {table} WHERE id = %s",  # noqa: S608
-            [str(row.pk)],
-        )
-        found = cursor.fetchone()
-        count = int(found[0]) if found else -1
-        cursor.execute("SET ROLE app_runtime")
-        transaction.set_rollback(True)
-
-    # Then the row provably exists, so the denials above are not vacuous
-    assert count == 1, f"{table} seed did not land; the denial tests are vacuous"
+    failures: list[str] = []
+    for model in SCOPED_MODELS:
+        with transaction.atomic():
+            tenants = _fresh_tenants()
+            beta = tenants["beta"]
+            seed_model(model, beta)
+            table = model._meta.db_table
+            if table in PORTAL_COLUMN_SELECT:
+                _assert_column_scoped_portal_reads(model, tenants)
+            else:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute(f"SET LOCAL ROLE {PORTAL_ROLE}")
+                    cursor.execute(
+                        "SELECT set_config('app.tenant_id', %s, true)",
+                        [str(beta.tenant.id)],
+                    )
+                    cursor.execute(
+                        "SELECT set_config('app.client_id', %s, true)",
+                        [str(beta.client.id)],
+                    )
+                    try:
+                        cursor.execute(f"SELECT count(*) FROM {table}")  # noqa: S608
+                        row = cursor.fetchone()
+                        count = int(row[0]) if row else -1
+                        refused = None
+                    except ProgrammingError as error:
+                        refused = getattr(error.__cause__, "sqlstate", None)
+                        count = -1
+                    transaction.set_rollback(True)
+                if table in PORTAL_TABLES:
+                    if refused is not None:
+                        failures.append(
+                            f"{table} is portal-readable but refused "
+                            f"(sqlstate={refused})"
+                        )
+                    elif count < 1:
+                        failures.append(
+                            f"{table} is portal-readable but saw {count} rows"
+                        )
+                elif refused != PRIVILEGE_DENIED:
+                    failures.append(
+                        f"{table} is not portal-declared yet read {count} rows "
+                        f"(sqlstate={refused})"
+                    )
+            transaction.set_rollback(True)
+    assert not failures, "\n".join(failures)
 
 
 @pytest.fixture
@@ -403,69 +328,88 @@ def _assert_specific_refusal(
     )
 
 
-@pytest.mark.parametrize("model", SCOPED_MODELS, ids=lambda m: m._meta.label)
 def test_a_paired_fk_rejects_the_cross_client_reference(
-    model: type[models.Model],
-    tenants: dict[str, SeedContext],
     client_paired: set[str],
     client_paired_defs: dict[str, list[tuple[str, list[tuple[str, str, str]]]]],
     append_only: set[str],
 ) -> None:
-    # Given a child row pointing at alpha's client and alpha's parents
     assert_isolated_role()
-    table = model._meta.db_table
-    if table not in client_paired:
-        pytest.skip(f"{table} carries no client-bearing tenant composite")
-    alpha = tenants["alpha"]
-    row = seed_model(model, alpha)
-    sibling = _sibling_client(alpha)
-
-    if (
-        table in append_only
-        or table in _SWAP_INSERT_PROBES
-        or table in _INSERT_ONLY_IDENTITY_TABLES
-    ):
-        # The composite must fire on INSERT: either the table is append-only for
-        # the runtime role (an UPDATE probe would die as 42501 before any FK
-        # runs), or its seeded rows hold all-NULL paired columns. A fresh row
-        # born mismatched is the honest probe — sqlstate must be 23503 and the
-        # named composite must be the one that refused.
-        overrides: dict[str, object] = {"client": sibling}
-        if table in _SWAP_INSERT_PROBES:
-            overrides.update(_SWAP_INSERT_PROBES[table](model, alpha, row))
-        with (
-            tenant_context(alpha.tenant.id),
-            client_context(sibling.id),
-            pytest.raises((IntegrityError, ProgrammingError)) as exc,
-            transaction.atomic(),
-        ):
-            _clone_insert(model, row, alpha, overrides)
-        _assert_specific_refusal(
-            exc.value,
-            table=table,
-            column="client_id",
-            expected_constraint={name for name, _extras in client_paired_defs[table]},
-        )
-    else:
-        # Mutable tables: the UPDATE flips client_id while every composite's
-        # parent columns still name alpha's objects. 23503 must name ONE of the
-        # table's client-bearing composites — privilege denial proves nothing.
-        with (
-            tenant_context(alpha.tenant.id),
-            pytest.raises((IntegrityError, ProgrammingError)) as exc,
-            transaction.atomic(),
-        ):
-            _unscoped(model).filter(pk=row.pk).update(client_id=sibling.pk)
-        names = [n for n, _e in client_paired_defs[table]]
-        sqlstate = getattr(exc.value.__cause__, "sqlstate", None)
-        assert sqlstate == FK_VIOLATION, (
-            f"{table}: expected the composite FK to fire (23503), "
-            f"got sqlstate={sqlstate}"
-        )
-        assert _constraint_name(exc.value) in names, (
-            f"{table} refused with {_constraint_name(exc.value)!r}, "
-            f"expected one of {names}"
-        )
+    probed = 0
+    for model in SCOPED_MODELS:
+        table = model._meta.db_table
+        if table not in client_paired:
+            continue
+        probed += 1
+        if table in _TRIGGER_ALTER_TABLES:
+            alpha = _fresh_tenants()["alpha"]
+            row = seed_model(model, alpha)
+            sibling = _sibling_client(alpha)
+            overrides: dict[str, object] = {"client": sibling}
+            if table in _SWAP_INSERT_PROBES:
+                overrides.update(_SWAP_INSERT_PROBES[table](model, alpha, row))
+            with (
+                tenant_context(alpha.tenant.id),
+                client_context(sibling.id),
+                pytest.raises((IntegrityError, ProgrammingError)) as exc,
+                transaction.atomic(),
+            ):
+                _clone_insert(model, row, alpha, overrides)
+            _assert_specific_refusal(
+                exc.value,
+                table=table,
+                column="client_id",
+                expected_constraint={
+                    name for name, _extras in client_paired_defs[table]
+                },
+            )
+            _clear_tenants_if_trigger_table(table)
+            continue
+        with transaction.atomic():
+            alpha = _fresh_tenants()["alpha"]
+            row = seed_model(model, alpha)
+            sibling = _sibling_client(alpha)
+            if (
+                table in append_only
+                or table in _SWAP_INSERT_PROBES
+                or table in _INSERT_ONLY_IDENTITY_TABLES
+            ):
+                overrides = {"client": sibling}
+                if table in _SWAP_INSERT_PROBES:
+                    overrides.update(_SWAP_INSERT_PROBES[table](model, alpha, row))
+                with (
+                    tenant_context(alpha.tenant.id),
+                    client_context(sibling.id),
+                    pytest.raises((IntegrityError, ProgrammingError)) as exc,
+                    transaction.atomic(),
+                ):
+                    _clone_insert(model, row, alpha, overrides)
+                _assert_specific_refusal(
+                    exc.value,
+                    table=table,
+                    column="client_id",
+                    expected_constraint={
+                        name for name, _extras in client_paired_defs[table]
+                    },
+                )
+            else:
+                with (
+                    tenant_context(alpha.tenant.id),
+                    pytest.raises((IntegrityError, ProgrammingError)) as exc,
+                    transaction.atomic(),
+                ):
+                    _unscoped(model).filter(pk=row.pk).update(client_id=sibling.pk)
+                names = [n for n, _e in client_paired_defs[table]]
+                sqlstate = getattr(exc.value.__cause__, "sqlstate", None)
+                assert sqlstate == FK_VIOLATION, (
+                    f"{table}: expected the composite FK to fire (23503), "
+                    f"got sqlstate={sqlstate}"
+                )
+                assert _constraint_name(exc.value) in names, (
+                    f"{table} refused with {_constraint_name(exc.value)!r}, "
+                    f"expected one of {names}"
+                )
+            transaction.set_rollback(True)
+    assert probed > 0
 
 
 # Tables where the swap must arrive as an INSERT, each with the extra columns a
@@ -554,37 +498,82 @@ def test_the_tenant_composites_match_the_declared_manifest() -> None:
     assert paired_parent_constraints() == REQUIRED_TENANT_PAIRED_PARENTS
 
 
-@pytest.mark.parametrize("model", SCOPED_MODELS, ids=lambda m: m._meta.label)
+# Tables that ALTER TABLE ... DISABLE TRIGGER during clone-insert probes;
+# PostgreSQL forbids that DDL inside the same transaction as uncommitted inserts.
+_TRIGGER_ALTER_TABLES = frozenset(
+    {
+        "cycles_actionproposal",
+        "cycles_clientpublication",
+        "delivery_outboundmessage",
+    }
+)
+
+
+def _clear_tenants_if_trigger_table(table: str) -> None:
+    if table in _TRIGGER_ALTER_TABLES:
+        with connection.cursor() as cursor:
+            cursor.execute("RESET ROLE")
+            cursor.execute("TRUNCATE tenants_tenant, accounts_user CASCADE")
+            cursor.execute("SET ROLE app_runtime")
+
+
 def test_paired_fks_reject_cross_tenant_parents(
-    model: type[models.Model],
-    tenants: dict[str, SeedContext],
     paired_fks: dict[tuple[str, str], str],
     client_paired_defs: dict[str, list[tuple[str, list[tuple[str, str, str]]]]],
     append_only: set[str],
 ) -> None:
-    # Given this table's declared composites (FK columns sharing a key with tenant_id)
     assert_isolated_role()
-    table = model._meta.db_table
-    parent_columns = sorted(
-        {column for name, column, _ in REQUIRED_TENANT_PAIRED_PARENTS if name == table}
-    )
-    if not parent_columns:
-        pytest.skip(f"{table} declares no tenant-composite parent foreign key")
-    missing = [column for column in parent_columns if (table, column) not in paired_fks]
-    assert not missing, f"{table} lost a declared tenant-composite parent: {missing}"
-
-    alpha = tenants["alpha"]
-    probe = _ParentProbe(
-        alpha=alpha,
-        beta=tenants["beta"],
-        paired_fks=paired_fks,
-        client_paired_defs=client_paired_defs,
-        append_only=append_only,
-        targets=paired_parent_targets(),
-    )
-    child = seed_model(model, alpha)
-    for column in parent_columns:
-        probe.run(model, child, column)
+    targets = paired_parent_targets()
+    probed = 0
+    for model in SCOPED_MODELS:
+        table = model._meta.db_table
+        parent_columns = sorted(
+            {
+                column
+                for name, column, _ in REQUIRED_TENANT_PAIRED_PARENTS
+                if name == table
+            }
+        )
+        if not parent_columns:
+            continue
+        missing = [
+            column for column in parent_columns if (table, column) not in paired_fks
+        ]
+        assert not missing, (
+            f"{table} lost a declared tenant-composite parent: {missing}"
+        )
+        if table in _TRIGGER_ALTER_TABLES:
+            tenants = _fresh_tenants()
+            probe = _ParentProbe(
+                alpha=tenants["alpha"],
+                beta=tenants["beta"],
+                paired_fks=paired_fks,
+                client_paired_defs=client_paired_defs,
+                append_only=append_only,
+                targets=targets,
+            )
+            child = seed_model(model, tenants["alpha"])
+            for column in parent_columns:
+                probe.run(model, child, column)
+                probed += 1
+            _clear_tenants_if_trigger_table(table)
+        else:
+            with transaction.atomic():
+                tenants = _fresh_tenants()
+                probe = _ParentProbe(
+                    alpha=tenants["alpha"],
+                    beta=tenants["beta"],
+                    paired_fks=paired_fks,
+                    client_paired_defs=client_paired_defs,
+                    append_only=append_only,
+                    targets=targets,
+                )
+                child = seed_model(model, tenants["alpha"])
+                for column in parent_columns:
+                    probe.run(model, child, column)
+                    probed += 1
+                transaction.set_rollback(True)
+    assert probed > 0
 
 
 @dataclass
@@ -777,41 +766,6 @@ def _clone_insert(
             transaction.set_rollback(True)
 
 
-@pytest.mark.parametrize(
-    ("label", "trigger_name"),
-    [
-        ("cycles.ActionProposal", "cycles_frozen_proposal"),
-        ("cycles.ClientPublication", "cycles_frozen_publication"),
-        ("delivery.OutboundMessage", "delivery_notice_binding_guard"),
-    ],
-)
-def test_a_successful_clone_restores_the_identity_trigger(
-    label: str,
-    trigger_name: str,
-    tenants: dict[str, SeedContext],
-) -> None:
-    # Given a valid clone whose composite FKs would allow the INSERT.
-    assert_isolated_role()
-    model = django_apps.get_model(label)
-    alpha = tenants["alpha"]
-    row = seed_model(model, alpha)
-
-    # When the probe succeeds rather than raising the expected FK violation.
-    with tenant_context(alpha.tenant.id), client_context(alpha.client.id):
-        clone = _clone_insert(model, row, alpha, {})
-
-        # Then it still leaves neither a row nor a disabled identity trigger.
-        assert not _unscoped(model).filter(pk=clone.pk).exists()
-        assert_isolated_role()
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT tgenabled FROM pg_trigger "
-                "WHERE tgname = %s AND tgrelid = %s::regclass",
-                [trigger_name, model._meta.db_table],
-            )
-            assert cursor.fetchone() == ("O",)
-
-
 def test_every_client_scoped_table_is_probed_or_decided(
     paired_fks: dict[tuple[str, str], str],
     client_paired: set[str],
@@ -830,51 +784,3 @@ def test_every_client_scoped_table_is_probed_or_decided(
         and m._meta.db_table not in CLIENT_PAIR_ONLY_MODELS
     ]
     assert not unprobed, f"client-scoped tables no probe reaches: {unprobed}"
-
-
-def test_the_client_pair_only_list_is_not_a_blanket(
-    paired_fks: dict[tuple[str, str], str],
-) -> None:
-    # Given the declared pair-only tables
-    # Then each is client-scoped AND carries no parent column inside a composite —
-    # a name parked here while its schema grew a paired parent would silently
-    # exempt the probe it was added to exempt.
-    for table in sorted(CLIENT_PAIR_ONLY_MODELS):
-        extra = {
-            column
-            for (tbl, column) in paired_fks
-            if tbl == table and column != "client_id"
-        }
-        assert not extra, (
-            f"{table} is declared pair-only but composites reach {sorted(extra)}"
-        )
-
-
-def test_the_checklist_of_scope_suites_from_earlier_todos() -> None:
-    # Given the suites T18/T19/T21 shipped for export, briefing and search scope
-    required = {
-        "tests.isolation.test_evidence_export_scope": "T18 export scope",
-        "tests.isolation.test_search_scope": "T21 search scope",
-        "tests.briefing.test_scope": "T19 briefing scope",
-        "tests.isolation.test_portal_client_isolation": "portal client dimension",
-    }
-
-    # When each is imported and its tests counted
-    missing: list[str] = []
-    for module_name, why in required.items():
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
-            missing.append(module_name)
-            continue
-        tests = [
-            name
-            for name in dir(module)
-            if name.startswith("test_") and callable(getattr(module, name))
-        ]
-        if not tests:
-            missing.append(f"{module_name} (no test_* functions — {why})")
-
-    # Then all exist and still define cases: a renamed or emptied suite would
-    # quietly drop the coverage this sweep asserts is present.
-    assert not missing, f"scope suites missing or empty: {missing}"

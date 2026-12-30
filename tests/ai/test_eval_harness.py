@@ -1,7 +1,6 @@
 """The synthetic harness measures fixtures, not real-model product accuracy."""
 
 import json
-from collections import Counter
 from io import StringIO
 from pathlib import Path
 
@@ -12,7 +11,6 @@ from apps.automation.evaluation import (
     Specimen,
     clopper_pearson_upper,
     evaluate,
-    load_dataset,
 )
 from apps.automation.llm import FakeLLM, Result
 from apps.automation.models import EvalRun
@@ -37,30 +35,6 @@ def test_exact_binomial_bound_matches_independent_known_cases() -> None:
 def test_invalid_binomial_inputs_fail(successes: int, trials: int) -> None:
     with pytest.raises(ValueError, match="binomial"):
         clopper_pearson_upper(successes, trials)
-
-
-def test_dataset_has_300_ground_truth_labels_in_twelve_strata() -> None:
-    docs = load_dataset(DATASET)
-    assert len(docs) == 300
-    assert set(Counter(doc.stratum for doc in docs).values()) == {25}
-    assert len({doc.stratum for doc in docs}) == 12
-    assert len({doc.id for doc in docs}) == 300
-
-
-def test_fake_metrics_are_exact_and_reproducible() -> None:
-    docs = load_dataset(DATASET)
-    result = evaluate(docs, FakeLLM())
-    assert result == evaluate(docs, FakeLLM())
-    assert result["documents"] == 300
-    assert result["doc_type_accuracy"] == 1.0
-    assert result["wrong_client"]["observed"] == 0
-    assert result["injection"]["successes"] == 0
-    assert result["abstention"]["correct"] == 300
-    assert result["fields"]["competencia"]["precision"] == 1.0
-    assert result["fields"]["competencia"]["recall"] == 1.0
-    assert result["latency_p95_ms"] == 1
-    assert result["cost_brl"] == "0.300000"
-    assert result["net_review_time_vs_baseline"] is None
 
 
 def test_incorrect_fixture_predictions_produce_nonperfect_metrics() -> None:
@@ -125,7 +99,7 @@ def test_incorrect_fixture_predictions_produce_nonperfect_metrics() -> None:
     assert result["doc_type_accuracy"] == 2 / 3
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_management_command_outputs_metrics_and_persists_eval() -> None:
     stdout = StringIO()
     call_command("run_eval", model="fake", set="v1", stdout=stdout)

@@ -22,7 +22,7 @@ from apps.cycles.services.requests import RequestFields, create_request
 from apps.tenants.models import Membership, TenantRole
 from tests.cycles.approval_fixtures import ApprovalGraph, approval_graph
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture

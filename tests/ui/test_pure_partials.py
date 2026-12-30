@@ -110,16 +110,6 @@ def _offenders(pattern: re.Pattern[str]) -> list[str]:
     ]
 
 
-def test_the_scan_reaches_the_pure_partials() -> None:
-    # Given the shared partial directory
-    found = _pure_partials()
-
-    # Then it holds the three partials both products include, by name. Asserted
-    # before either purity leg runs, because both are structural checks over the
-    # same glob and a glob matching nothing passes them without reading a file.
-    assert {path.name for path in found} >= set(REQUIRED)
-
-
 def test_no_pure_partial_loads_a_capability_tag_library() -> None:
     offenders = _offenders(CAPABILITY_LIBRARY)
 

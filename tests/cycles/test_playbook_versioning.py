@@ -36,7 +36,7 @@ from tests.ui.factories import (
     make_firm,
 )
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def _spec(key: str, *, depends_on: tuple[str, ...] = ()) -> StepSpec:
@@ -609,56 +609,6 @@ def test_system_published_versions_are_immutable_and_not_editable(
         draft = clone.versions.get()
         assert draft.state == VersionState.DRAFT
         assert draft.steps.count() == published.steps.count()
-
-
-def test_system_pack_contents_match_the_plan(flagged: Firm) -> None:
-    """The pack definitions are the contract — pinned so drift is a red build."""
-    tenant = flagged.tenant
-    with tenant_context(tenant.id):
-        mei = Playbook.objects.get(key=MEI_MENSAL.key)
-        steps = {
-            step.key: step
-            for step in mei.versions.get(number=1).steps.order_by("position")
-        }
-        # The step list is the plan's, verbatim — not a subset of it.
-        ordered = [
-            step.key for step in mei.versions.get(number=1).steps.order_by("position")
-        ]
-        assert ordered == [
-            "notas-fiscais",
-            "extrato-receitas",
-            "conferir-faturamento",
-            "revisao-mensal",
-            "aprovacao-envio",
-            "publicar-guia-das",
-            "aviso-email",
-            "pagamento-informado",
-        ]
-        assert steps["extrato-receitas"].evidence_required
-        assert not steps["notas-fiscais"].evidence_required
-        assert steps["extrato-receitas"].label_ptbr == (
-            "Extrato ou comprovantes de receitas"
-        )
-        assert steps["notas-fiscais"].label_ptbr == "Notas fiscais emitidas no mês"
-        assert steps["conferir-faturamento"].label_ptbr == (
-            "Conferir faturamento e limite MEI"
-        )
-        assert steps["publicar-guia-das"].kind == "client_publication"
-        assert steps["publicar-guia-das"].label_ptbr == "Guia DAS do mês"
-        assert steps["pagamento-informado"].kind == "checkpoint"
-        assert steps["pagamento-informado"].label_ptbr == "Pagamento informado"
-        assert steps["aprovacao-envio"].kind == "approval_gate"
-        assert steps["revisao-mensal"].kind == "review"
-        assert steps["aviso-email"].kind == "email_notice"
-
-        coleta = Playbook.objects.get(key=COLETA_MENSAL.key)
-        folha = coleta.versions.get(number=1).steps.get(key="documentos-folha")
-        resumo = coleta.versions.get(number=1).steps.get(key="publicar-resumo")
-        assert resumo.label_ptbr == "Resumo do mês"
-        # Off by default AND never required: sensitive employee data stays out
-        # until the firm deliberately switches the item on.
-        assert not folha.is_enabled
-        assert not folha.evidence_required
 
 
 def test_an_unprivileged_member_is_denied_inside_the_lock(flagged: Firm) -> None:

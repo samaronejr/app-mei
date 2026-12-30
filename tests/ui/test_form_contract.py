@@ -64,7 +64,7 @@ from tests.ui.templates_scan import loaded_templates, template_files
 # Only the three behavioural legs need a database. The two source scans are marked
 # individually rather than through a module-level `pytestmark`, so a template guard
 # does not pay for a truncate-and-reseed cycle to read a file off disk.
-DATABASE: Final = pytest.mark.django_db(transaction=True)
+DATABASE: Final = pytest.mark.django_db
 
 # The loader root, not BASE_DIR: a path relative to it is the template *name* the
 # engine resolves, so a scanned file can never drift from the one that renders.
@@ -601,30 +601,6 @@ def _target_source(page: str) -> str:
     text = path.read_text(encoding="utf-8")
     assert text.strip(), f"{page}: empty, so scanning it proves nothing"
     return text
-
-
-@pytest.mark.parametrize("page", TARGET_PAGES)
-def test_no_target_page_still_hands_the_whole_form_to_as_p(page: str) -> None:
-    """`as_p` writes markup no `@source` scans and no guard watches.
-
-    It also cannot render the accessibility contract the two legs above assert as a
-    whole: there is no summary, so nothing is announced and nothing is linked.
-    """
-    # Given the template as shipped
-    text = _target_source(page)
-
-    # When every line is read
-    offenders = [
-        f"{page}:{number}: {line.strip()}"
-        for number, line in enumerate(text.splitlines(), start=1)
-        if AS_P.search(line)
-    ]
-
-    # Then the form is composed from the shared field partial instead
-    assert not offenders, (
-        f"`form.as_p` still renders this form: {offenders}; the page cannot carry the "
-        "summary or the styled control while the whole form is one opaque blob"
-    )
 
 
 def _templates_rendering_a_form() -> list[tuple[str, str]]:

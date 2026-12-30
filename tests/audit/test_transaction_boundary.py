@@ -24,7 +24,7 @@ from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.audit.urls import DENIED_SUBJECT
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 TENANT_HOST = "alpha.localhost"
 

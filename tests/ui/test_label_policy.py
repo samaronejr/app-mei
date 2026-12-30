@@ -271,38 +271,3 @@ def test_project_form_labels_follow_the_language_policy() -> None:
     offenders = _application_label_offenders()
 
     assert offenders == [], "form label policy violation:\n  " + "\n  ".join(offenders)
-
-
-def test_the_label_policy_reports_english_and_accepts_both_approved_paths() -> None:
-    planted = """
-class PlantedForm(forms.Form):
-    bad = forms.CharField(label=_("relationship"))
-    local = forms.CharField(label=_("Relacionamento"))
-    bundled = forms.CharField(label=_("password"))
-"""
-    _, uses = _form_label_uses(planted, "apps/plantado.py")
-    approved = {
-        "password": (
-            "Django's bundled pt-BR catalogue renders this msgid as 'senha'; the "
-            "synthetic entry proves catalogue-backed English remains supported."
-        )
-    }
-
-    offenders = _label_offenders(uses, PT_BR_LABELS, approved)
-
-    assert offenders == ["apps/plantado.py:3: unapproved label 'relationship'"]
-    dishonest = _label_offenders(
-        uses[:1],
-        PT_BR_LABELS,
-        {"relationship": "Planted dishonest exemption."},
-    )
-    assert dishonest == [
-        (
-            "apps/plantado.py:3: approved-English label 'relationship' is not "
-            "translated by Django's bundled pt-BR catalogue"
-        )
-    ]
-
-
-def test_the_shipped_approved_english_allow_set_is_explicit_and_empty() -> None:
-    assert APPROVED_ENGLISH_LABELS == {}

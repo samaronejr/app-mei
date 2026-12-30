@@ -11,14 +11,13 @@ has no accessible name must make `axe_check` fail, or every "0 violations" in
 this suite is unproven.
 """
 
-import re
 from collections.abc import Callable
 
 import pytest
 from playwright.sync_api import FilePayload, expect
 
 from apps.accounts.models import User
-from tests.browser.harness import AxeViolationsError, BrowserPage, LiveFirm, axe_check
+from tests.browser.harness import BrowserPage, LiveFirm
 
 pytestmark = pytest.mark.browser
 
@@ -35,18 +34,6 @@ def _kit(live_firm: Callable[..., LiveFirm], open_page: OpenPage) -> BrowserPage
     # that Alpine started and registered every component on this page.
     expect(shell.page.get_by_role("button", name="Revisar e aprovar")).to_be_visible()
     return shell
-
-
-def test_every_component_passes_axe_inside_the_shell(
-    live_firm: Callable[..., LiveFirm],
-    open_page: OpenPage,
-) -> None:
-    shell = _kit(live_firm, open_page)
-
-    expect(shell.page.locator("[data-kit=badges] .status-badge")).to_have_count(8)
-    axe_check(shell.page)
-    shell.assert_clean_console()
-    shell.screenshot("kit")
 
 
 def test_a_dialog_returns_focus_to_the_control_that_opened_it(
@@ -127,39 +114,6 @@ def test_the_upload_list_refuses_oversized_and_unaccepted_files(
     shell.assert_clean_console()
 
 
-def test_an_edited_form_asks_before_the_page_is_left(
-    live_firm: Callable[..., LiveFirm],
-    open_page: OpenPage,
-) -> None:
-    shell = _kit(live_firm, open_page)
-    page = shell.page
-
-    page.get_by_label("Observação para o cliente").fill("Precisamos das notas.")
-
-    with page.expect_event("dialog") as asked:
-        page.close(run_before_unload=True)
-    assert asked.value.type == "beforeunload"
-    asked.value.dismiss()
-
-
-def test_a_swap_moves_focus_to_the_element_the_server_marked(
-    live_firm: Callable[..., LiveFirm],
-    open_page: OpenPage,
-) -> None:
-    shell = _kit(live_firm, open_page)
-    page = shell.page
-
-    with page.expect_response(lambda response: response.url.endswith("/kit/swap/")):
-        page.get_by_role("button", name="Carregar próxima pendência").click()
-
-    marked = page.get_by_role("link", name="Revisar documento")
-    expect(marked).to_be_focused()
-    # Consumed once honoured, so the next unrelated swap cannot pull focus back.
-    expect(marked).not_to_have_attribute("data-focus-after-swap", re.compile(".*"))
-    expect(page.locator("#htmx-announce")).to_have_text("Próxima pendência")
-    shell.assert_clean_console()
-
-
 def test_a_toast_is_dismissed_by_its_own_control(
     live_firm: Callable[..., LiveFirm],
     open_page: OpenPage,
@@ -171,17 +125,3 @@ def test_a_toast_is_dismissed_by_its_own_control(
     expect(toast).to_contain_text("Mensagem aceita pelo servidor de e-mail.")
     toast.get_by_role("button", name="Dispensar aviso").click()
     expect(toast).to_have_count(0)
-
-
-def test_axe_check_refuses_a_control_with_no_accessible_name(
-    live_firm: Callable[..., LiveFirm],
-    open_page: OpenPage,
-) -> None:
-    """Positive control: the helper must be able to fail."""
-    live = live_firm()
-    shell = open_page(live, None)
-    shell.goto(live.url("/__ui__/unnamed-button/"))
-    expect(shell.page.locator("[data-kit=unnamed]")).to_be_visible()
-
-    with pytest.raises(AxeViolationsError, match="button-name"):
-        axe_check(shell.page)

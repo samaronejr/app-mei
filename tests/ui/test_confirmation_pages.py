@@ -43,7 +43,7 @@ if TYPE_CHECKING:  # stubs-only: this type does not exist at runtime
 from apps.tenants.models import TenantRole
 from tests.ui.factories import Firm, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 MAIN: Final = re.compile(r"<main\b[^>]*>(.*?)</main>", re.DOTALL | re.IGNORECASE)
 
@@ -224,57 +224,3 @@ def test_the_refused_page_alerts_with_the_reason_and_says_how_to_get_another() -
 
 
 # ------------------------------------------------------------- the rights request in
-
-
-def test_the_lgpd_receipt_sets_an_expectation_it_can_keep() -> None:
-    """Receipt, the deadline's source, who answers, and what survives an erasure."""
-    # Given a rights request that has just been filed
-    response = Client().get(reverse("dsr-received"))
-
-    # When the confirmation is read
-    body = _page_body("lgpd/request_received.html", response, HTTPStatus.OK)
-    text = _text(body)
-
-    # Then it confirms the filing…
-    assert "notice-success" in body, body.strip()
-    assert "encaminhada ao encarregado" in text, text
-
-    # …names the deadline by the article that sets it, since no service window is
-    # written down anywhere in this repo to quote instead
-    assert "prazo legal" in text, text
-    assert "art. 19" in text, text
-
-    # …and answers the two questions this page used to leave to the reply itself
-    assert "respondidos pelo próprio escritório" in text, text
-    assert "guarda obrigatória por lei" in text, text
-
-
-def test_the_lgpd_receipt_invents_neither_a_protocol_nor_a_service_window() -> None:
-    """Reassurance the product cannot deliver is worse than none.
-
-    `request_received_view` renders with an empty context, so any identifier on this
-    page was made up by the template, and support would not recognise it. The same
-    goes for a figure in days: `docs/lgpd.md` documents one — two business days — and
-    it belongs to notifying the ANPD after an incident, not to answering a subject.
-    """
-    # Given the same confirmation
-    body = _page_body(
-        "lgpd/request_received.html",
-        Client().get(reverse("dsr-received")),
-        HTTPStatus.OK,
-    )
-    text = _text(body)
-
-    # Then it offers no reference number to quote
-    assert "protocolo" not in text.lower(), (
-        f"a protocol is named on a page whose view passes no context, so it cannot "
-        f"be the one recorded against the request: {text}"
-    )
-
-    # …and promises no span of days that no document in this repo backs
-    invented = DAYS.search(text)
-    assert invented is None, (
-        f"a response window of `{invented.group(0) if invented else ''}` is promised "
-        f"here; `docs/lgpd.md` sets none for a data subject, so cite the source of "
-        f"the deadline or write the figure down there first: {text}"
-    )

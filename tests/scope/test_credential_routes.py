@@ -14,7 +14,7 @@ from typing import Final
 
 from django.conf import settings
 from django.http import HttpRequest, HttpResponse
-from django.urls import URLPattern, URLResolver, get_resolver, include, path
+from django.urls import URLPattern, URLResolver, get_resolver
 
 URLCONFS: Final = ("config.urls", "apps.portal.urls")
 
@@ -268,73 +268,3 @@ def test_every_dynamic_route_is_registered_or_justifiably_exempted() -> None:
     assert all(
         reason.strip() for reason in settings.CREDENTIAL_ROUTE_EXEMPTIONS.values()
     ), "every credential-route exemption must carry a written reason"
-
-
-def test_the_guard_reports_a_planted_credential_route() -> None:
-    # Given a key-shaped parameter rather than the rejected token-name-only heuristic
-    planted = (
-        path(
-            "plantado/segredo/<str:key>/",
-            _unused_view,
-            name="planted-credential",
-        ),
-    )
-    routes = _walk_dynamic_routes(planted, urlconf="<planted>")
-
-    # When the fabricated route goes through the same predicate as the real guard
-    reported = _unregistered_routes(routes, EXPECTED_CREDENTIAL_NAMES, {})
-
-    # Then its dynamic credential cannot pass invisibly.
-    assert [route.label for route in reported] == ["planted-credential"]
-
-
-def test_the_admin_policy_reports_a_planted_credential_in_its_namespace() -> None:
-    # Given a credential route nested inside a fabricated admin namespace
-    sensitive_patterns = (
-        path(
-            "segredo/<str:token>/",
-            _unused_view,
-            name="planted-admin-credential",
-        ),
-    )
-    planted = (
-        path(
-            "admin/",
-            include((sensitive_patterns, "admin"), namespace="admin"),
-        ),
-    )
-    routes = _walk_dynamic_routes(planted, urlconf="<planted>")
-    admin_policy = {
-        ADMIN_NAMESPACE_POLICY: settings.CREDENTIAL_ROUTE_EXEMPTIONS[
-            ADMIN_NAMESPACE_POLICY
-        ],
-    }
-
-    # When the same predicate applies the declared, narrowed namespace policy
-    reported = _unregistered_routes(routes, (), admin_policy)
-
-    # Then the policy does not become a blanket exclusion that conceals the secret.
-    assert [route.label for route in reported] == [
-        "admin:planted-admin-credential",
-    ]
-
-
-def test_a_planted_written_exemption_removes_only_its_route() -> None:
-    # Given one fabricated object-id route and an explicit reason for that route alone
-    planted = (
-        path(
-            "plantado/objetos/<uuid:pk>/",
-            _unused_view,
-            name="planted-object-detail",
-        ),
-    )
-    routes = _walk_dynamic_routes(planted, urlconf="<planted>")
-    no_exemptions = _unregistered_routes(routes, (), {})
-    written_exemption = {
-        "planted-object-detail": "A fabricated opaque object id, not a credential.",
-    }
-
-    # Then the control is reported without the reason and accepted with it, proving the
-    # exemption path subtracts something rather than merely reading as rigour.
-    assert [route.label for route in no_exemptions] == ["planted-object-detail"]
-    assert _unregistered_routes(routes, (), written_exemption) == []

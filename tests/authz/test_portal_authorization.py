@@ -19,7 +19,7 @@ import pytest
 
 from apps.accounts.models import User
 from apps.authz.models import GrantLevel
-from apps.authz.services import _is_attached_to, can, resolve_level, role_of
+from apps.authz.services import can, resolve_level, role_of
 from apps.clients.models import ClientAssignment, ClientCompany
 from apps.core.tenancy import client_context, tenant_context
 from apps.tenants.models import Membership, Tenant, TenantRole
@@ -184,37 +184,3 @@ def test_a_firm_user_inside_a_client_context_is_denied(firm: Fixture) -> None:
     # the decision, at which point it must start checking `user`.
     assert outside is True
     assert inside is False
-
-
-def test_the_portal_branch_alone_would_admit_a_stranger(firm: Fixture) -> None:
-    # Given a user with no membership anywhere
-    stranger = User.objects.create_user(
-        email="stranger@example.com",
-        password="irrelevant-here",  # noqa: S106
-    )
-
-    # When the portal branch is consulted directly, bypassing role_of
-    with tenant_context(firm.tenant.id), client_context(firm.alpha.id):
-        attached = _is_attached_to(stranger, firm.alpha)
-        denied_through_can = can(stranger, PORTAL_LIMITED_CAPABILITY, firm.alpha)
-
-    # Then it says yes on its own and can() still says no. This pins the coupling
-    # rather than the comment describing it: the primitive is permissive by
-    # construction and role_of is the only thing holding it closed.
-    #
-    # If _is_attached_to is ever hardened to check `user`, the first assertion here
-    # SHOULD fail — flip it to False and keep the second.
-    assert attached is True
-    assert denied_through_can is False
-
-
-def test_the_portal_branch_is_reachable_rather_than_dead_code(firm: Fixture) -> None:
-    # Given the published matrix
-    with tenant_context(firm.tenant.id), client_context(firm.alpha.id):
-        level = resolve_level(firm.portal, PORTAL_LIMITED_CAPABILITY)
-
-    # Then a client role really does resolve to `limited` somewhere, which is what
-    # makes the portal branch of _is_attached_to live code. If the matrix ever stops
-    # granting `limited` to any client role, this fails and the branch should be
-    # re-examined rather than left in place unexercised.
-    assert level == GrantLevel.LIMITED

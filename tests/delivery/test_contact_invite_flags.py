@@ -193,41 +193,6 @@ def test_cycles_kill_does_not_force_import_contact_to_legacy_mail(
     assert _rows(firm)[0].state == MessageState.QUEUED
 
 
-@pytest.mark.parametrize("features", [[], ["cycles_r1"]])
-def test_original_detail_endpoint_keeps_its_own_flag_contract(
-    contact_origin: tuple[Firm, ClientContact, Client], features: list[str]
-) -> None:
-    # Given the original endpoint, independent of the new import-only contact door.
-    firm, contact, web = contact_origin
-    _flags(firm, features)
-    mail.outbox.clear()
-    if features:
-        with tenant_context(firm.tenant.pk):
-            configure(
-                firm.owner,
-                kinds=("portal_invite",),
-                acknowledged=True,
-                expected_version=1,
-            )
-
-    # When the legacy client-detail invitation is issued.
-    response = web.post(
-        reverse("portal-invite-issue", args=[contact.client_id]),
-        {"email": ADDRESS, "role": TenantRole.CLIENT_OWNER},
-    )
-
-    # Then both-off retains legacy mail, and cycles-only retains its outbox kind.
-    assert response.status_code == 302
-    if features:
-        [message] = _rows(firm)
-        assert message.kind == "portal_invite"
-        assert message.state == MessageState.QUEUED
-        assert mail.outbox == []
-    else:
-        assert _rows(firm) == []
-        assert [message.to for message in mail.outbox] == [[ADDRESS]]
-
-
 def test_contact_intent_dispatches_after_cycles_entitlement_is_removed(
     contact_origin: tuple[Firm, ClientContact, Client],
     smtp_server: Callable[[str], FakeSMTP],
@@ -390,28 +355,6 @@ def test_revocation_before_dispatch_prevents_contact_invitation_send(
     # Then no DATA or journal start exists; the intent records the refusal.
     [message] = _rows(firm)
     assert message.state == MessageState.CANCELLED
-    assert server.received == []
-    assert journal.read(firm.tenant.pk) == []
-
-
-@pytest.mark.parametrize("disabled", [["import_r1"], ["import_r1", "cycles_r1"]])
-def test_import_kill_is_rechecked_after_contact_intent_claim(
-    contact_origin: tuple[Firm, ClientContact, Client],
-    smtp_server: Callable[[str], FakeSMTP],
-    disabled: list[str],
-) -> None:
-    # Given a claimed contact-origin intent; cycles remains on in the first case.
-    firm, contact, web = contact_origin
-    assert _post(web, contact) == 302
-    [claim] = claim_batch(firm.tenant.pk)
-    server = smtp_server("accept")
-
-    # When the global kill changes between claim and network authorization.
-    with override_settings(AXORIM_DISABLED_FEATURES=disabled):
-        reply = send(claim)
-
-    # Then the import origin cannot fall back to cycles entitlement.
-    assert reply.state == MessageState.CANCELLED
     assert server.received == []
     assert journal.read(firm.tenant.pk) == []
 

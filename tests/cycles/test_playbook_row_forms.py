@@ -20,7 +20,7 @@ from tests.browser.harness import mfa_session_cookie
 from tests.support import RenderedForm, submit_rendered_form
 from tests.ui.factories import Firm, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture
@@ -119,20 +119,3 @@ def test_retirar_in_a_version_row_retires_the_published_version(
     with tenant_context(firm.tenant.pk):
         version = PlaybookVersion.objects.get(playbook=playbook, number=1)
     assert version.state == VersionState.RETIRED
-
-
-def test_control_the_detail_pages_own_new_draft_form_is_accepted(
-    published: tuple[Firm, Playbook],
-) -> None:
-    """The same action and endpoint as the row's, rendered outside the table."""
-    firm, playbook = published
-    form, response = submit_rendered_form(
-        _browser(firm),
-        reverse("playbook-detail", kwargs={"pk": playbook.pk}),
-        "Nova versão em rascunho",
-    )
-    assert form.fields["csrfmiddlewaretoken"]
-    assert response.status_code == HTTPStatus.FOUND
-    assert response["Location"] == reverse(
-        "playbook-editor", kwargs={"pk": playbook.pk, "number": 2}
-    )

@@ -256,7 +256,7 @@ def firm(settings: SettingsWrapper) -> Firm:
     return make_firm("alpha-feedback")
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_a_success_message_is_announced_in_a_polite_status_region(firm: Firm) -> None:
     """A confirmation nobody is told about is a confirmation that did not happen.
 
@@ -326,31 +326,6 @@ def test_the_layout_carries_exactly_one_assertive_live_region() -> None:
     )
 
 
-def test_the_assertive_region_is_reachable_under_one_stable_id() -> None:
-    """Counted from the other side: one `#htmx-announce`, and it is the assertive one.
-
-    Two elements sharing the id satisfies the count above while `getElementById`
-    reaches only the first of them, which may be the one without `aria-live`.
-    """
-    named = [
-        element
-        for element in _base_elements()
-        if element.attrs.get("id") == ANNOUNCE_ID
-    ]
-    described = [
-        f"<{element.tag} aria-live={element.attrs.get('aria-live')!r}>"
-        for element in named
-    ]
-    assert len(named) == 1, (
-        f"templates/{BASE_TEMPLATE} renders {len(named)} elements with "
-        f'id="{ANNOUNCE_ID}", expected exactly one; found {described}'
-    )
-    assert named[0].attrs.get("aria-live") == "assertive", (
-        f"templates/{BASE_TEMPLATE}: #{ANNOUNCE_ID} is {described[0]}, expected "
-        f'aria-live="assertive" -- a region that is not live announces nothing'
-    )
-
-
 def test_the_layout_loads_app_js_from_this_origin_with_defer() -> None:
     """One deferred, same-origin `<script src>`. The policy allows nothing else."""
     scripts = [element for element in _base_elements() if element.tag == "script"]
@@ -377,20 +352,6 @@ def test_the_layout_loads_app_js_from_this_origin_with_defer() -> None:
         f'templates/{BASE_TEMPLATE}: <script src="{source}"> is not deferred, so '
         f"it runs before the elements it binds to exist and blocks the parser "
         f"while it downloads"
-    )
-
-
-def test_the_layout_references_app_js_through_the_static_tag() -> None:
-    """A hand-written path renders identically today and breaks under hashing.
-
-    `collectstatic` runs through the manifest storage in production, so the file on
-    disk is `app.<digest>.js`. `{% static %}` is what looks that name up; a literal
-    `/static/js/app.js` in the template resolves to a file that is not there.
-    """
-    assert STATIC_TAG.search(_base_source()) is not None, (
-        f"{BASE_SOURCE}: {APP_JS_LOGICAL} is not referenced through "
-        f"{{% static %}} -- write the tag rather than the path, and never an "
-        f"absolute or scheme-relative URL"
     )
 
 

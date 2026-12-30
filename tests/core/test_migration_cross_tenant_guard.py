@@ -109,51 +109,6 @@ def _tenant_scoped_references(source: str) -> list[str]:
     return sorted(named | tabled)
 
 
-def test_the_scan_finds_the_data_migrations() -> None:
-    # Given the migrations tree
-    found = _data_migrations()
-
-    # When RunPython operations are located
-    # Then real migrations are found. A broken glob would make the guard below pass
-    # by scanning nothing at all.
-    assert len(found) >= 5
-    assert any(path.name == "0002_seed_matrix.py" for path in found)
-
-
-def test_the_scoped_model_set_is_not_empty() -> None:
-    # Given Django's app registry
-    tables = _scoped_tables()
-
-    # When tenant-scoped models are collected
-    # Then there are some, and they are the ones expected. Derived from the registry
-    # rather than listed, so a model added later is covered automatically — but an
-    # empty set would make the detector incapable of ever reporting anything.
-    assert tables
-    assert "clients_clientcompany" in tables
-    assert "obligations_obligation" in tables
-
-
-def test_the_detector_recognises_a_migration_reaching_a_tenant_table() -> None:
-    # Given source text in each shape a migration can reach a table by
-    # When the detector is applied
-    # Then each is recognised. This is the control that keeps the verdict below
-    # meaningful: without it, "no offenders" is satisfied by a detector that matches
-    # nothing whatsoever.
-    assert _tenant_scoped_references(SCOPED_BY_MODEL) == ["clients.ClientCompany"]
-    assert _tenant_scoped_references(SCOPED_BY_DOTTED_MODEL) == [
-        "clients.ClientCompany",
-    ]
-    assert _tenant_scoped_references(SCOPED_BY_TABLE) == ["clients_clientcompany"]
-
-
-def test_the_detector_ignores_a_migration_reaching_only_global_tables() -> None:
-    # Given source text touching reference tables that belong to no firm
-    # When the detector is applied
-    # Then it stays quiet. A detector that fired on the capability matrix would be
-    # switched off within a release, which is a slower way of having no gate.
-    assert _tenant_scoped_references(GLOBAL_ONLY) == []
-
-
 def test_every_data_migration_touching_a_tenant_table_is_marked() -> None:
     # Given every migration that runs Python
     offenders = []

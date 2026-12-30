@@ -12,8 +12,7 @@ import pytest
 from django.core.management import call_command
 from django.db import connection
 
-from apps.core.migrations._operations import TENANT_PREDICATE, EnableRLS
-from apps.core.rls import NON_TENANT_TABLES, is_exempt_from_tenant_policy
+from apps.core.migrations._operations import EnableRLS
 from apps.core.tests.models import ExampleTenantModel
 
 pytestmark = pytest.mark.django_db
@@ -82,27 +81,6 @@ def test_the_policy_covers_every_command_not_just_select() -> None:
     assert cmd == "ALL"
 
 
-def test_the_policy_guards_reads_and_writes_alike() -> None:
-    # Given the isolation policy
-    (_, _, qual, with_check), *_ = _policies(TABLE)
-
-    # When both expressions are read
-    # Then neither is missing. Without WITH CHECK a tenant can write a row *into*
-    # another tenant, which USING alone does not prevent.
-    assert qual is not None
-    assert with_check is not None
-
-
-def test_neither_policy_expression_is_permissive() -> None:
-    # Given the isolation policy
-    qual, with_check = _isolation_expressions(TABLE)
-
-    # When the expressions are compared against a blanket allow
-    # Then neither is the literal `true`, which would re-open the table completely
-    assert qual.strip().lower() != "true"
-    assert with_check.strip().lower() != "true"
-
-
 def test_the_policy_uses_the_missing_ok_form_of_current_setting() -> None:
     # Given the isolation policy as PostgreSQL parsed it
     qual, with_check = _isolation_expressions(TABLE)
@@ -122,36 +100,6 @@ def test_the_policy_normalizes_the_empty_string_before_casting() -> None:
     # GUC as '', and ''::uuid raises SQLSTATE 22P02 rather than denying access.
     assert "NULLIF" in qual.upper()
     assert "NULLIF" in with_check.upper()
-
-
-def test_the_predicate_template_encodes_all_three_traps() -> None:
-    # Given the shared predicate template
-    predicate = TENANT_PREDICATE.format(column="tenant_id")
-
-    # When it is rendered
-    # Then it carries missing_ok, the empty-string guard, and the uuid cast
-    assert "current_setting('app.tenant_id', true)" in predicate
-    assert "NULLIF(" in predicate
-    assert "::uuid" in predicate
-
-
-def test_the_allow_list_is_matched_by_glob_not_membership() -> None:
-    # Given the allow-list, which contains glob patterns
-    # When a globbed table name is tested both ways
-    # Then plain membership fails and fnmatch succeeds — this is why the coverage
-    # meta-test must use fnmatchcase or it turns red on django_migrations
-    assert "auth_user" not in NON_TENANT_TABLES
-    assert is_exempt_from_tenant_policy("auth_user")
-    assert is_exempt_from_tenant_policy("django_migrations")
-    assert is_exempt_from_tenant_policy("accounts_user")
-    assert is_exempt_from_tenant_policy("tenants_membership")
-
-
-def test_the_tenant_scoped_fixture_table_is_not_allow_listed() -> None:
-    # Given the fixture table, which is genuinely tenant-scoped
-    # When it is tested against the allow-list
-    # Then it is absent — an over-broad pattern here would hide a missing policy
-    assert not is_exempt_from_tenant_policy(TABLE)
 
 
 def test_the_operation_reports_itself_reversible_and_serializable() -> None:

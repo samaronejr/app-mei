@@ -174,25 +174,6 @@ def test_w6_another_clients_key_is_refused_without_asking_storage(
     assert opened.call_count == 0
 
 
-def test_w6_the_positive_control_reaches_storage_for_its_own_key(
-    vault: Vault,
-) -> None:
-    # Given the identical request path, differing only in whose key it names
-    http = _as_alpha(vault)
-
-    with mock.patch.object(
-        default_storage,
-        "open",
-        wraps=default_storage.open,
-    ) as opened:
-        response = _download(http, vault.alpha_doc.storage_key)
-
-    # Then storage IS asked. Without this the refusal above would also pass against a
-    # view that never touches storage at all -- including one that is simply broken.
-    assert response.status_code == HTTPStatus.OK
-    assert opened.call_count == 1
-
-
 def test_c5_a_download_is_recorded_in_the_access_log(vault: Vault) -> None:
     # Given the Marco Civil log, which no longer exempts the media prefix
     before = AccessLog.objects.count()

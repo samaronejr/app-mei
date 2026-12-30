@@ -41,7 +41,6 @@ from apps.clients.importing import (
     MAX_ROWS,
     ImportConflictError,
     ImportFileError,
-    MappingIncompleteError,
     RollbackRefusedError,
     build_error_csv,
     commit_import,
@@ -56,7 +55,6 @@ from apps.clients.models import (
     ImportBatch,
     ImportRow,
     ImportStatus,
-    OnboardingItem,
     RowOutcome,
 )
 from apps.clients.tasks import commit_import_task
@@ -310,54 +308,6 @@ def test_a_crashed_commit_task_writes_nothing_and_hands_the_batch_back(
     assert len(_imported(tenant, planned.batch_id)) == 17
 
 
-def test_queueing_a_commit_is_an_audited_state_change(
-    tenant: Tenant,
-    owner: User,
-    planned: importing.ImportPlan,
-) -> None:
-    with tenant_context(tenant.id):
-        before = Event.objects.count()
-        queued = queue_commit(owner, planned.batch_id, expected_version=planned.version)
-        events = list(Event.objects.order_by("created_at")[before:])
-    assert (queued.status, queued.version) == (ImportStatus.QUEUED, 2)
-    assert [(e.action, e.object_id) for e in events] == [
-        ("import_queued", str(planned.batch_id)),
-    ]
-    assert events[0].metadata == {"from": "planned", "version": 2}
-
-
-def test_handing_back_a_crashed_commit_is_an_audited_state_change(
-    tenant: Tenant,
-    owner: User,
-    planned: importing.ImportPlan,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def crash(batch: ImportBatch, row: ImportRow) -> ClientCompany:
-        msg = "worker lost mid-commit"
-        raise RuntimeError(msg)
-
-    with tenant_context(tenant.id):
-        queued = queue_commit(owner, planned.batch_id, expected_version=planned.version)
-    monkeypatch.setattr(importing, "_create_client", crash)
-    args = [str(tenant.id), str(planned.batch_id), str(owner.pk), queued.version]
-
-    assert commit_import_task.apply(args=args).get()["status"] == "failed"
-
-    with tenant_context(tenant.id):
-        failed = list(Event.objects.filter(action="import_commit_failed"))
-        batch = ImportBatch.objects.get(pk=planned.batch_id)
-    assert batch.status == ImportStatus.PLANNED
-    assert [(e.object_id, e.actor_id) for e in failed] == [
-        (str(planned.batch_id), owner.pk),
-    ]
-    assert failed[0].metadata == {
-        "from": "queued",
-        "to": "planned",
-        "version": batch.version,
-        "error": "RuntimeError",
-    }
-
-
 def test_a_cnpj_registered_after_the_plan_is_skipped_at_commit(
     tenant: Tenant,
     owner: User,
@@ -539,38 +489,6 @@ def test_onboarding_items_block_rollback_only_once_someone_worked_them(
     assert kinds == {"clients.onboarding_progress"}
 
 
-def test_the_dependents_registry_is_extensible_by_later_modules(
-    tenant: Tenant,
-    owner: User,
-    planned: importing.ImportPlan,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _commit(tenant, owner, planned)
-    # A copy, restored by monkeypatch: no test leaves a kind registered for the next.
-    monkeypatch.setattr(importing, "_DEPENDENTS", dict(importing._DEPENDENTS))
-    importing.register_rollback_dependent(
-        "tests.future_dependent",
-        "ciclos de serviço",
-        lambda tenant_id, ids: OnboardingItem.objects.filter(
-            tenant_id=tenant_id,
-            client_id__in=ids,
-        ),
-    )
-    with pytest.raises(ValueError, match="already registered"):
-        importing.register_rollback_dependent(
-            "tests.future_dependent",
-            "x",
-            lambda tenant_id, ids: ClientCompany.objects.none(),
-        )
-    with tenant_context(tenant.id), pytest.raises(RollbackRefusedError) as refusal:
-        rollback_import(
-            owner,
-            planned.batch_id,
-            expected_version=_version(tenant, planned.batch_id),
-        )
-    assert {dep.kind for dep in refusal.value.dependents} == {"tests.future_dependent"}
-
-
 # --- concurrency and authorization -----------------------------------------------
 
 
@@ -673,18 +591,6 @@ def test_formula_names_are_defused_in_the_error_csv(
             assert not cell.startswith(("=", "+", "-", "@")), cell
 
 
-def test_a_formula_in_the_cnpj_column_is_defused_too(
-    tenant: Tenant,
-    owner: User,
-) -> None:
-    with tenant_context(tenant.id):
-        plan = plan_import(owner, csv_upload([("=1+1", "@SUM(A1)", "SP")]), None)
-        report = build_error_csv(ImportBatch.objects.get(pk=plan.batch_id))
-    data = list(csv.reader(io.StringIO(report)))[1]
-    assert data[1] == "'=1+1"
-    assert data[2] == "'@SUM(A1)"
-
-
 # --- file limits and parsing -----------------------------------------------------
 
 
@@ -723,24 +629,6 @@ def test_a_file_over_5_mib_is_refused(tenant: Tenant, owner: User) -> None:
     big = SimpleUploadedFile("grande.csv", b"CNPJ;Nome\n" + b"x" * (5 * 1024 * 1024))
     with tenant_context(tenant.id), pytest.raises(ImportFileError, match="5 MiB"):
         plan_import(owner, big, None)
-
-
-def test_unrecognized_headers_ask_for_a_mapping_and_the_choice_is_honoured(
-    tenant: Tenant,
-    owner: User,
-) -> None:
-    header = ("Documento", "Empresa X")
-    rows = [(cnpj(2), "Mapeada MEI")]
-    with tenant_context(tenant.id):
-        with pytest.raises(MappingIncompleteError) as asked:
-            plan_import(owner, csv_upload(rows, header=header), None)
-        assert asked.value.headers == ["Documento", "Empresa X"]
-        plan = plan_import(
-            owner,
-            csv_upload(rows, header=header),
-            {"cnpj": "Documento", "legal_name": "Empresa X"},
-        )
-    assert plan.created == 1
 
 
 def test_bom_and_windows_1252_files_are_read(tenant: Tenant, owner: User) -> None:

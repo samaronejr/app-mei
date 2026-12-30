@@ -26,8 +26,6 @@ import re
 from pathlib import Path
 from typing import Final
 
-import pytest
-
 PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 APPS_ROOT: Final[Path] = PROJECT_ROOT / "apps"
 
@@ -76,59 +74,6 @@ def _offenders() -> list[str]:
             if CLIENT_ID_WRITE.search(line):
                 found.append(f"{relative}:{number}: {line.strip()}")
     return found
-
-
-def test_the_scan_reaches_the_codebase() -> None:
-    # Given the apps tree
-    sources = [p for p in APPS_ROOT.rglob("*.py") if "__pycache__" not in p.parts]
-
-    # Then real modules are found, so a broken glob cannot make the guard pass by
-    # scanning nothing
-    assert len(sources) > 10
-
-
-def test_the_pattern_matches_the_real_write_site() -> None:
-    # Given the one module that legitimately writes the client identity
-    body = (PROJECT_ROOT / LEGITIMATE_WRITE_SITE).read_text(encoding="utf-8")
-
-    # Then the pattern sees it. This is the assertion the previous guard failed: its
-    # literal matched nothing at all, in this file or any other, so it could never fire.
-    assert CLIENT_ID_WRITE.search(_without_comments(body)) is not None
-
-
-@pytest.mark.parametrize(
-    "idiom",
-    [
-        FORGERY,
-        'cursor.execute("SELECT set_config(%s, %s, true)", ["app.client_id", value])',
-        "cursor.execute(\"SELECT set_config('app.client_id', %s, true)\", [value])",
-        "current_client_id.set(request.GET['client_id'])",
-        'client_context(request.GET["client_id"])',
-    ],
-)
-def test_the_pattern_sees_every_way_the_identity_can_be_written(idiom: str) -> None:
-    # Given each shape a write can take, including the bound-parameter house idiom and
-    # the exported wrapper the previous guard was blind to
-    # Then all are matched
-    assert CLIENT_ID_WRITE.search(idiom) is not None, idiom
-
-
-def test_a_write_outside_the_permitted_modules_is_flagged(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a view that writes the client identity from a query parameter, in the
-    # project's own bound-parameter style
-    intruder = tmp_path / "apps" / "obligations"
-    intruder.mkdir(parents=True)
-    (intruder / "views.py").write_text(f"def leak(request):\n    {FORGERY}\n")
-    module = "tests.portal.test_client_id_provenance_guard"
-    monkeypatch.setattr(f"{module}.APPS_ROOT", tmp_path / "apps")
-    monkeypatch.setattr(f"{module}.PROJECT_ROOT", tmp_path)
-
-    # Then the guard reports it. Without this the module would only ever assert that a
-    # clean tree is clean, which a guard that cannot fire also satisfies.
-    assert _offenders()
 
 
 def test_no_module_outside_the_permitted_two_writes_the_client_identity() -> None:

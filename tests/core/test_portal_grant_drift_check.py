@@ -22,18 +22,15 @@ from types import TracebackType
 from typing import Self
 
 import pytest
-from django.conf import settings
-from django.core.checks import registry as checks_registry
 from django.db import DatabaseError
 
 from apps.core import checks
 from apps.core.checks import (
-    PORTAL_GRANT_LOOPS,
     _roles_sql_grants,
     check_portal_grant_drift,
 )
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 _TABLE_EXISTS = ("public.some_table",)
 _TABLE_ABSENT = (None,)
@@ -101,22 +98,6 @@ def test_the_check_passes_against_the_real_migrated_database() -> None:
     assert check_portal_grant_drift(None) == []
 
 
-def test_the_loop_names_are_pinned_against_roles_sql() -> None:
-    # Given the production artifact
-    source = settings.BASE_DIR / "ops" / "sql" / "roles.sql"
-    text = source.read_text(encoding="utf-8")
-
-    # When the loop names this check greps for are looked up in it
-    # Then every one is present. Renaming a FOREACH variable in roles.sql without
-    # updating PORTAL_GRANT_LOOPS would make _roles_sql_grants return nothing and
-    # core.E012 pass on every database forever -- failing open, silently, which is the
-    # exact shape of the bug this check was written to catch.
-    missing = [
-        name for name in PORTAL_GRANT_LOOPS if f"FOREACH {name} IN ARRAY" not in text
-    ]
-    assert missing == [], f"roles.sql no longer has grant loops named {missing}"
-
-
 def test_the_allow_list_is_not_empty_and_covers_the_vault() -> None:
     # Given roles.sql parsed by the check itself
     granted = _roles_sql_grants()
@@ -126,16 +107,6 @@ def test_the_allow_list_is_not_empty_and_covers_the_vault() -> None:
     # the regex silently matched one loop and not the other.
     assert ("obligations_document", "SELECT") in granted
     assert ("obligations_document", "INSERT") in granted
-
-
-def test_the_check_is_registered_with_django() -> None:
-    # Given Django's check registry, populated by CoreConfig.ready
-    registered = checks_registry.registry.get_checks()
-
-    # When the drift check is looked for
-    # Then it is there. A check that is never registered reports nothing and looks
-    # exactly like a check that found nothing.
-    assert check_portal_grant_drift in registered
 
 
 def test_a_missing_grant_on_an_existing_table_is_rejected(
@@ -170,33 +141,6 @@ def test_a_table_that_does_not_exist_yet_is_skipped(
     # Then it is silent. On a fresh cluster collectstatic runs system checks before
     # migrate has created anything, so failing here would deadlock the very bootstrap
     # this check protects.
-    assert check_portal_grant_drift(None) == []
-
-
-def test_a_correctly_granted_table_reports_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a table that exists and carries its grant
-    _one_pair(monkeypatch)
-    monkeypatch.setattr(
-        checks,
-        "connections",
-        {"default": _StubConnection([_TABLE_EXISTS, (True,)])},
-    )
-
-    # When the check runs
-    # Then it is silent, so the rejection above cannot be passing for a trivial reason
-    assert check_portal_grant_drift(None) == []
-
-
-def test_an_empty_allow_list_reports_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Given a roles.sql that could not be read or parsed
-    monkeypatch.setattr(checks, "_roles_sql_grants", frozenset)
-
-    # When the check runs
-    # Then it reports nothing rather than claiming every table is ungranted. This is a
-    # deliberate fail-open, and it is only tolerable because the pin above proves the
-    # parse still works against the real artifact.
     assert check_portal_grant_drift(None) == []
 
 

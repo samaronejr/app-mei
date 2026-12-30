@@ -22,7 +22,7 @@ from tests.cycles.cycle_fixtures import PERIOD, CycleSetup, cycle_setup
 from tests.support import enrol_totp
 from tests.ui.refusal_contract import assert_readable_page, assert_readable_refusal
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @dataclass(frozen=True)

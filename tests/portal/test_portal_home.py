@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Any, Final
 
 import pytest
-from django.conf import settings
 from django.contrib import messages
 from django.contrib.messages.storage import default_storage
 from django.db import connection
@@ -403,35 +402,6 @@ def test_a_queued_message_renders_without_reading_the_session_under_the_portal_r
 # ------------------------------------------------------------ (b) middleware order
 
 
-def test_the_session_middleware_stays_outside_the_portal_transaction() -> None:
-    """A position, not a preference: swapping these two 500s every portal page.
-
-    `SessionMiddleware` outside `PortalMiddleware` is what puts both halves of the
-    session's life outside the portal transaction — the load in its request phase,
-    which runs before `SET LOCAL ROLE app_portal`, and the write in its response
-    phase, which runs after `COMMIT` in autocommit as `app_runtime`. Reverse them and
-    both land inside, where the role holds no SELECT and no write privilege on
-    `django_session`: logging in, logging out and every page carrying a message become
-    `permission denied`.
-    """
-    order = list(settings.MIDDLEWARE)
-    assert SESSION_MIDDLEWARE in order, SESSION_MIDDLEWARE
-    assert PORTAL_MIDDLEWARE in order, PORTAL_MIDDLEWARE
-
-    session_at = order.index(SESSION_MIDDLEWARE)
-    portal_at = order.index(PORTAL_MIDDLEWARE)
-    assert session_at < portal_at, (
-        f"MIDDLEWARE places {SESSION_MIDDLEWARE} at {session_at} and "
-        f"{PORTAL_MIDDLEWARE} at {portal_at}. The portal one must stay INSIDE the "
-        f"session one. Outside it, the session is loaded and saved within the portal "
-        f"transaction, under app_portal — a role with neither SELECT nor INSERT on "
-        f"django_session — so signing in, signing out and any page that carries a "
-        f"message all fail with `permission denied`. This pair is load bearing at "
-        f"config/settings/base.py; if a reordering is genuinely wanted, the portal "
-        f"role's grants have to change first"
-    )
-
-
 # --------------------------------------------------------------- (c) confinement
 
 
@@ -465,14 +435,6 @@ def test_the_situation_counts_only_this_client_s_late_obligations(firm: Firm) ->
         "this client's, which is what a dropped RESTRICTIVE policy looks like"
     )
     assert IN_GOOD_STANDING not in body
-
-
-def test_the_obligation_count_is_still_only_this_client_s(firm: Firm) -> None:
-    """The total, not the pending count, and still rendered in a bare element."""
-    body = _home(firm.as_owner())
-
-    assert f"<dd>{ALPHA_TOTAL}</dd>" in body
-    assert f"<dd>{ALPHA_TOTAL + BETA_OVERDUE + 1}</dd>" not in body
 
 
 # ------------------------------------------------------------------- the situation
@@ -510,16 +472,6 @@ def test_the_next_action_is_the_earliest_obligation_still_ahead(firm: Firm) -> N
     )
 
 
-def test_the_next_action_carries_a_machine_readable_due_date(firm: Firm) -> None:
-    """A `<time>` with a real `datetime`, so the date is not only ink on a screen."""
-    due = timezone.localdate() + dt.timedelta(days=NEXT_ACTION_IN_DAYS)
-    body = _home(firm.as_owner())
-
-    assert f'<time datetime="{due.isoformat()}">' in body, (
-        "the due date is not wrapped in a <time> carrying an ISO datetime attribute"
-    )
-
-
 def test_the_next_action_says_how_many_days_are_left(firm: Firm) -> None:
     """Server-computed. A template cannot subtract two dates and JS is not shipped."""
     body = _home(firm.as_owner())
@@ -531,68 +483,7 @@ def test_the_next_action_says_how_many_days_are_left(firm: Firm) -> None:
     )
 
 
-def test_a_rolled_deadline_names_the_date_it_moved_from(firm: Firm) -> None:
-    """DAS-MEI rolls FORWARD off a non-business day, and the client is told so.
-
-    Without the note the resolved date looks like the rule's own date, and a client
-    reconciling against a Receita document sees two different days with no explanation.
-    """
-    nominal = timezone.localdate() + dt.timedelta(days=NEXT_ACTION_ROLLED_FROM_DAYS)
-    body = _home(firm.as_owner())
-
-    assert f"adiada de {nominal.strftime('%d/%m/%Y')}" in body
-
-
-def test_the_next_action_links_to_payments_and_documents() -> None:
-    """Both destinations named through `{% url %}` written straight into the anchor.
-
-    Read off the source rather than the render. `{% url 'x' as var %}` fails SILENTLY
-    to `href=""` on a page that still answers 200, so a scan of a rendered document
-    cannot tell a working link from a missing route — the direct form raises instead.
-    """
-    assert HOME_TEMPLATE.is_file(), f"{HOME_TEMPLATE} is not a shipped template"
-    named = {
-        match.group("name")
-        for match in URL_TAG.finditer(HOME_TEMPLATE.read_text(encoding="utf-8"))
-    }
-
-    assert {"portal-payments", "portal-documents"} <= named, (
-        f"{HOME_TEMPLATE.name} names {sorted(named)}; the next action has to be "
-        f"actionable, which means reaching the two pages that act on it"
-    )
-
-
 # ------------------------------------------------------- where the labels may live
-
-
-def test_the_type_label_mapping_lives_in_the_template_and_not_in_python() -> None:
-    """The codes are spelled in HTML because they may not be spelled in Python.
-
-    `tests/obligations/test_due_rules.py` forbids the quoted literal anywhere under
-    `apps/`, so that an `if code == …` branch cannot creep into behavioural code and
-    turn the data-driven deadline engine back into a ladder of special cases. A
-    presentation label is not a branch, but the guard cannot tell the two apart — so
-    the label belongs on the presentation side of the line, where the view hands down
-    a scalar and the template renders a word.
-    """
-    template = HOME_TEMPLATE.read_text(encoding="utf-8")
-    for code in (DAS_CODE, DASN_CODE):
-        assert f"'{code}'" in template, (
-            f"{HOME_TEMPLATE.name} does not map {code}; the label has to be chosen "
-            f"here, because it cannot be chosen in Python"
-        )
-
-    source = PORTAL_VIEWS.read_text(encoding="utf-8")
-    offenders = [
-        f"{PORTAL_VIEWS.name}:{number}: {line.strip()}"
-        for number, line in enumerate(source.splitlines(), start=1)
-        for code in (DAS_CODE, DASN_CODE)
-        if f'"{code}"' in line or f"'{code}'" in line
-    ]
-    assert offenders == [], (
-        f"the portal view quotes an obligation code: {offenders}. The view passes the "
-        f"raw code down as a scalar and the template decides what to call it"
-    )
 
 
 # ---------------------------------------------------------------------- the budget

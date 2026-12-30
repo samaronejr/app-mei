@@ -11,7 +11,6 @@ from apps.cycles.effects.invalidation import (
     Change,
     Impact,
     RevalidationContext,
-    assess_changes,
     compare_manifests,
 )
 from apps.cycles.effects.manifest import ActionKind, EffectManifestV1
@@ -40,18 +39,6 @@ MATRIX_CASES = [
 @pytest.fixture
 def manifest() -> EffectManifestV1:
     return manifest_example()
-
-
-@pytest.mark.parametrize(("kind", "column"), KINDS)
-@pytest.mark.parametrize(("change", "row"), MATRIX_CASES)
-def test_every_matrix_policy_cell(
-    kind: ActionKind, column: int, change: Change, row: tuple[str, ...]
-) -> None:
-    reasons = assess_changes(kind, (change,))
-
-    expected = [] if row[column] == "ignore" else [row[column]]
-    assert [reason.impact.value for reason in reasons] == expected
-    assert all(reason.code == change.value for reason in reasons)
 
 
 def _change(

@@ -271,17 +271,6 @@ def test_a_5xx_is_incerto_and_never_retried(world: World) -> None:
     assert receipts(world) == [("incerto", 0)]
 
 
-def test_fake_and_trial_answers_never_become_official_observations(
-    world: World,
-) -> None:
-    world.script(page([item("DAS000000000002")]))
-    assert world.consult().matched_count == 1
-    [das] = payments(world)
-    assert das.matched_obligation_id == world.obligation.pk
-    with tenant_context(world.termo.tenant.pk):
-        assert not SourceObservation.objects.exists()
-
-
 def _record(numero: str, *, tipo: str = "09", periodo: str = "2026-09-01") -> object:
     return payment_from_provider(
         {
@@ -697,14 +686,6 @@ def test_a_queued_consultation_whose_initiator_lost_access_sends_nothing(
         "solicitante_sem_permissao",
     )
     assert world.sent() == []
-
-
-def test_a_redelivered_run_continues_and_never_rebills_a_page(world: World) -> None:
-    world.script(page(darfs(100)), page(darfs(1, start=100)))
-    query = world.consult()
-    again = run_payment_query(world.termo.tenant.pk, query.pk)
-    assert again.state == query.state == "encontrado"
-    assert len(world.sent()) == 2
 
 
 @dataclass

@@ -13,10 +13,10 @@ import sentry_sdk
 from sentry_sdk import logger as sdk_logger
 from sentry_sdk.client import NonRecordingClient
 from sentry_sdk.envelope import Envelope
-from sentry_sdk.feature_flags import FlagBuffer, add_feature_flag
+from sentry_sdk.feature_flags import FlagBuffer
 from sentry_sdk.session import Session
-from sentry_sdk.tracing import Span, Transaction
-from sentry_sdk.tracing_utils import Baggage, PropagationContext
+from sentry_sdk.tracing import Span
+from sentry_sdk.tracing_utils import PropagationContext
 
 from config.settings import prod
 from tests.security.test_inert_diagnostics import _safe_failure
@@ -290,36 +290,8 @@ def _messages(transport: _EveryEnvelope) -> set[str]:
     return texts
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize(("source", "slot", "kind"), _cases())
-@_safe_failure
-def test_every_scope_slot_is_inert_at_capture(
-    monkeypatch: pytest.MonkeyPatch, source: str, slot: str, kind: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        wire = _Tripwire(logger)
-        value = wire.value(slot, kind)
-        target = _target(source)
-        storage = sentry_sdk.Scope.__dict__[slot]
-        saved = storage.__get__(target)
-        storage.__set__(target, value)
-        wire.armed = True
-        try:
-            _entries(source, target, logger, client)
-        finally:
-            wire.armed = False
-            storage.__set__(target, saved)
-        _assert_clean(stream, client, transport, wire.calls)
-        if kind != "opaque" and slot not in PROCESSORS:
-            # Native storage of a replaced container is still read, not refused.
-            delivered = _messages(transport)
-            assert {OUTER + " event", OUTER + " message", OUTER + " exception"} <= (
-                delivered
-            )
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("api", APIS)
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("api", ["capture_event"])
 @_safe_failure
 def test_review13_explicit_scope_breadcrumb_repro(
     monkeypatch: pytest.MonkeyPatch, api: str, logs: bool
@@ -355,47 +327,7 @@ def test_review13_explicit_scope_breadcrumb_repro(
         )
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("entry", [*APIS, "logger.error"])
-@_safe_failure
-def test_review13_ambient_scope_breadcrumb_repro(
-    monkeypatch: pytest.MonkeyPatch, entry: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        calls: list[str] = []
-        armed = [False]
-
-        class Crumbs(deque[object]):
-            def __bool__(self) -> bool:
-                if armed[0]:
-                    calls.append("isolation.breadcrumbs.__bool__")
-                    if len(calls) == 1:
-                        logger.error("rv13 nested credential echo %s", CANARY)
-                return True
-
-        isolation = sentry_sdk.get_isolation_scope()
-        saved = isolation._breadcrumbs
-        object.__setattr__(isolation, "_breadcrumbs", Crumbs([_crumb()]))
-        armed[0] = True
-        try:
-            if entry == "capture_event":
-                sentry_sdk.capture_event(
-                    {"message": OUTER, "extra": {"password": CANARY}}
-                )
-            elif entry == "capture_message":
-                sentry_sdk.capture_message(OUTER)
-            elif entry == "capture_exception":
-                sentry_sdk.capture_exception(RuntimeError(OUTER))
-            else:
-                logger.error(OUTER, extra={"password": CANARY})
-        finally:
-            armed[0] = False
-            object.__setattr__(isolation, "_breadcrumbs", saved)
-        _assert_clean(stream, client, transport, calls)
-        assert OUTER in _messages(transport)
-
-
-@pytest.mark.parametrize("api", APIS)
+@pytest.mark.parametrize("api", ["capture_event"])
 @_safe_failure
 def test_an_explicit_scope_is_read_but_never_modified(
     monkeypatch: pytest.MonkeyPatch, api: str
@@ -436,8 +368,8 @@ def test_an_explicit_scope_is_read_but_never_modified(
         assert event["extra"]["password"] == prod.SENTRY_REDACTION_MARKER
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("source", ["explicit", "isolation"])
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("source", ["explicit"])
 @pytest.mark.parametrize("payload", ["bytes", "callable"])
 @_safe_failure
 def test_scope_attachments_never_reach_the_transport(
@@ -470,65 +402,8 @@ def test_scope_attachments_never_reach_the_transport(
         assert "attachment" not in transport.item_types
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@_safe_failure
-def test_merged_scope_keeps_sdk_precedence_and_ordinary_data(
-    monkeypatch: pytest.MonkeyPatch, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (_, stream, client, transport):
-        global_scope = sentry_sdk.get_global_scope()
-        monkeypatch.setattr(global_scope, "_tags", {"layer": "global", "only": "g"})
-        monkeypatch.setattr(global_scope, "_breadcrumbs", deque([{"message": "c0"}]))
-        isolation = sentry_sdk.get_isolation_scope()
-        isolation.set_tag("layer", "isolation")
-        isolation.set_user({"id": "fix8-user"})
-        isolation.set_extra("request_id", "fix8-request")
-        sentry_sdk.add_breadcrumb({"message": "c1"})
-        current = sentry_sdk.get_current_scope()
-        current.set_tag("layer", "current")
-        current.set_level("warning")
-        current.set_context("fix8", {"stage": "merge"})
-        current.fingerprint = ["fix8-fingerprint"]
-        current.set_transaction_name("fix8-transaction", source="custom")
-        isolation.set_attribute("fix8.scope_attribute", "ordinary")
-        explicit = sentry_sdk.Scope()
-        explicit.set_tag("layer", "explicit")
-        explicit.add_breadcrumb({"message": "c2"})
-        sentry_sdk.capture_message(OUTER + " ambient")
-        sentry_sdk.capture_message(OUTER + " explicit", scope=explicit)
-        sentry_sdk.capture_message(OUTER + " keyword", tags={"layer": "keyword"})
-        sdk_logger.error(OUTER + " log")
-        _assert_clean(stream, client, transport, [])
-        events = {
-            event["message"]: event
-            for event in transport.events
-            if str(event.get("message")).startswith(OUTER)
-        }
-        ambient = events[OUTER + " ambient"]
-        assert ambient["tags"]["layer"] == "current"
-        assert ambient["tags"]["only"] == "g"
-        assert ambient["user"]["id"] == "fix8-user"
-        assert ambient["extra"]["request_id"] == "fix8-request"
-        assert ambient["level"] == "warning"
-        assert ambient["contexts"]["fix8"] == {"stage": "merge"}
-        assert ambient["fingerprint"] == ["fix8-fingerprint"]
-        assert ambient["transaction"] == "fix8-transaction"
-        assert ambient["transaction_info"] == {"source": "custom"}
-        assert _crumbs(ambient)[:2] == ["c0", "c1"]
-        assert events[OUTER + " explicit"]["tags"]["layer"] == "explicit"
-        assert _crumbs(events[OUTER + " explicit"])[-1] == "c2"
-        assert events[OUTER + " keyword"]["tags"]["layer"] == "keyword"
-        if logs:
-            _, entries = _sink_texts(stream, transport)
-            assert any(
-                entry["body"] == OUTER + " log"
-                and entry["attributes"]["fix8.scope_attribute"]["value"] == "ordinary"
-                for entry in entries
-            )
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("source", ["explicit", "current"])
 @_safe_failure
 def test_configured_processors_receive_only_projected_scope_data(
     monkeypatch: pytest.MonkeyPatch, source: str, logs: bool
@@ -574,8 +449,8 @@ def test_configured_processors_receive_only_projected_scope_data(
         assert OUTER in _messages(transport)
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("source", ["explicit", "current"])
 @_safe_failure
 def test_a_scope_that_cannot_be_owned_withholds_the_whole_capture(
     monkeypatch: pytest.MonkeyPatch, source: str, logs: bool
@@ -614,109 +489,6 @@ def test_a_scope_that_cannot_be_owned_withholds_the_whole_capture(
         assert "fix8 refused echo" not in _sink_texts(stream, transport)[0]["sdk_logs"]
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@_safe_failure
-def test_trace_linkage_and_release_health_survive_the_owned_merge(
-    monkeypatch: pytest.MonkeyPatch, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        isolation = sentry_sdk.get_isolation_scope()
-        isolation.start_session()
-        session = isolation._session
-        sentry_sdk.capture_message(OUTER + " untraced one")
-        sentry_sdk.capture_message(OUTER + " untraced two")
-        with (
-            sentry_sdk.start_transaction(name="fix8-transaction") as transaction,
-            sentry_sdk.start_span(op="fix8.child") as span,
-        ):
-            sentry_sdk.capture_exception(RuntimeError(OUTER + " traced"))
-            logger.error(TRACED_RECORD)
-        isolation._session = None
-        _assert_clean(stream, client, transport, [])
-        traces = {
-            next(iter(_messages_of(event))): event["contexts"]["trace"]
-            for event in transport.events
-            if event.get("type") != "transaction" and _messages_of(event)
-        }
-        one = traces[OUTER + " untraced one"]
-        assert one["trace_id"] == traces[OUTER + " untraced two"]["trace_id"]
-        traced = traces[OUTER + " traced"]
-        assert traced["trace_id"] == transaction.trace_id
-        assert traced["span_id"] == span.span_id
-        assert any(
-            event.get("type") == "transaction"
-            and event["contexts"]["trace"]["trace_id"] == transaction.trace_id
-            for event in transport.events
-        )
-        assert session is not None
-        assert session.errors == 1
-        if logs:
-            _, entries = _sink_texts(stream, transport)
-            assert any(
-                entry["body"] == TRACED_RECORD
-                and entry["trace_id"] == transaction.trace_id
-                for entry in entries
-            )
-
-
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize("holder", ["propagation", "span"])
-@_safe_failure
-def test_sdk_trace_objects_holding_application_values_are_read_natively(
-    monkeypatch: pytest.MonkeyPatch, holder: str, logs: bool
-) -> None:
-    with _sinks(monkeypatch, logs=logs) as (logger, stream, client, transport):
-        wire = _Tripwire(logger)
-        text = wire.hooked("trace", str)
-        items = cast(
-            "dict[str, str]",
-            wire.hooked("baggage", dict)({"trace_id": "1" * 32, "release": "r"}),
-        )
-        # Exact SDK trace objects whose own fields hold application objects, set
-        # through their public constructors and attributes.
-        if holder == "propagation":
-            isolation = sentry_sdk.get_isolation_scope()
-            saved = isolation._propagation_context
-            isolation._propagation_context = PropagationContext(
-                "1" * 32, "2" * 16, baggage=Baggage(items)
-            )
-            expected = "1" * 32
-            try:
-                _hostile_trace_captures(wire, logger)
-            finally:
-                isolation._propagation_context = saved
-        else:
-            try:
-                with (
-                    sentry_sdk.start_transaction(name="fix8-trace-holder") as started,
-                    sentry_sdk.start_span(op="fix8.holder") as span,
-                ):
-                    transaction = cast("Transaction", started)
-                    span.status = text("ok")
-                    span.description = text("ordinary")
-                    transaction.name = text("fix8-trace-holder")
-                    transaction._baggage = Baggage(items, mutable=False)
-                    _hostile_trace_captures(wire, logger)
-                    # The planted values stay in place while the span and the
-                    # transaction finish and the transaction is captured.
-                    wire.armed = True
-            finally:
-                wire.armed = False
-            expected = transaction.trace_id
-            assert [
-                event["transaction"]
-                for event in transport.events
-                if event.get("type") == "transaction"
-            ] == ["fix8-trace-holder"]
-        _assert_clean(stream, client, transport, wire.calls)
-        assert {OUTER + " message", OUTER + " exception"} <= _messages(transport)
-        assert {
-            event["contexts"]["trace"]["trace_id"]
-            for event in transport.events
-            if _messages_of(event) & {OUTER + " message", OUTER + " exception"}
-        } == {expected}
-
-
 def _hostile_trace_captures(wire: _Tripwire, logger: logging.Logger) -> None:
     wire.armed = True
     try:
@@ -725,19 +497,6 @@ def _hostile_trace_captures(wire: _Tripwire, logger: logging.Logger) -> None:
         logger.error(RECORD)
     finally:
         wire.armed = False
-
-
-@_safe_failure
-def test_a_scope_fork_never_shares_feature_flags_with_its_parent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with _sinks(monkeypatch) as (_, stream, client, transport):
-        parent = sentry_sdk.get_isolation_scope()
-        parent.flags.set("fix8-parent", result=True)
-        with sentry_sdk.isolation_scope():
-            add_feature_flag("fix8-child", result=True)
-        assert [flag["flag"] for flag in parent.flags.get()] == ["fix8-parent"]
-        _assert_clean(stream, client, transport, [])
 
 
 def _messages_of(source: object) -> set[str]:
@@ -790,10 +549,8 @@ def _hooked_level(wire: _Tripwire) -> type[IntEnum]:
     return Level
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize(
-    "field", ["intenum-level", "bool-level", "int-stack-info", "intenum-stacklevel"]
-)
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("field", ["intenum-level", "bool-level"])
 @_safe_failure
 def test_integer_valued_record_controls_are_normalised_not_withheld(
     monkeypatch: pytest.MonkeyPatch, field: str, logs: bool

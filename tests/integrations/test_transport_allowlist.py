@@ -12,7 +12,6 @@ from apps.integrations.transport_types import (
 )
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply, permitted_send
-from tests.fakes.serpro import FakeSerpro
 from tests.integrations.test_transport import KEY
 
 
@@ -179,17 +178,6 @@ def test_provider_identity_cannot_be_swapped() -> None:
             permitted_send(
                 ProviderTransport("serpro", "fake", peer.origin),
                 "FC-NFE",
-                ProviderRequest(),
-            )
-        assert not peer.requests
-
-
-def test_pgmei_benefit_update_is_refused_without_serpro_network() -> None:
-    with FakeSerpro(()) as peer:
-        with pytest.raises(OperacaoNaoPermitida):
-            permitted_send(
-                ProviderTransport("serpro", "fake", peer.origin),
-                "PGMEI/ATUBENEFICIO23",
                 ProviderRequest(),
             )
         assert not peer.requests

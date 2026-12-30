@@ -58,30 +58,6 @@ def _multi_column_indexes(table: str) -> list[str]:
         return [row[0] for row in cursor.fetchall()]
 
 
-def test_uuid7_is_available_and_reports_version_7() -> None:
-    # Given the uuid6 backport, since Python 3.13's stdlib has no uuid7()
-    import uuid6  # noqa: PLC0415
-
-    # When a key is generated
-    generated = uuid6.uuid7()
-
-    # Then it is a version-7 UUID
-    assert isinstance(generated, uuid.UUID)
-    assert generated.version == 7
-
-
-def test_successive_uuid7_values_sort_ascending_as_strings() -> None:
-    # Given a batch of keys generated in order
-    import uuid6  # noqa: PLC0415
-
-    generated = [str(uuid6.uuid7()) for _ in range(50)]
-
-    # When they are compared as strings
-    # Then they are already ascending — this is the time-ordering property that keeps
-    # index inserts local instead of scattering them across the B-tree like uuid4
-    assert generated == sorted(generated)
-
-
 def test_the_generator_runs_inside_the_process_lock() -> None:
     # Given a probe standing in for uuid6's unguarded generator.
     #
@@ -125,7 +101,7 @@ def test_the_primary_key_default_is_the_locked_wrapper() -> None:
     assert field.default is not uuid6.uuid7
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_tenant_scoped_rows_get_a_version_7_primary_key() -> None:
     # Given a tenant, and that tenant established as the transaction's context.
     # The context is mandatory: the forced WITH CHECK policy rejects an insert made

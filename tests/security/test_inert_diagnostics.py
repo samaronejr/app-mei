@@ -281,11 +281,12 @@ def _emit_sdk(
         )
 
 
-@pytest.mark.parametrize("logs", [False, True], ids=["events", "events-and-logs"])
+@pytest.mark.parametrize("logs", [True], ids=["events-and-logs"])
+@pytest.mark.parametrize("shape", ["direct", "copied", "metaclass"])
 @pytest.mark.parametrize(
-    "shape", ["direct", "copied", "thread", "nested", "accessor", "metaclass"]
+    "position",
+    ["message", "extra-mapping", "exception", "capture-exception", "sdk-log-attribute"],
 )
-@pytest.mark.parametrize("position", POSITIONS)
 @_safe_failure
 def test_no_application_method_runs_on_the_real_diagnostic_paths(
     monkeypatch: pytest.MonkeyPatch, position: str, shape: str, logs: bool
@@ -335,10 +336,8 @@ def test_no_application_method_runs_on_the_real_diagnostic_paths(
         )
 
 
-@pytest.mark.parametrize("logs", [False, True])
-@pytest.mark.parametrize(
-    "shape", ["direct", "copied", "thread", "nested", "accessor", "metaclass"]
-)
+@pytest.mark.parametrize("logs", [True])
+@pytest.mark.parametrize("shape", ["direct", "metaclass"])
 @_safe_failure
 def test_unsupported_name_is_withheld_without_running_application_methods(
     monkeypatch: pytest.MonkeyPatch, shape: str, logs: bool

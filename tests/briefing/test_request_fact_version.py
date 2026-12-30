@@ -9,7 +9,7 @@ from apps.cycles.models import CycleEvent
 from tests.briefing.fixtures import NOW, briefing_setup
 from tests.briefing.provider_fixtures import provider_graph
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_submission_event_advances_the_request_fact_without_updating_request() -> None:

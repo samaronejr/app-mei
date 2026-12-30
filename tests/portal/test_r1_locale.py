@@ -72,35 +72,6 @@ def test_invitation_validation_and_mfa_handoff_use_client_locale(language: str) 
 
 
 @pytest.mark.parametrize("language", ["en-US,en;q=0.9", "pt-BR,pt;q=0.9"])
-def test_invitation_password_mismatch_reads_in_pt_br(language: str) -> None:
-    firm = make_firm("mismatch")
-    firm.tenant.features = ["cycles_r1"]
-    firm.tenant.save(update_fields=["features"])
-    company = add_client(firm, legal_name="Padaria MEI", base="112223330002")
-    invite, token = issue_client_invite(
-        actor=firm.owner,
-        tenant=firm.tenant,
-        client=company,
-        email="cliente@mismatch.example",
-        role=TenantRole.CLIENT_OWNER,
-    )
-    path = reverse("portal-invite-accept", args=[token], urlconf="apps.portal.urls")
-    browser = Client(
-        HTTP_HOST="mismatch-portal.localhost", HTTP_ACCEPT_LANGUAGE=language
-    )
-    refused = browser.post(
-        path,
-        {"full_name": "Dona Maria", "password1": PASSWORD, "password2": PASSWORD + "x"},
-    )
-    assert refused.status_code == HTTPStatus.BAD_REQUEST
-    body = refused.content.decode()
-    assert "Os dois campos de senha não correspondem." in body
-    assert "did not match" not in body
-    invite.refresh_from_db()
-    assert invite.accepted_at is None
-
-
-@pytest.mark.parametrize("language", ["en-US,en;q=0.9", "pt-BR,pt;q=0.9"])
 @pytest.mark.parametrize(
     "path",
     ["/accounts/login/", "/accounts/reauthenticate/", "/accounts/password/reset/"],

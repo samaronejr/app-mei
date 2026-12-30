@@ -25,7 +25,7 @@ from apps.tenants.usage import cost_estimate, record_tenant_usage
 from tests.tenants.test_cancellation_retention import enabled_firm
 from tests.ui.factories import make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 TODAY = date(2026, 10, 8)
 
 

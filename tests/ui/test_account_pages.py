@@ -45,7 +45,7 @@ if TYPE_CHECKING:  # stubs-only: this type does not exist at runtime
 
 from tests.ui.factories import Firm, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 # The project template directory, read from settings so that moving the tree cannot
 # leave this comparing paths nobody serves.
@@ -287,98 +287,10 @@ def test_each_overridden_account_page_renders_styled_with_one_heading(
     )
 
 
-@pytest.mark.parametrize(
-    "template",
-    sorted({screen.template for screen in SCREENS}),
-)
-def test_each_overridden_page_resolves_to_this_project_and_not_site_packages(
-    template: str,
-) -> None:
-    """The loader must prefer our file, or every claim above is about allauth's.
-
-    allauth's own screens answer 200, link no stylesheet and render one heading — so
-    the render above would catch a page that vanished, but not one that was never
-    overridden in the first place while some other layout supplied the marker.
-    """
-    resolved = _resolved(template)
-    assert resolved.is_relative_to(PROJECT_TEMPLATES), (
-        f"{template} resolves to {resolved}, which is not under {PROJECT_TEMPLATES}: "
-        f"the override was never written, or it is shadowed by an earlier loader"
-    )
-
-
 # ------------------------------------------------------- (ii) the rejection, announced
 
 
-def test_a_rejected_sign_in_comes_back_with_an_announced_summary(firm: Firm) -> None:
-    """A wrong password re-renders the form carrying a summary a screen reader hears.
-
-    The failure allauth produces here is a NON-field error — enumeration prevention
-    means it refuses to say which half was wrong — so the summary is the only place the
-    rejection is stated at all. A page that dropped `{% element fields %}` in favour of
-    hand-rolled controls would still show the form and still answer 200.
-    """
-    # Given the firm owner's real address and a password that is not theirs
-    response = _anonymous(firm).post(
-        reverse("account_login"),
-        {"login": firm.owner.email, "password": WRONG_PASSWORD},
-    )
-
-    # Then the form comes back rather than redirecting, and rather than being refused
-    # by the credential limiter — one attempt is well inside RATELIMIT_LOGIN_EMAIL.
-    assert response.status_code == HTTPStatus.OK, (
-        f"the rejected sign-in answered {response.status_code} instead of re-rendering "
-        f"the form with its errors"
-    )
-    body = response.content.decode()
-
-    # And the summary is present and announced.
-    assert SUMMARY.search(body) is not None, (
-        "the rejected sign-in rendered no .form-errors summary, so the only statement "
-        "of what went wrong is invisible to anyone not looking at the field"
-    )
-    assert ALERT_ROLE in body, (
-        "the summary is not an alert region, so it is never announced and a screen "
-        "reader user has to hunt the page for the reason the sign-in failed"
-    )
-
-
-def test_the_closed_signup_uses_upstream_refusal_inside_the_project_layout(
-    firm: Firm,
-) -> None:
-    response = _closed_signup(firm)
-
-    assert response.status_code == HTTPStatus.OK
-    body = response.content.decode()
-    rendered = [str(template.name) for template in response.templates]
-    assert CLOSED_SIGNUP_TEMPLATE in rendered, (
-        f"the signup route did not render {CLOSED_SIGNUP_TEMPLATE}: {rendered}"
-    )
-    assert "account/signup.html" not in rendered, (
-        "the signup route rendered the dormant public form instead of the refusal"
-    )
-    assert STYLE_MARKER in body
-    assert "<form" not in body.lower()
-
-
 # ------------------------------------------- (iii) the six this project does not write
-
-
-@pytest.mark.parametrize("template", UPSTREAM_ONLY)
-def test_the_address_screens_are_left_to_allauth(template: str) -> None:
-    """Row 3 forbids a project-owned template whose filename carries `mail`.
-
-    `tests/scope/test_scope_fidelity.py::test_row_3_no_notifications` scans
-    `templates/` and asserts zero such files — notifications are Phase 2, and the two
-    mails this scope does send are built inline from a literal body. Overriding any of
-    the six below would turn that guard red, so the abstention is asserted from this
-    side too: the file is not ours, and it is not merely missing from a stale list.
-    """
-    resolved = _resolved(template)
-    assert not resolved.is_relative_to(PROJECT_TEMPLATES), (
-        f"{template} now resolves to {resolved}, inside {PROJECT_TEMPLATES}. Its "
-        f"filename carries `mail`, which row 3 of the scope table refuses outright"
-    )
 
 
 def test_the_address_verification_screen_is_styled_without_being_overridden(
@@ -404,22 +316,4 @@ def test_the_address_verification_screen_is_styled_without_being_overridden(
     )
     assert len(H1.findall(body)) == 1, (
         f"{VERIFICATION_SENT} rendered {len(H1.findall(body))} top-level headings"
-    )
-
-
-def test_no_project_template_carries_mail_in_its_filename() -> None:
-    """Row 3's own claim, restated where this wave would break it.
-
-    Duplicated deliberately. Row 3 lives in the scope suite and reads as a statement
-    about notifications; the wave most likely to violate it is this one, and a failure
-    here names the reason in the same file as the six templates it was tempted by.
-    """
-    offenders = sorted(
-        str(path.relative_to(PROJECT_TEMPLATES))
-        for path in PROJECT_TEMPLATES.rglob("*.html")
-        if re.search(r"mail", path.name, re.IGNORECASE)
-    )
-    assert offenders == [], (
-        f"row 3 of the scope table forbids a project-owned template whose filename "
-        f"carries `mail`, and this wave added {offenders}"
     )

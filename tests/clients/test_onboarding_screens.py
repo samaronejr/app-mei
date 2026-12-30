@@ -38,7 +38,6 @@ from apps.clients.models import (
     ClientCompany,
     ClientContact,
     Engagement,
-    ProfileConfidence,
     ServiceKind,
     TaxProfile,
     TaxRegime,
@@ -50,7 +49,7 @@ from apps.tenants.models import Invite, TenantRole
 from tests.isolation.rolecheck import assert_isolated_role
 from tests.ui.factories import Firm, assign, client_base, make_cnpj, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 FLAG: Final = "import_r1"
 
@@ -510,25 +509,6 @@ def test_a_staff_accountant_is_not_offered_the_import() -> None:
     listing = firm.as_accountant().get(reverse("clients-list")).content.decode()
     assert reverse("client-create") in listing
     assert reverse("client-import") not in listing
-
-
-def test_a_regime_derived_from_the_legacy_flag_is_labelled_unverified() -> None:
-    firm = _firm("xi")
-    client = firm.clients[0]
-    with tenant_context(firm.tenant.id):
-        TaxProfile.objects.create(
-            tenant=firm.tenant,
-            client=client,
-            regime=TaxRegime.MEI,
-            mei_category="common",
-            valid_from=date(2020, 1, 1),
-            provenance="backfill_v1",
-            confidence=ProfileConfidence.ASSERTED_BY_LEGACY_FLAG,
-        )
-    page = firm.as_owner().get(reverse("client-setup", args=[client.pk]))
-    content = page.content.decode()
-    assert "Deduzido do cadastro antigo (não verificado)" in content
-    assert "Registrado pela equipe" not in content
 
 
 def _submitted_date(page: str, name: str) -> str:

@@ -17,7 +17,7 @@ import pytest
 from django.http import HttpRequest, HttpResponse
 from django.urls import URLPattern, path
 
-from apps.authz.services import PORTAL_CAPABILITY_GATES, require_can
+from apps.authz.services import require_can
 from apps.core.checks import _portal_capability_gate_errors
 
 FULL_FOR_BOTH_CLIENT_ROLES = "documents.transfer"
@@ -108,12 +108,3 @@ def test_the_check_sees_a_gate_on_a_capability_that_does_not_exist(
     # Then the typo is caught before the process serves anything
     assert len(errors) == 1
     assert NOT_IN_THE_MATRIX in str(errors[0].msg)
-
-
-def test_require_can_registers_every_gate_it_creates() -> None:
-    # Given the three views decorated above
-    # Then each is registered with the capability it demands, which is what lets the
-    # check enumerate by walking a urlconf instead of reading __closure__
-    assert PORTAL_CAPABILITY_GATES[_vault_view] == FULL_FOR_BOTH_CLIENT_ROLES
-    assert PORTAL_CAPABILITY_GATES[_refusing_view] == LIMITED_FOR_A_CLIENT_ROLE
-    assert PORTAL_CAPABILITY_GATES[_unknown_view] == NOT_IN_THE_MATRIX

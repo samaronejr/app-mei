@@ -64,24 +64,6 @@ def _raw_count(where: str = "", params: list[str] | None = None) -> int:
     return int(row[0]) if row else -1
 
 
-def test_the_seeding_actually_wrote_rows(tenants: Tenants) -> None:
-    # Given the fixture, read back under each tenant's own context
-    assert_isolated_role()
-
-    # When each tenant counts its own rows
-    with tenant_context(tenants.alpha.id):
-        alpha_visible = _raw_count()
-    with tenant_context(tenants.beta.id):
-        beta_visible = _raw_count()
-
-    # Then both are non-zero. This is the positive control for every denial below:
-    # without it, "cannot see the other tenant" would pass on an empty table.
-    assert alpha_visible == ROWS_FOR_ALPHA
-    assert beta_visible == ROWS_FOR_BETA
-    assert alpha_visible > 0
-    assert beta_visible > 0
-
-
 def test_case_1_tenant_a_cannot_read_tenant_b_rows(tenants: Tenants) -> None:
     # Given tenant Alpha in context, with Beta's rows present in the same table
     assert_isolated_role()

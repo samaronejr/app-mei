@@ -14,7 +14,7 @@ from tests.authz.test_support_grant import (
 from tests.tenants.test_cancellation_retention import enabled_firm
 from tests.ui.factories import add_client, client_base
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.mark.parametrize("listed", [False, True])

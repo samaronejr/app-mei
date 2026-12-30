@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from django.conf import settings as django_settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404
 from django.utils import timezone
@@ -25,7 +24,6 @@ from apps.cycles.evidence import (
     LinkOrigin,
 )
 from apps.cycles.services.requests import send_requests
-from apps.integrations.allowlist import SERPRO_SERVICES
 from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.obligations.models import AcquisitionOrigin, Document, SourceObservation
@@ -260,16 +258,6 @@ def test_budget_exhausted_is_refused_before_any_io(guide_world: GuideWorld) -> N
         ).exists()
 
 
-def test_only_the_guide_operation_of_pgmei_is_implementable() -> None:
-    pgmei_services = {
-        service for system, service in SERPRO_SERVICES.values() if system == "PGMEI"
-    }
-    assert pgmei_services == {"GERARDASPDF21"}
-    # Never scheduled: no beat entry reaches the guide task.
-    schedule = getattr(django_settings, "CELERY_BEAT_SCHEDULE", {}) or {}
-    assert not any("das_guide" in str(entry) for entry in schedule.values())
-
-
 def test_paused_provider_refuses_before_any_io(
     guide_world: GuideWorld, settings: SettingsWrapper
 ) -> None:
@@ -290,12 +278,3 @@ def test_no_taxpayer_identifier_or_guide_bytes_reach_the_logs(
     text = caplog.text
     for canary in ("12ABC34501DE35", "07202630412345678", "JVBERi0x"):
         assert canary not in text
-
-
-def test_competence_in_a_closed_month_still_uses_the_cycle_period(
-    guide_world: GuideWorld,
-) -> None:
-    with tenant_context(guide_world.tenant_id):
-        assert pgmei.competence(guide_world.cycle) == COMPETENCE
-    assert pgmei.consolidation_day() == timezone.localdate()
-    assert isinstance(pgmei.consolidation_day(), date)

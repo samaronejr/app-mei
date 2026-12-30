@@ -17,7 +17,7 @@ from pytest_django.fixtures import DjangoAssertNumQueries, SettingsWrapper
 from ops.perf.results import GZIP_BYTES, QUERIES
 from tests.perf.regional_world import REGIONAL_READS, regional_world
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.mark.parametrize("read", REGIONAL_READS)

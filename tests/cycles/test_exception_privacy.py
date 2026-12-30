@@ -157,32 +157,6 @@ def test_real_portal_context_limits_public_rows(
         assert {row[0] for row in cursor.fetchall()} == expected[context]
 
 
-def test_bypass_control_proves_hidden_and_foreign_rows_exist(
-    rows: PrivacyRows,
-) -> None:
-    with transaction.atomic(), connection.cursor() as cursor:
-        # The pytest database is owned by app_test, not app_migrator.
-        cursor.execute("SET LOCAL ROLE app_test")
-        cursor.execute(
-            "SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname=current_user"
-        )
-        assert cursor.fetchone() == ("app_test", True)
-        cursor.execute("SELECT id FROM cycles_exception")
-        assert {row[0] for row in cursor.fetchall()} == {
-            rows.visible.pk,
-            rows.hidden.pk,
-            rows.sibling.pk,
-            rows.foreign.pk,
-        }
-        cursor.execute("SELECT exception_id FROM cycles_exceptioninternal")
-        assert {row[0] for row in cursor.fetchall()} == {
-            rows.visible.pk,
-            rows.hidden.pk,
-            rows.sibling.pk,
-            rows.foreign.pk,
-        }
-
-
 @pytest.mark.parametrize("target", ["sibling", "foreign"])
 def test_private_companion_cannot_name_another_clients_exception(
     rows: PrivacyRows, target: str

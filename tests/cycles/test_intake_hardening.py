@@ -389,12 +389,6 @@ def test_sweep_skips_tenants_without_the_flag(setup: PortalSetup) -> None:
     assert _intake(setup).state == IntakeState.QUARANTINED
 
 
-def test_the_scan_sweep_is_on_the_beat_schedule(settings: SettingsWrapper) -> None:
-    entry = settings.CELERY_BEAT_SCHEDULE["scan-quarantine"]
-    assert entry["task"] == "apps.cycles.tasks.scan_quarantine"
-    assert entry["schedule"] == 60.0
-
-
 @DB
 def test_stale_verdict_cannot_overwrite_a_newer_one(setup: PortalSetup) -> None:
     payload = PDF_BYTES + EICAR

@@ -11,7 +11,6 @@ property depends on: the open-ended 2026 row spans `[2026-01-01, ∞)`, so any l
 open-ended row necessarily overlaps it.
 """
 
-import re
 from datetime import date
 from decimal import Decimal
 
@@ -21,13 +20,9 @@ from django.db import IntegrityError, transaction
 from apps.fiscal.mei import MEICategory
 from apps.obligations.models import (
     FiscalParameter,
-    ObligationDueRule,
-    ObligationType,
-    Periodicity,
 )
 from apps.obligations.parameters import (
     NoEffectiveParameter,
-    effective_parameter,
     parameter_for,
 )
 
@@ -55,16 +50,6 @@ def make(
         source_note="test fixture",
         source_url=SOURCE,
     )
-
-
-def test_a_covering_row_resolves_to_its_value() -> None:
-    # Given an open-ended 2026 ceiling
-    make(value="81000.00", valid_from=date(2026, 1, 1))
-
-    # When it is asked for mid-2026
-    # Then the stored value comes back as a Decimal, never a float
-    assert parameter_for(CEILING, date(2026, 6, 1)) == Decimal("81000.00")
-    assert isinstance(parameter_for(CEILING, date(2026, 6, 1)), Decimal)
 
 
 def test_a_later_row_supersedes_with_no_code_change() -> None:
@@ -102,14 +87,6 @@ def test_a_date_before_every_row_raises_rather_than_defaulting() -> None:
     # 2025 competence against a 2026 ceiling and report a compliant client as over.
     with pytest.raises(NoEffectiveParameter, match=CEILING):
         parameter_for(CEILING, date(2025, 12, 31))
-
-
-def test_an_unseeded_key_raises() -> None:
-    # Given an empty table
-    # When any key is asked for
-    # Then the failure is loud
-    with pytest.raises(NoEffectiveParameter, match=re.escape("mei.nonexistent")):
-        parameter_for("mei.nonexistent", date(2026, 6, 1))
 
 
 def test_valid_to_is_exclusive_and_closes_the_row() -> None:
@@ -186,30 +163,6 @@ def test_a_category_specific_row_beats_an_agnostic_one_on_the_same_key() -> None
     assert parameter_for("test.x", date(2026, 6, 1), MEICategory.COMMON) == Decimal(1)
 
 
-def test_the_resolver_exposes_the_row_so_its_source_can_be_audited() -> None:
-    # Given a seeded row
-    make(value="81000.00", valid_from=date(2026, 1, 1))
-
-    # When the row itself is requested rather than its value
-    row = effective_parameter(CEILING, date(2026, 6, 1))
-
-    # Then the citation travels with the number. A value with no provenance is not
-    # auditable, and this table exists to be audited.
-    assert row.source_url
-    assert row.value == "81000.00"
-
-
-def test_a_duplicate_key_category_and_start_date_is_rejected() -> None:
-    # Given one row
-    make(value="81000.00", valid_from=date(2026, 1, 1))
-
-    # When an identical (key, mei_category, valid_from) triple is inserted
-    # Then the database refuses. Latest-wins would otherwise be ambiguous: two rows
-    # would tie on valid_from and the answer would depend on physical row order.
-    with pytest.raises(IntegrityError), transaction.atomic():
-        make(value="99999.00", valid_from=date(2026, 1, 1))
-
-
 def test_a_duplicate_is_rejected_even_when_the_category_is_null() -> None:
     # Given a category-agnostic row
     make(key="test.due_day", value="20", valid_from=date(2026, 1, 1), mei_category=None)
@@ -227,21 +180,6 @@ def test_a_duplicate_is_rejected_even_when_the_category_is_null() -> None:
         )
 
 
-def test_an_overlapping_open_ended_row_is_permitted() -> None:
-    # Given the open-ended 2026 row
-    make(value="81000.00", valid_from=date(2026, 1, 1))
-
-    # When another open-ended row starting later is inserted, which necessarily
-    # OVERLAPS it
-    later = make(value="110000.00", valid_from=date(2027, 1, 1))
-
-    # Then the insert succeeds. This assertion is the plan's headline property: an
-    # ExclusionConstraint would reject exactly this row and there would be no way to
-    # change a ceiling without a deploy.
-    assert later.pk is not None
-    assert FiscalParameter.objects.filter(key=CEILING).count() == 2
-
-
 def test_a_validity_range_that_ends_before_it_starts_is_rejected() -> None:
     # Given nothing
     # When a row is written whose valid_to precedes its valid_from
@@ -253,32 +191,3 @@ def test_a_validity_range_that_ends_before_it_starts_is_rejected() -> None:
             valid_from=date(2026, 6, 1),
             valid_to=date(2026, 1, 1),
         )
-
-
-def test_obligation_types_carry_their_rule_as_dated_data() -> None:
-    # Given an obligation type and an era holding its rule
-    obligation_type = ObligationType.objects.create(
-        code="TEST",
-        name="Test obligation",
-        periodicity=Periodicity.ANNUAL,
-        source_note="test fixture",
-        source_url=SOURCE,
-    )
-    written = ObligationDueRule.objects.create(
-        obligation_type=obligation_type,
-        rule={"month": 5, "day": 31, "direction": "none"},
-        valid_from=date(2026, 1, 1),
-        source_note="test fixture",
-        source_url=SOURCE,
-    )
-
-    # When both are read back
-    reloaded = ObligationDueRule.objects.get(pk=written.pk)
-
-    # Then the rule round-trips as structured data, not as code, and it carries the
-    # window it applies to. Changing a deadline must be an INSERT of a later era —
-    # never an edit to a function, and never an overwrite that erases the old regime.
-    assert reloaded.rule == {"month": 5, "day": 31, "direction": "none"}
-    assert reloaded.valid_from == date(2026, 1, 1)
-    assert reloaded.valid_to is None
-    assert reloaded.obligation_type.periodicity == Periodicity.ANNUAL

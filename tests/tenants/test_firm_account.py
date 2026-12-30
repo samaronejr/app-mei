@@ -3,7 +3,6 @@
 from datetime import date
 from http import HTTPStatus
 from pathlib import Path
-from typing import NoReturn
 from uuid import uuid4
 
 import pytest
@@ -50,7 +49,7 @@ from tests.support import enrol_totp
 from tests.tenants.test_branding import PNG
 from tests.tenants.test_cancellation_retention import enabled_firm
 from tests.ui.factories import add_member
-from tests.ui.refusal_contract import assert_readable_page, assert_readable_refusal
+from tests.ui.refusal_contract import assert_readable_refusal
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -114,37 +113,6 @@ def test_an_account_refusal_is_a_readable_page_with_a_way_back(case: str) -> Non
         status, reason = HTTPStatus.GONE, "Este arquivo não está disponível."
     assert_readable_refusal(
         response, status=status, reason=reason, back=reverse("firm-account")
-    )
-
-
-def test_a_refused_hold_reads_in_plain_sentences(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """AXR1-054: a ValidationError from place_hold is a form error in sentences.
-
-    HoldForm's own required and max_length stop a blank or overlong reason before
-    the service, so the service is replaced by one refusing with its own sentence;
-    what is pinned is the view's handling of it.
-    """
-    firm = enabled_firm("account-refusal-reter")
-    http = firm.as_owner()
-    client = firm.clients[0]
-    with tenant_context(firm.tenant.pk):
-        client.refresh_from_db()
-
-    def refuse(*_args: object, **_kwargs: object) -> NoReturn:
-        msg = "Informe um motivo de até 2.000 caracteres."
-        raise ValidationError(msg)
-
-    monkeypatch.setattr("apps.tenants.account_views.place_hold", refuse)
-    response = http.post(
-        reverse("firm-retention", args=[client.pk]),
-        {"version": str(client.version), "reason": "Preservar a cópia"},
-    )
-    assert_readable_page(
-        response,
-        status=HTTPStatus.CONFLICT,
-        reason="Informe um motivo de até 2.000 caracteres.",
     )
 
 

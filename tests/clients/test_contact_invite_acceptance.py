@@ -38,7 +38,7 @@ from tests.clients.contact_invite_fixtures import (
 )
 from tests.ui.factories import PASSWORD, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.mark.parametrize("existing", [False, True])

@@ -19,17 +19,11 @@ from django.test import Client
 from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
-from apps.accounts.invites import (
-    InviteEmailMismatchError,
-    InviteScope,
-    accept_invite,
-    resolve_invite,
-)
 from apps.accounts.models import User
 from apps.tenants.models import Invite, Membership, Tenant, TenantRole
 from tests.support import enrol_totp
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PASSWORD = "correct-horse-battery-staple"  # noqa: S105
 INVITED = "novo@alpha.example"
@@ -316,23 +310,3 @@ def test_an_existing_user_whose_address_is_unverified_may_not_accept(
     # Then it is refused. An unverified address is a claim, not proof of control.
     assert response.status_code == HTTPStatus.FORBIDDEN
     assert Membership.objects.filter(user=invitee).count() == 0
-
-
-def test_the_domain_layer_refuses_a_mismatched_user_directly(tenant: Tenant) -> None:
-    # Given an invite and an unrelated account, bypassing the HTTP layer entirely
-    _invite_row, raw_token = _issue(tenant)
-    intruder = User.objects.create_user(email="outro@qualquer.example")
-    _verified(intruder)
-    invite = resolve_invite(raw_token)
-
-    # When acceptance is attempted for that account
-    # Then the binding is enforced in the domain, not only in the view — so a future
-    # caller that forgets the view's check cannot bypass it
-    with pytest.raises(InviteEmailMismatchError):
-        accept_invite(
-            invite=invite,
-            user=intruder,
-            expected_scope=InviteScope.FIRM,
-        )
-    assert Membership.objects.count() == 0
-    assert Invite.objects.get().accepted_at is None

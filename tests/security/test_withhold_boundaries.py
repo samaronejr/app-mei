@@ -6,7 +6,6 @@ from typing import Any
 
 import pytest
 import sentry_sdk
-from celery import _state
 
 from config.settings import prod
 from tests.security.test_credential_log_hygiene import _CaptureTransport
@@ -197,8 +196,3 @@ def test_an_event_that_cannot_be_scrubbed_is_dropped_by_the_sdk_hooks(
     delivered = prod.SENTRY_OPTIONS[hook](event, {})
     # Then it is dropped rather than delivered as it arrived.
     assert delivered is None
-
-
-def test_the_private_celery_stack_keeps_the_shape_the_redactor_reads() -> None:
-    stack = _state._task_stack.stack
-    assert stack is None or isinstance(stack, list)

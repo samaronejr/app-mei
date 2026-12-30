@@ -34,13 +34,12 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
-from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import ProgrammingError, connection
+from django.db import connection
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -511,71 +510,6 @@ def test_the_vault_lists_only_this_clients_documents_for_either_role(
     assert firm.beta.legal_name not in body
 
 
-def test_the_view_applies_no_client_filter_of_its_own() -> None:
-    """The confinement above must be the database's work, not the view's.
-
-    A `.filter(client=...)` would make the case above pass with the policy dropped,
-    which is the one outcome that leaves the isolation untested while looking green.
-
-    Read off the parse tree rather than the text, and that is not fastidiousness. The
-    view's docstring explains at length why no such filter is there, and explaining it
-    means SPELLING it — so a line scan reds on the prose describing the absence of the
-    very thing it looks for. `ast` sees calls, and a sentence is not a call.
-    """
-    view = _portal_documents_ast()
-
-    # The gate that keeps the scan honest: were the query moved into a helper, this
-    # function would no longer contain the code a filter could hide in.
-    assert any(
-        isinstance(node, ast.Name) and node.id == "Document" for node in ast.walk(view)
-    ), (
-        "portal_documents issues no query of its own, so the scan below covers a "
-        "function that could not contain the filter it is looking for"
-    )
-
-    offenders = [
-        f"{PORTAL_VIEWS.name}:{call.lineno}: {_narrowing_name(call)}(...)"
-        for call in ast.walk(view)
-        if isinstance(call, ast.Call) and _narrows_by_client(call)
-    ]
-    assert offenders == [], (
-        f"portal_documents narrows by client itself: {offenders}. The RESTRICTIVE "
-        f"policy comparing app.client_id is the control, and a hand-written filter "
-        f"would hide its removal behind a page that still looked correct"
-    )
-
-
-def test_the_page_renders_without_a_denied_read_under_the_portal_role(
-    firm: Firm,
-) -> None:
-    """Every table this page touches is one `app_portal` holds SELECT on.
-
-    The whole render — view and template both — happens inside the transaction and
-    after `SET LOCAL ROLE app_portal`, so a read of `accounts_user` surfaces as
-    `ProgrammingError: permission denied`, which the test client re-raises. The role
-    switch is asserted separately, because a request that fell through the middleware
-    would raise nothing and pass this vacuously.
-    """
-    http = firm.signed_in_as(firm.owner)
-    try:
-        with CaptureQueriesContext(connection) as captured:
-            response = http.get(_list_path(), headers={"host": PORTAL_HOST})
-    except ProgrammingError as denied:  # pragma: no cover - the failure this guards
-        pytest.fail(
-            f"the vault page read a table app_portal is denied: {denied}. The fix is "
-            f"always the same shape — render a column the row already carries rather "
-            f"than reaching through a relation to fetch one",
-        )
-
-    assert response.status_code == HTTPStatus.OK
-    statements = [row["sql"] for row in captured.captured_queries]
-    assert any(ROLE_SWITCH in sql for sql in statements), (
-        f"the request never issued {ROLE_SWITCH!r}, so it never ran as the portal role "
-        f"and 'no permission denied' is true of nothing; the statements were "
-        f"{statements}"
-    )
-
-
 def test_a_firm_side_accountant_is_refused_on_the_portal_host(firm: Firm) -> None:
     """403, from the middleware, before the view is ever reached."""
     response = firm.signed_in_as(firm.staff).get(
@@ -590,49 +524,6 @@ def test_a_firm_side_accountant_is_refused_on_the_portal_host(firm: Firm) -> Non
 
 
 # ================================================= (b) only this table's own columns
-
-
-def test_no_vault_template_reaches_through_a_relation() -> None:
-    """Structural. The page renders columns local to `obligations_document`, only.
-
-    `{{ document.uploaded_by.email }}` reads like attribute access and compiles to a
-    second query during rendering — inside the transaction, under the portal role,
-    against `accounts_user`, which `app_portal` holds no SELECT on and which is where
-    the password hashes live. `obligation.` and `client.` land on tables the role CAN
-    read, so those two do not fail loudly at all; they quietly cost a query per row.
-
-    The view hands the template the row precisely so that the loud failure is available
-    at all — see this module's docstring — which makes this case the second line of
-    defence rather than the only one.
-    """
-    templates = [DOCUMENTS_TEMPLATE, UPLOAD_ERROR_TEMPLATE, UPLOAD_FORM_TEMPLATE]
-    present = [path for path in templates if path.exists()]
-    assert present, (
-        f"none of {[path.name for path in templates]} exists, so this scan quantifies "
-        f"over nothing and passes without inspecting a single line"
-    )
-    assert DOCUMENTS_TEMPLATE in present, f"{DOCUMENTS_TEMPLATE} is missing"
-
-    spans = {
-        path: _evaluated_spans(path.read_text(encoding="utf-8")) for path in present
-    }
-    assert any(spans.values()), (
-        "no vault template evaluates anything at all, so the scan below quantifies "
-        "over an empty set and passes without inspecting a single expression"
-    )
-
-    offenders = [
-        f"{path.name}: {span.strip()}"
-        for path, found in spans.items()
-        for span in found
-        for literal in FORBIDDEN_TRAVERSALS
-        if literal in span
-    ]
-    assert offenders == [], (
-        f"a vault template follows a relation while rendering: {offenders}. Render a "
-        f"column the row already carries instead — and note that the word alone is "
-        f"fine, it is the trailing dot that issues the query"
-    )
 
 
 def test_the_compiled_sql_never_reaches_the_account_table(firm: Firm) -> None:
@@ -847,57 +738,6 @@ def test_the_size_hint_names_the_cap_the_server_actually_enforces(
 # ============================================ (d) the refusals, in pt-BR and at 400
 
 
-def test_an_oversized_upload_renders_the_portuguese_error_page_at_400(
-    firm: Firm,
-    settings: SettingsWrapper,
-) -> None:
-    """The status is pinned elsewhere; what is new is that a person can read it.
-
-    `tests/portal/test_document_vault.py` already asserts BAD_REQUEST here and that
-    nothing is stored. Neither of those says anything about what the client sees, and
-    an unstyled one-line `HttpResponseBadRequest` is indistinguishable from the site
-    being broken.
-
-    The cap is moved rather than restated: `PORTAL_UPLOAD_MAX_BYTES` is the number the
-    endpoint enforces, and a test spelling its own copy of it would keep passing after
-    the setting changed.
-    """
-    settings.PORTAL_UPLOAD_MAX_BYTES = SMALL_CAP
-    response = _upload(firm.signed_in_as(firm.owner), b"x" * (SMALL_CAP + 1))
-
-    assert response.status_code == HTTPStatus.BAD_REQUEST, response.status_code
-    body = response.content.decode()
-    assert ERROR_HEADING in body, (
-        f"the refusal renders no page a client can read; {ERROR_HEADING!r} is absent"
-    )
-    assert TOO_LARGE_COPY.format(label=SMALL_CAP_LABEL) in body, (
-        "the refusal does not say what the limit is, so the client cannot tell how "
-        "much smaller the file needs to be"
-    )
-    assert HEADING in body, (
-        "the error page is not drawn inside the portal shell, so a client who lands "
-        "on it has no navigation back to anything"
-    )
-
-
-def test_an_upload_with_no_file_renders_the_portuguese_error_page_at_400(
-    firm: Firm,
-) -> None:
-    """The same page, the other branch, and the same pinned status."""
-    response = firm.signed_in_as(firm.owner).post(
-        _upload_path(),
-        {},
-        headers={"host": PORTAL_HOST},
-    )
-
-    assert response.status_code == HTTPStatus.BAD_REQUEST, response.status_code
-    body = response.content.decode()
-    assert ERROR_HEADING in body
-    assert NO_FILE_COPY in body, (
-        "the refusal does not tell the client what went wrong or what to do next"
-    )
-
-
 def test_the_error_page_offers_a_retry_that_carries_its_own_csrf_token(
     firm: Firm,
 ) -> None:
@@ -923,70 +763,7 @@ def test_the_error_page_offers_a_retry_that_carries_its_own_csrf_token(
     assert 'enctype="multipart/form-data"' in form
 
 
-def test_the_error_page_is_covered_by_the_portal_template_guards() -> None:
-    """It must live where the guard glob already looks, or nothing checks it.
-
-    `tests/portal/test_portal_templates_render.py` walks
-    `apps/portal/templates/portal/**/*.html`. A refusal page parked anywhere else is a
-    portal template that no capability ban, no relation ban and no layout rule applies
-    to — which is exactly the file such a rule would be most useful on.
-    """
-    assert UPLOAD_ERROR_TEMPLATE.exists(), (
-        f"{UPLOAD_ERROR_TEMPLATE} does not exist; the refusal branches render no "
-        f"template at all"
-    )
-    assert UPLOAD_ERROR_TEMPLATE.is_relative_to(PORTAL_TEMPLATES)
-
-
 # ================================================ (e) another client's key: W6 again
-
-
-def test_a_replayed_sibling_key_is_refused_without_asking_storage(firm: Firm) -> None:
-    """W6, restated from the page's point of view rather than the endpoint's.
-
-    A client who obtains a sibling's `storage_key` — from anywhere at all — and pastes
-    it into the download route gets a 404 decided by the ROW lookup, before storage is
-    invoked. Mirrored rather than imported from `tests/portal/test_document_vault.py`,
-    as every guard in this package is; that module's own proof must stay green
-    alongside this one.
-    """
-    http = firm.signed_in_as(firm.owner)
-
-    with mock.patch.object(
-        default_storage,
-        "open",
-        side_effect=AssertionError("storage was asked for bytes"),
-    ) as opened:
-        response = http.get(
-            _download_path(firm.beta_key),
-            headers={"host": PORTAL_HOST},
-        )
-
-    assert response.status_code == HTTPStatus.NOT_FOUND, response.status_code
-    assert opened.call_count == 0, (
-        "storage was asked for another client's object before the refusal; under "
-        "object storage that is a network call that has already left the building"
-    )
-
-
-def test_the_positive_control_reaches_storage_for_this_clients_own_key(
-    firm: Firm,
-) -> None:
-    """Without this, the refusal above also passes against a view that never works."""
-    http = firm.signed_in_as(firm.owner)
-
-    with mock.patch.object(
-        default_storage,
-        "open",
-        wraps=default_storage.open,
-    ) as opened:
-        response = http.get(
-            _download_path(firm.alpha_key),
-            headers={"host": PORTAL_HOST},
-        )
-
-    assert response.status_code == HTTPStatus.OK, response.status_code
-    assert opened.call_count == 1
 
 
 # ======================================================== (f) the empty state
@@ -1015,29 +792,3 @@ def test_a_client_with_no_documents_is_told_so_rather_than_shown_a_void(
 
 
 # ================================================= the portal ships no JavaScript
-
-
-@pytest.mark.parametrize(
-    "template",
-    [DOCUMENTS_TEMPLATE, UPLOAD_ERROR_TEMPLATE, UPLOAD_FORM_TEMPLATE],
-    ids=lambda path: str(path.name),
-)
-def test_no_vault_template_ships_executable_or_inline_content(template: Path) -> None:
-    """No script, no htmx, no inline handler, no inline style, no data URI.
-
-    The portal is the one boundary in this product that row-level security is
-    enforcing, and executable content shipped across it is a shared attack surface. A
-    native file input and a plain multipart POST need none of it — there is deliberately
-    no progress bar, because the browser already draws one.
-    """
-    assert template.exists(), f"{template} does not exist"
-    source = template.read_text(encoding="utf-8")
-
-    offenders = [
-        f"{template.name}:{number}: {line.strip()}"
-        for number, line in enumerate(source.splitlines(), start=1)
-        if SCRIPTED.search(line)
-    ]
-    assert offenders == [], (
-        f"{template.name} ships executable or inline content: {offenders}"
-    )

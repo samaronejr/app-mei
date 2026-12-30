@@ -13,7 +13,7 @@ from tests.cycles.completion_fixtures import approved_completion, completion_set
 from tests.support import enrol_totp
 from tests.ui.refusal_contract import assert_readable_page
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_approved_completion_refusal_names_execution_and_next_action(

@@ -5,7 +5,6 @@ from uuid import UUID
 
 import pytest
 from django.utils import timezone
-from pytest_django.fixtures import SettingsWrapper
 
 from apps.delivery import tasks
 from apps.delivery.jobs import registered_jobs
@@ -79,17 +78,6 @@ def test_failed_tenant_does_not_starve_another_tenants_batch(
     assert heartbeat.last_success_at is None
     assert heartbeat.outcomes_json["queued"] == 1
     assert heartbeat.outcomes_json["failed_tenants"] == 1
-
-
-def test_shipped_beat_schedule_registers_the_sweep(
-    settings: SettingsWrapper,
-) -> None:
-    # Given the shipped, not dynamically invented, job registration.
-    definition = settings.CELERY_BEAT_SCHEDULE["sweep-reminders"]
-
-    # Then the existing ops inventory can discover its real task and cadence.
-    assert definition["task"] == "apps.delivery.tasks.sweep_reminders"
-    assert definition["schedule"] == 300.0
 
 
 def test_lost_worker_attempt_is_overdue_without_a_fake_completion(

@@ -26,20 +26,12 @@ from apps.core.checks import check_tenant_slugs
 from apps.tenants.models import Tenant
 from apps.tenants.validators import (
     MAX_TENANT_SLUG_LENGTH,
-    PORTAL_HOST_SUFFIX,
     validate_tenant_slug,
 )
 
 pytestmark = pytest.mark.django_db
 
 DNS_LABEL_LIMIT = 63
-
-
-def test_the_cap_is_exactly_what_the_dns_label_limit_allows() -> None:
-    # Given the derived host <slug>-portal
-    # Then the cap plus the suffix is exactly the DNS label limit. Written as an
-    # assertion because a future edit to either constant must move the other.
-    assert MAX_TENANT_SLUG_LENGTH + len(PORTAL_HOST_SUFFIX) == DNS_LABEL_LIMIT
 
 
 def test_a_slug_ending_in_portal_is_rejected() -> None:

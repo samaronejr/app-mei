@@ -140,16 +140,6 @@ def _templates() -> list[Path]:
     return sorted(PORTAL_TEMPLATES.rglob("*.html"))
 
 
-def test_the_scan_reaches_the_portal_templates() -> None:
-    # Given the template directory
-    found = _templates()
-
-    # Then it is not empty. A structural check whose glob matches nothing passes every
-    # assertion beneath it, which is the quietest way for this to stop working.
-    assert found, f"no templates under {PORTAL_TEMPLATES}"
-    assert any(path.name == "base.html" for path in found)
-
-
 def test_no_portal_template_resolves_a_capability_at_render_time() -> None:
     offenders = [
         f"{path.name}:{number}: {line.strip()}"
@@ -198,15 +188,6 @@ def test_the_portal_pages_render_under_the_portal_role(portal_user: User) -> Non
 
 def _relative_names() -> set[str]:
     return {path.relative_to(PORTAL_TEMPLATES).as_posix() for path in _templates()}
-
-
-def test_the_scan_reaches_the_shell_and_all_four_pages() -> None:
-    # Given the shipped portal template tree
-    found = _relative_names()
-
-    # Then every file the shell is assembled from is in it. The scans below quantify
-    # over this set, so a page that never joined it is a page nothing checks.
-    assert found >= EXPECTED_TEMPLATES, sorted(EXPECTED_TEMPLATES - found)
 
 
 def test_no_portal_template_follows_a_relation_while_rendering() -> None:

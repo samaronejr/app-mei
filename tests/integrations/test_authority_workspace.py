@@ -12,7 +12,7 @@ from pytest_django.fixtures import SettingsWrapper
 from apps.core.tenancy import tenant_context
 from tests.ui.factories import Firm, assign, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture

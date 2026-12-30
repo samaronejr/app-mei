@@ -76,7 +76,7 @@ def test_deadlines_follow_the_injected_brasilia_day_not_utc() -> None:
     assert priority_factors(facts, now=moment) == ()
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_equal_priorities_use_a_stable_unique_key_across_pages() -> None:
     setup = briefing_setup()
     subjects = [

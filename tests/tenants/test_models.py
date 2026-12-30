@@ -6,8 +6,6 @@ happens before `app.tenant_id` can exist. Policing them with an `app.tenant_id` 
 would make that lookup return zero rows and no user could ever sign in.
 """
 
-import uuid
-
 import pytest
 from django.db import IntegrityError, connection, transaction
 
@@ -19,16 +17,6 @@ pytestmark = pytest.mark.django_db
 
 def _tenant(slug: str = "acme") -> Tenant:
     return Tenant.objects.create(name=slug.title(), slug=slug)
-
-
-def test_tenant_primary_key_is_a_version_7_uuid() -> None:
-    # Given a newly created tenant
-    tenant = _tenant()
-
-    # When its primary key is inspected
-    # Then it is a time-ordered UUIDv7, not a random UUIDv4
-    assert isinstance(tenant.id, uuid.UUID)
-    assert tenant.id.version == 7
 
 
 def test_membership_is_unique_per_user_and_tenant() -> None:

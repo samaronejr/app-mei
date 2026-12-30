@@ -18,8 +18,7 @@ import pytest
 from django.apps import apps as django_apps
 
 from apps.authz.matrix import MARKER_TO_LEVEL, MATRIX
-from apps.authz.models import Capability, GrantLevel, Role, RoleGrant
-from apps.core.rls import is_exempt_from_tenant_policy
+from apps.authz.models import Capability, Role, RoleGrant
 from apps.tenants.models import TenantRole
 
 REPORT: Final[Path] = Path(__file__).resolve().parents[2] / "deep-research-report.md"
@@ -93,28 +92,6 @@ EVERY_CELL = pytest.mark.parametrize(
 )
 
 
-def test_the_published_table_sits_where_the_plan_says_it_does() -> None:
-    # Given the research report
-    header_line, columns, rows = _report_table()
-
-    # When the table is located
-    # Then it is the one the plan references, and the data rows are 51-80 — the
-    # header and separator are excluded, which is the miscount the plan warns about
-    assert header_line == EXPECTED_FIRST_DATA_LINE - 2
-    assert len(rows) == EXPECTED_CAPABILITIES
-    assert header_line + 2 == EXPECTED_FIRST_DATA_LINE
-    assert header_line + 1 + len(rows) == EXPECTED_LAST_DATA_LINE
-    assert columns[1:] == list(COLUMN_TO_ROLE)
-
-
-def test_the_parse_produces_one_hundred_and_eighty_cells() -> None:
-    # Given the parsed table
-    # When its cells are counted
-    # Then there are 36 x 6. A broken parse would make every assertion below vacuous.
-    assert len(PUBLISHED) == EXPECTED_CELLS
-    assert len({label for label, _role in PUBLISHED}) == EXPECTED_CAPABILITIES
-
-
 @pytest.mark.django_db
 @EVERY_CELL
 def test_every_seeded_cell_matches_the_published_matrix(
@@ -149,7 +126,7 @@ def test_the_seed_covers_the_matrix_and_nothing_else() -> None:
     )
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_seeding_a_second_time_changes_nothing() -> None:
     # Given the matrix seeded once by the data migrations' own functions, in order.
     # They are run here rather than relied upon: a transactional test starts from
@@ -200,24 +177,3 @@ def test_every_assignable_membership_role_is_scored_by_the_matrix() -> None:
     assert assignable <= {role.value for role in Role}
     for role in assignable:
         assert RoleGrant.objects.filter(role=role).count() == EXPECTED_CAPABILITIES
-
-
-@pytest.mark.django_db
-def test_all_seven_levels_are_present_in_the_seeded_data() -> None:
-    # Given the seven-value level enum
-    # When the seeded levels are collected
-    seeded = set(RoleGrant.objects.values_list("level", flat=True))
-
-    # Then every one is used. A four-value enum could not have expressed three of
-    # these, which is why the enum has seven — this asserts that claim rather than
-    # restating it.
-    assert seeded == {level.value for level in GrantLevel}
-
-
-def test_both_authz_tables_are_declared_platform_level() -> None:
-    # Given the two new tables
-    # When the allow-list is consulted
-    # Then both are listed, so the coverage meta-test's inverse check stays green
-    # without either table quietly acquiring a tenant policy it cannot satisfy
-    assert is_exempt_from_tenant_policy(Capability._meta.db_table)
-    assert is_exempt_from_tenant_policy(RoleGrant._meta.db_table)

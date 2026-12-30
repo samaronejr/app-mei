@@ -26,7 +26,7 @@ from tests.cycles.cycle_fixtures import cycle_setup
 from tests.cycles.test_exceptions import TODAY, _cycle, _firm
 from tests.portal.request_fixtures import portal_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 EXPIRY = TODAY + timedelta(days=20)
 REQUEST_TITLE = "SUBJECT-REQUEST-940F"
 

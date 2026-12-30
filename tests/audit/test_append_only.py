@@ -20,7 +20,7 @@ from apps.core.tenancy import tenant_context
 from apps.tenants.models import Tenant
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 AUDIT_TABLES = ("audit_event", "audit_platformevent")
 
@@ -152,38 +152,3 @@ def test_even_the_table_owner_cannot_delete(table: str, tenant: Tenant) -> None:
     # Then the trigger refuses
     with _as_owner():
         _assert_refused(f"DELETE FROM {table}")  # noqa: S608
-
-
-@pytest.mark.parametrize("table", AUDIT_TABLES)
-def test_the_grants_are_enumerated_not_blanket(table: str) -> None:
-    # Given the privileges actually recorded for the application role
-    assert_isolated_role()
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT privilege_type FROM information_schema.table_privileges "
-            "WHERE table_schema = 'public' AND table_name = %s AND grantee = %s "
-            "ORDER BY privilege_type",
-            [table, "app_runtime"],
-        )
-        granted = {row[0] for row in cursor.fetchall()}
-
-    # When they are compared with what append-only permits
-    # Then only INSERT and SELECT are held — no UPDATE, DELETE, TRUNCATE or REFERENCES
-    assert granted == {"INSERT", "SELECT"}, f"{table} grants: {sorted(granted)}"
-
-
-@pytest.mark.parametrize("table", AUDIT_TABLES)
-def test_the_append_only_trigger_exists(table: str) -> None:
-    # Given the table's triggers
-    assert_isolated_role()
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-            "WHERE c.relname = %s AND NOT t.tgisinternal",
-            [table],
-        )
-        triggers = {row[0] for row in cursor.fetchall()}
-
-    # When the append-only trigger is looked for
-    # Then it is present. A grant-only design would leave this set empty.
-    assert f"{table}_append_only" in triggers

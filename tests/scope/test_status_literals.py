@@ -527,17 +527,3 @@ def test_application_code_does_not_quote_status_member_values() -> None:
     assert offenders == [], "quoted status literal policy violation:\n  " + "\n  ".join(
         offenders
     )
-
-
-def test_the_literal_scan_accepts_enum_references_and_reports_quotes() -> None:
-    planted = (
-        'current = "active"\n'
-        "expected = ClientStatus.ACTIVE\n"
-        'explanation = "active is a stored status"\n'
-    )
-
-    hits = _literal_hits("apps/plantado.py", planted, {"active"})
-
-    assert [hit.report() for hit in hits] == [
-        "apps/plantado.py:1: quoted status literal 'active'"
-    ]

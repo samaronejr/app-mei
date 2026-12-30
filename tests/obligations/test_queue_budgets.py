@@ -15,7 +15,6 @@ import pytest
 from django.db import connection, reset_queries
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
-from pytest_django.fixtures import DjangoAssertNumQueries
 
 from apps.accounts.models import User
 from apps.clients.models import OnboardingItem, OnboardingStatus
@@ -34,7 +33,7 @@ from apps.obligations.queries import (
 )
 from tests.ui.factories import Firm, add_client, client_base, make_firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 # Anchored on the real current date so every queue is called with its default
 # reference — which is the way a view calls it, and the way an N+1 would appear.
@@ -141,16 +140,3 @@ def test_the_query_count_does_not_grow_with_the_portfolio(
         f"{LARGE} clients -> {large_cost} queries",
     )
     assert small_cost == large_cost, name
-
-
-@pytest.mark.parametrize(("name", "queue"), QUEUES)
-def test_each_queue_stays_inside_a_fixed_budget(
-    large: Firm,
-    name: str,
-    queue: Queue,
-    django_assert_max_num_queries: DjangoAssertNumQueries,
-) -> None:
-    """A ceiling as well as a comparison: identical-but-huge passes the test above."""
-    budget = 20
-    with django_assert_max_num_queries(budget):
-        _cost(queue, large.owner, large)

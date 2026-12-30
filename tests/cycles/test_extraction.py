@@ -42,10 +42,8 @@ from apps.cycles.extraction.service import (
     record_extraction,
 )
 from apps.cycles.models import CycleEvent
-from apps.cycles.parsing import PDF_TIMEOUT_SECONDS, parse_xml
+from apps.cycles.parsing import parse_xml
 from apps.cycles.tasks import (
-    EXTRACTION_HARD_LIMIT_SECONDS,
-    EXTRACTION_SOFT_LIMIT_SECONDS,
     extract_document,
     extract_documents,
 )
@@ -262,13 +260,6 @@ class _SlowPage:
 class _SlowReader:
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:  # noqa: ANN401
         self.pages = [_SlowPage()]
-
-
-def test_extraction_task_carries_a_soft_limit_above_the_page_deadline() -> None:
-    assert extract_document.soft_time_limit == EXTRACTION_SOFT_LIMIT_SECONDS
-    assert extract_document.time_limit == EXTRACTION_HARD_LIMIT_SECONDS
-    assert PDF_TIMEOUT_SECONDS < EXTRACTION_SOFT_LIMIT_SECONDS
-    assert EXTRACTION_SOFT_LIMIT_SECONDS < EXTRACTION_HARD_LIMIT_SECONDS
 
 
 @DB

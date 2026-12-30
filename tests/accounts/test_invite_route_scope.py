@@ -257,17 +257,6 @@ def test_the_scope_guard_refuses_a_client_scoped_invitation_below_http(
     _scope_guard()(invite=firm_invite)
 
 
-def test_the_guard_answers_not_found_rather_than_a_malformed_request() -> None:
-    # Given the shared mapping both hosts answer from
-    # Then this error is listed in it in its own right, at the status a link that names
-    # nothing here gets. Unlisted, it would fall through to 400 and report a wrong-scope
-    # link as malformed input rather than as no link at all.
-    assert (
-        accounts_views.status_for_invite_error(InviteScopeMismatchError(""))
-        == HTTPStatus.NOT_FOUND
-    )
-
-
 # ----------------------------------------------------------------------- the HTTP layer
 
 

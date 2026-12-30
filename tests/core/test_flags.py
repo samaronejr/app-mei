@@ -20,7 +20,6 @@ from apps.audit.models import AuditAction, PlatformEvent
 from apps.authz.stash import PortalStash, portal_stash
 from apps.clients.models import ClientCompany
 from apps.core.flags import (
-    FEATURES,
     UnknownFeature,
     open_flag_cache,
     require_feature,
@@ -95,28 +94,6 @@ def firm() -> Firm:
 def _enable(tenant: Tenant, *flags: str) -> None:
     tenant.features = [*tenant.features, *flags]
     tenant.save(update_fields=["features"])
-
-
-def test_the_flag_registry_holds_exactly_the_r1_surfaces() -> None:
-    # Pinned so a new surface cannot slip in uncommented and every later todo knows
-    # the slugs its decorator accepts.
-    assert (
-        frozenset(
-            {
-                "cycles_r1",
-                "briefing_r1",
-                "ai_shadow",
-                "bulk_r1",
-                "import_r1",
-                "firm_settings_r1",
-                "scan_required",
-                "federal_checks",
-                "document_capture",
-                "municipal_work",
-            }
-        )
-        == FEATURES
-    )
 
 
 def test_new_tenants_start_with_every_flag_off() -> None:

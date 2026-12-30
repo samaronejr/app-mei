@@ -16,7 +16,7 @@ from apps.cycles.tasks import generate_cycles_for_period, generate_monthly_cycle
 from apps.obligations.models import SchedulerHeartbeat
 from tests.cycles.cycle_fixtures import PERIOD, cycle_setup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_generation_is_idempotent_and_pins_the_definition_and_tax_profile() -> None:

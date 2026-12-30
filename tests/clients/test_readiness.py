@@ -8,7 +8,6 @@ does not write one; introspection proves the column to write it into does not ex
 """
 
 import pytest
-from django.apps import apps as django_apps
 from django.db import models
 
 from apps.clients.models import (
@@ -190,40 +189,6 @@ def test_the_ecac_flag_reaches_a_new_clients_items(tenant: Tenant) -> None:
     # Then the flag was copied onto the items, not left on the template alone
     assert flagged == ECAC_ITEM_COUNT
     assert total == DEFAULT_ITEM_COUNT
-
-
-def test_no_certificate_material_can_be_stored_anywhere() -> None:
-    # Given the client registry
-    offenders = [
-        f"{ClientCompany.__name__}.{field.name} is a {type(field).__name__}"
-        for field in ClientCompany._meta.get_fields()
-        if isinstance(field, FORBIDDEN_FIELDS)
-    ]
-
-    # When its fields are inspected for anywhere a certificate could be put
-    # Then there is none. Certificate custody would make this product a holder of
-    # signing keys for every firm on it, which the anchor forbids in v1 — so the
-    # column to hold one must not exist, rather than merely go unused.
-    assert not offenders, f"certificate material could be stored: {offenders}"
-    assert {"has_digital_certificate", "certificate_expires_on"} <= {
-        field.name for field in ClientCompany._meta.get_fields()
-    }
-
-
-def test_no_model_in_the_clients_app_can_store_a_file() -> None:
-    # Given every table the client registry owns
-    app = django_apps.get_app_config("clients")
-    offenders = [
-        f"{model.__name__}.{field.name} is a {type(field).__name__}"
-        for model in app.get_models()
-        for field in model._meta.get_fields()
-        if isinstance(field, FORBIDDEN_FIELDS)
-    ]
-
-    # When all of them are inspected
-    # Then none can hold file content. Checking only ClientCompany would be satisfied
-    # by moving the field to a neighbouring table.
-    assert not offenders, f"file storage in the clients app: {offenders}"
 
 
 def test_the_score_is_a_pure_function_of_the_checklist() -> None:

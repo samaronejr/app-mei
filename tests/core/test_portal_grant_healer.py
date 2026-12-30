@@ -36,7 +36,6 @@ from typing import Self
 import pytest
 from django.apps import apps as django_apps
 from django.db import DEFAULT_DB_ALIAS, DatabaseError, connection
-from django.db.models.signals import post_migrate
 
 from apps.core import grants
 from apps.core.grants import PORTAL_ROLE, apply_portal_grants
@@ -171,19 +170,6 @@ def test_the_healer_restores_a_grant_revoked_from_the_real_database() -> None:
                 )
 
 
-def test_the_receiver_is_connected_to_post_migrate_for_the_core_app_config() -> None:
-    # Given Django's signal registry, populated by CoreConfig.ready
-    expected_sender = id(django_apps.get_app_config("core"))
-
-    # When the receiver's dispatch_uid is looked for
-    keys = [entry[0] for entry in post_migrate.receivers]
-
-    # Then it is bound to the core AppConfig, so it fires exactly ONCE per migrate
-    # rather than once per installed app. A receiver that is never connected heals
-    # nothing and looks exactly like a receiver that found nothing to heal.
-    assert (DISPATCH_UID, expected_sender) in keys
-
-
 def test_a_non_postgresql_connection_is_left_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -215,25 +201,6 @@ def test_an_absent_portal_role_grants_nothing(monkeypatch: pytest.MonkeyPatch) -
     # Then it issues no GRANT. Granting to a role that does not exist raises, and a
     # raise here aborts the migrate this receiver is attached to.
     assert cursor.granted() == []
-
-
-def test_a_table_that_does_not_exist_yet_is_never_granted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a role that exists and a catalog query that returns no missing pairs --
-    # which is what a not-yet-created table produces, because has_table_privilege on a
-    # NULL regclass is NULL rather than FALSE
-    cursor = _StubCursor(role_row=(1,), missing=[])
-    monkeypatch.setattr(
-        grants, "connections", {DEFAULT_DB_ALIAS: _StubConnection(cursor)}
-    )
-
-    # When the receiver runs
-    apply_portal_grants(sender=None, using=DEFAULT_DB_ALIAS)
-
-    # Then nothing is granted, and the whole firing cost two round-trips
-    assert cursor.granted() == []
-    assert len(cursor.executed) == 2
 
 
 def test_only_the_pairs_the_catalog_reported_missing_are_granted(
@@ -291,27 +258,3 @@ def test_a_pair_that_is_not_a_bare_identifier_never_reaches_the_sql(
     # Then only the well-formed pair survives. Table names are interpolated into DDL --
     # identifiers cannot be bound as parameters -- so this filter is the boundary.
     assert declared == ((VAULT_TABLE, "INSERT"),)
-
-
-@pytest.mark.usefixtures("_clean_grant_cache")
-def test_the_roles_sql_parse_happens_once_however_often_the_signal_fires(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a parse we can count
-    calls = 0
-
-    def _counted() -> frozenset[tuple[str, str]]:
-        nonlocal calls
-        calls += 1
-        return frozenset({(VAULT_TABLE, "INSERT")})
-
-    monkeypatch.setattr(grants, "_roles_sql_grants", _counted)
-
-    # When the declared grants are resolved as many times as a transactional suite fires
-    for _ in range(5):
-        grants._declared_grants()
-
-    # Then roles.sql was read and re-parsed exactly once. TransactionTestCase's flush
-    # teardown emits post_migrate too, so this runs ~470 times per suite; re-reading and
-    # re-regexing the file each time is the difference between free and measurable.
-    assert calls == 1

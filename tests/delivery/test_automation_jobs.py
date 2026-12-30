@@ -12,7 +12,7 @@ from pytest_django.fixtures import SettingsWrapper
 from apps.delivery.jobs import JOB_LABELS, registered_jobs
 from apps.obligations.models import SchedulerHeartbeat
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 NOW = datetime(2026, 10, 7, 5, tzinfo=UTC)
 
 

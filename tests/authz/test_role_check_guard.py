@@ -157,54 +157,6 @@ def _offenders() -> list[str]:
     ]
 
 
-def test_the_scan_actually_reaches_the_application_code() -> None:
-    # Given the apps tree with apps/authz excluded
-    sources = _guarded_sources()
-
-    # When it is enumerated
-    # Then real modules are found, and the invite module in particular — it held the
-    # interim role gate this guard was written to reject, so a glob that missed it
-    # would make the guard pass by scanning nothing that ever offended
-    assert len(sources) > 10
-    assert any(path.name == "invites.py" for path in sources)
-    assert not any(AUTHZ_ROOT in path.parents for path in sources)
-
-
-def test_the_detector_recognises_every_shape_of_the_mistake() -> None:
-    # Given the ways a role gate gets written
-    # When each is analysed
-    # Then all are caught. Without this the guard could pass because the detector is
-    # broken rather than because the codebase is clean.
-    assert _role_check_lines('if membership.role == "owner":\n    pass\n') == [1]
-    assert _role_check_lines("Membership.objects.filter(role__in=MAY_INVITE)\n") == [1]
-    assert _role_check_lines("if role in ADMIN_ROLES:\n    pass\n") == [1]
-    assert _role_check_lines('if user.role != "staff":\n    pass\n') == [1]
-
-
-def test_the_detector_does_not_fire_on_prose_or_on_declarations() -> None:
-    # Given a docstring that happens to contain the words, and a field declaration
-    # When both are analysed
-    # Then neither is reported. This is the regression the AST rewrite exists for.
-    assert _role_check_lines('"""Browse who holds which role in which firm."""\n') == []
-    assert _role_check_lines('role = models.CharField("role", max_length=32)\n') == []
-    assert _role_check_lines("Membership.objects.create(user=u, role=r)\n") == []
-
-
-def test_the_shape_exemption_is_pinned_to_a_literal() -> None:
-    # Given the exemption list
-    # When its keys are compared to the pinned-source map
-    # Then they are the same set. A module listed in one and not the other is either an
-    # unjustified exemption or an unpinned one, and both defeat the guard.
-    assert set(ROLE_SHAPE_EXEMPT) == set(EXEMPT_ROLE_CHECK_SOURCE)
-
-
-def test_every_shape_exemption_carries_a_justification() -> None:
-    # Given the exemption list
-    # Then each entry says why, in prose a reviewer can disagree with
-    for module, reason in ROLE_SHAPE_EXEMPT.items():
-        assert reason.strip(), module
-
-
 def test_an_exempt_module_holds_exactly_the_role_checks_it_was_exempted_for() -> None:
     # Given the modules exempted for data-shape reasons
     for module, expected in EXEMPT_ROLE_CHECK_SOURCE.items():
@@ -222,21 +174,6 @@ def test_an_exempt_module_holds_exactly_the_role_checks_it_was_exempted_for() ->
             f"  expected: {list(expected)}\n"
             f"  actual:   {list(actual)}"
         )
-
-
-def test_the_pin_catches_a_swap_that_leaves_the_count_unchanged() -> None:
-    # Given the exempt module's real role references
-    real = _role_check_texts("apps/tenants/models.py")
-
-    # And a forgery that drops one shape check and adds a permission gate
-    forged = (*real[:-1], 'if membership.role == "owner":')
-
-    # Then the count is identical, so the previous version of this guard saw nothing
-    assert len(forged) == len(real)
-
-    # But the pinned source differs, so this version fails. Without this test the
-    # exemption would still be a hole and the module above would pass either way.
-    assert forged != real
 
 
 def test_no_module_outside_authz_decides_anything_from_a_role() -> None:

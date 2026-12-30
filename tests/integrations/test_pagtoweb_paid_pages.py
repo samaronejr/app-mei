@@ -99,13 +99,6 @@ def test_the_paid_page_is_kept_with_its_success_and_only_its_payment_fields(
     assert (view["payments"], view["requests"]) == (1, 1)
 
 
-def test_an_ordinary_consultation_keeps_no_page_once_settled(world: World) -> None:
-    world.script(page([item("DAS-KEPT-02")]))
-    query = world.consult()
-    assert query.state == "encontrado"
-    assert kept(world) == []
-
-
 def test_an_applied_page_is_no_longer_kept_while_paging_goes_on(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

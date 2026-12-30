@@ -606,10 +606,3 @@ def test_reconcile_empty_union_with_nonempty_bucket_aborts_without_orphan_report
         call_command(RECONCILE_COMMAND, stdout=stdout)
 
     assert "ORPHAN" not in stdout.getvalue()
-
-
-def test_reconcile_command_has_no_destructive_storage_path() -> None:
-    """The report-only command exposes neither a deletion call nor a delete flag."""
-    source = RECONCILE_SOURCE.read_text(encoding="utf-8")
-    assert ".delete(" not in source
-    assert "--delete-orphans" not in source

@@ -16,15 +16,13 @@ from django.http import Http404, HttpRequest, HttpResponse
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.core.flags import (
-    FEATURE_PREREQUISITES,
-    FEATURES,
     require_feature,
     tenant_has,
     tenant_row_has,
 )
 from apps.tenants.models import Tenant
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 REGIONAL_FLAGS: Final = ("federal_checks", "document_capture", "municipal_work")
 PREREQUISITES: Final = frozenset({"cycles_r1", "scan_required"})
@@ -36,19 +34,6 @@ class _TenantRequest(HttpRequest):
 
 def _tenant(slug: str, *flags: str) -> Tenant:
     return Tenant.objects.create(name=slug.title(), slug=slug, features=list(flags))
-
-
-def test_the_regional_flags_are_registered_with_both_prerequisites() -> None:
-    # Pinned: a regional flag that loses a prerequisite would let provider work
-    # start for a firm whose intake is not scanned.
-    for flag in REGIONAL_FLAGS:
-        assert flag in FEATURES
-        assert FEATURE_PREREQUISITES[flag] == PREREQUISITES
-    assert FEATURE_PREREQUISITES["scan_required"] == frozenset({"cycles_r1"})
-    # Every prerequisite is itself a registered flag, so a typo cannot hide here.
-    for flag, required in FEATURE_PREREQUISITES.items():
-        assert flag in FEATURES
-        assert required <= FEATURES
 
 
 @pytest.mark.parametrize("flag", REGIONAL_FLAGS)

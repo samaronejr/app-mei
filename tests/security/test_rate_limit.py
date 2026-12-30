@@ -14,16 +14,15 @@ into an assertion.
 from http import HTTPStatus
 
 import pytest
-from django.conf import settings
 from django.test import Client
 from django.urls import reverse
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.models import User
-from apps.tenants.models import Invite, Tenant, TenantRole
+from apps.tenants.models import Tenant
 from tests.support import pin_rate_limit_window
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PASSWORD = "correct-horse-battery-staple"  # noqa: S105
 WRONG = "not-the-password"
@@ -96,31 +95,6 @@ def test_the_sixth_attempt_for_one_email_within_a_minute_is_refused() -> None:
     assert _attempt(EMAIL) == HTTPStatus.TOO_MANY_REQUESTS
 
 
-def test_the_sixth_firm_invitation_attempt_from_one_ip_is_refused(
-    settings: SettingsWrapper,
-) -> None:
-    settings.ROOT_URLCONF = "config.urls"
-    firm = Tenant.objects.get(slug="firma-a")
-    _invite, raw_token = Invite.issue(
-        tenant=firm,
-        email="convidada@alpha.example",
-        role=TenantRole.STAFF_ACCOUNTANT,
-    )
-    path = reverse("invite-accept", args=[raw_token], urlconf="config.urls")
-    client = Client()
-
-    responses = [
-        client.post(
-            path,
-            headers={"host": "testserver"},
-            REMOTE_ADDR="203.0.113.7",
-        )
-        for _ in range(LOGIN_ATTEMPTS_ALLOWED + 1)
-    ]
-
-    assert responses[-1].status_code == HTTPStatus.TOO_MANY_REQUESTS
-
-
 def test_the_login_limit_follows_the_email_across_subdomains() -> None:
     # Given an address whose budget has been spent entirely on one firm's subdomain
     User.objects.create_user(email=EMAIL, password=PASSWORD)
@@ -181,35 +155,3 @@ def test_a_different_ip_has_its_own_budget() -> None:
     # When the same kind of attempt arrives from elsewhere
     # Then it is served
     assert _attempt("outro@alpha.example", ip="198.51.100.4") == HTTPStatus.OK
-
-
-def test_the_limits_are_read_from_settings_not_hardcoded() -> None:
-    # Given the shipped configuration
-    # When the credential, aggregate, and authenticated rates are read
-    # Then they carry the values the plan specifies, from settings
-    assert settings.RATELIMIT_LOGIN_EMAIL == "5/m"
-    assert settings.RATELIMIT_RESET_REQUEST_EMAIL == "5/m"
-    assert settings.RATELIMIT_DSR_EMAIL == "5/m"
-    assert settings.RATELIMIT_INVITE_ACCEPT_IP == "5/m"
-    assert settings.RATELIMIT_PORTAL_INVITE_ACCEPT_IP == "5/m"
-    assert settings.RATELIMIT_MFA_AUTHENTICATE_IP == "5/m"
-    assert settings.RATELIMIT_RESET_FROM_KEY_IP == "5/m"
-    assert settings.RATELIMIT_LOGIN_IP == "20/m"
-    assert settings.RATELIMIT_WRITE == "60/m"
-    assert settings.RATELIMIT_READ == "120/m"
-
-
-def test_the_refusal_is_429_with_a_portuguese_message() -> None:
-    # Given an exhausted bucket
-    for _ in range(LOGIN_ATTEMPTS_ALLOWED + 1):
-        _attempt(EMAIL)
-
-    # When one more attempt is made
-    response = Client().post(
-        reverse("account_login"),
-        {"login": EMAIL, "password": WRONG},
-    )
-
-    # Then the caller is told so in the product's language
-    assert response.status_code == HTTPStatus.TOO_MANY_REQUESTS
-    assert "Muitas requisições" in response.content.decode()

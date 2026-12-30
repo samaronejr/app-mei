@@ -38,7 +38,7 @@ from tests.cycles.completion_fixtures import CompletionSetup, completion_setup
 from tests.support import enrol_totp
 from tests.ui.factories import add_member
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @dataclass(frozen=True, slots=True)

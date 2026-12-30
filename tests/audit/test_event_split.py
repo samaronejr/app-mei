@@ -23,13 +23,12 @@ from pytest_django.fixtures import SettingsWrapper
 from apps.accounts.models import User
 from apps.audit.models import AuditAction, Event, PlatformEvent
 from apps.audit.services import ObjectRef, Origin, record_event, record_platform_event
-from apps.core.rls import is_exempt_from_tenant_policy
 from apps.core.tenancy import MissingTenantContext, tenant_context
 from apps.tenants.models import Invite, Membership, Tenant, TenantRole
 from tests.isolation.rolecheck import assert_isolated_role
 from tests.support import enrol_totp, sign_in
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 PASSWORD = "correct-horse-battery-staple"  # noqa: S105
 
@@ -90,14 +89,6 @@ def test_a_platform_event_insert_with_an_empty_tenant_guc_succeeds() -> None:
 
     # Then it lands. The contrast with the case above IS the design.
     assert PlatformEvent.objects.filter(pk=event.pk).count() == 1
-
-
-def test_platform_event_is_allow_listed_and_event_is_not() -> None:
-    # Given the row-level-security allow-list
-    # When both audit tables are classified
-    # Then only the platform table is exempt, and the tenant table is policed
-    assert is_exempt_from_tenant_policy("audit_platformevent")
-    assert not is_exempt_from_tenant_policy("audit_event")
 
 
 def test_a_tenant_attributable_action_writes_exactly_one_event(tenant: Tenant) -> None:

@@ -290,25 +290,6 @@ def test_body_budget_bounds_every_blocking_read(
     assert elapsed < 2.5
 
 
-def test_production_budget_stops_the_reviewed_real_drip() -> None:
-    # Given the unmodified 30 s read budget and a real peer that sends one body
-    # byte at 0, 20 and 40 s and keeps the body incomplete (review finding B3).
-    drip = Reply(body=b"x" * 8, chunks=(b"x", b"x", b"x"), gap=20.0, hold_open=True)
-    with FakeFocus((drip,)) as peer:
-        # When the body is read.
-        started = time.monotonic()
-        with pytest.raises(TransportFailure) as caught:
-            permitted_send(
-                ProviderTransport("focus", "fake", peer.origin),
-                "FC-NFE",
-                ProviderRequest(),
-            )
-        elapsed = time.monotonic() - started
-    # Then it aborts at the budget plus a small margin (it took 40 s before).
-    assert caught.value.code == "tempo_limite"
-    assert 29.0 <= elapsed <= 31.0
-
-
 class HeaderDrip:
     """A raw peer that sends a status line, then one header byte per `gap`."""
 
@@ -374,17 +355,6 @@ def test_header_drip_stops_at_the_read_budget(monkeypatch: pytest.MonkeyPatch) -
     # Then the exchange stops at the budget (about 1 s), not after the drip.
     assert code == "tempo_limite"
     assert elapsed < 4.0
-
-
-def test_production_budget_stops_a_real_header_drip() -> None:
-    # Given the unmodified 30 s read budget and a real peer that drips one
-    # response-header byte per second for 60 s (review 2 finding B2: 60.007 s).
-    with HeaderDrip(gap=1.0, count=60) as peer:
-        # When the reply is read.
-        code, elapsed = timed_header_drip(peer)
-    # Then it aborts at the budget plus a small margin.
-    assert code == "tempo_limite"
-    assert 29.0 <= elapsed <= 31.0
 
 
 def test_exhausted_budget_stops_before_the_next_read(

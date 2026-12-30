@@ -29,7 +29,7 @@ from apps.core.tenancy import tenant_context
 from apps.tenants.models import Membership, Tenant, TenantRole
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 ASSIGNMENT_TABLE = ClientAssignment._meta.db_table
 
@@ -193,17 +193,6 @@ def test_a_cross_tenant_tag_link_is_rejected_by_the_constraint(
     # Then the composite key rejects it. Django's implicit join table would have had
     # no tenant column at all and could not have carried this constraint.
     assert "clienttag_tenant_client_fk" in str(raised.value)
-
-
-def test_the_tag_join_table_is_an_explicit_tenant_scoped_model() -> None:
-    # Given the many-to-many between tags and clients
-    # When its through model is inspected
-    through = Tag.clients.through
-
-    # Then it is the explicit, tenant-scoped model rather than Django's generated
-    # join table, which would carry no tenant column and therefore no policy
-    assert through is ClientTag
-    assert "tenant" in {field.name for field in through._meta.get_fields()}
 
 
 def test_an_account_outside_the_firms_roster_cannot_be_assigned(

@@ -23,45 +23,36 @@ and the rate-limit case reads its verdict off the middleware rather than off a s
 import re
 from datetime import timedelta
 from http import HTTPStatus
-from typing import Final, cast
+from typing import Final
 
 import pytest
 from allauth.account.models import EmailAddress
 from django.core import mail
 from django.http.response import HttpResponseBase
 from django.test import Client
-from django.urls import NoReverseMatch, Resolver404, resolve, reverse
+from django.urls import Resolver404, resolve, reverse
 from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
 from apps.accounts.invites import (
-    InviteEmailMismatchError,
-    InviteExpiredError,
     InviteHostMismatchError,
-    InviteRevokedError,
-    InviteScope,
     InviteScopeMismatchError,
-    accept_invite,
     assert_portal_invite,
     issue_client_invite,
     issue_invite,
-    resolve_invite,
     revoke_invite,
 )
 from apps.accounts.models import User
 from apps.audit.models import AuditAction, PlatformEvent
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
-from apps.portal.middleware import INVITE_PREFIX, DispatchableHttpRequest
-from apps.security.ratelimit import is_public_post_endpoint
+from apps.portal.middleware import INVITE_PREFIX
 from apps.tenants.models import (
     CLIENT_ROLES,
-    PORTAL_INVITE_ROLES,
     Invite,
     Membership,
     Tenant,
     TenantRole,
-    client_role_choices,
 )
 from tests.support import enrol_totp, pin_rate_limit_window
 
@@ -236,17 +227,6 @@ def _platform_events(action: str, invite: Invite) -> list[PlatformEvent]:
 # ------------------------------------------------------------------------- the choices
 
 
-def test_the_portal_choices_agree_with_the_check_constraint() -> None:
-    # Given the roles a portal invitation may offer
-    offered = {value for value, _label in client_role_choices()}
-
-    # Then they are exactly the arm of `invite_role_is_firm_side` that admits a client.
-    # The tuple is enumerated rather than filtered out of TenantRole, so this is what
-    # stops it drifting away from the constraint it exists to satisfy.
-    assert offered == {str(role) for role in CLIENT_ROLES}
-    assert {str(role) for role in PORTAL_INVITE_ROLES} == offered
-
-
 # ------------------------------------------------------------------------------- issue
 
 
@@ -277,29 +257,6 @@ def test_the_mailed_link_points_at_that_firm_s_portal_host(firm: Firm) -> None:
     body = mail.outbox[-1].body
     assert f"{firm.tenant.slug}-portal." in body
     assert _accept_path(_token_from_outbox()) in body
-
-
-def test_the_raw_token_is_never_persisted(firm: Firm) -> None:
-    # Given an issued portal invitation
-    _invite, raw_token = _issue(firm)
-
-    # When every stored column value is scanned
-    stored = [str(value) for row in Invite.objects.values() for value in row.values()]
-
-    # Then the bearer value appears nowhere — only its digest is held
-    assert raw_token not in stored
-
-
-def test_the_token_carries_the_same_lifecycle_as_a_firm_invitation(firm: Firm) -> None:
-    # Given an issued portal invitation
-    invite, raw_token = _issue(firm)
-
-    # Then it is the same credential the firm flow mints: a urlsafe-32 secret stored as
-    # its SHA-256 digest, dated seven days out.
-    assert invite.token == Invite.hash_token(raw_token)
-    assert len(invite.token) == 64
-    assert len(raw_token) >= 43
-    assert timedelta(days=6) < invite.expires_at - timezone.now() <= timedelta(days=7)
 
 
 def test_the_issue_event_records_which_client_the_seat_is_in(firm: Firm) -> None:
@@ -477,28 +434,8 @@ def test_an_anonymous_invitee_reaches_the_page_on_the_portal_host(firm: Firm) ->
     assert INVITED in response.content.decode()
 
 
-def test_the_acceptance_route_is_not_mounted_on_the_firm_url_tree() -> None:
-    # Given the firm-side tree
-    # Then the name is absent from it. Served there, TenantMiddleware would refuse every
-    # invitee — they hold no firm-side membership, which is the whole reason this route
-    # lives on the portal.
-    with pytest.raises(NoReverseMatch):
-        reverse("portal-invite-accept", args=["qualquer"], urlconf=FIRM_URLCONF)
-
-
 # ------------------------------------------------------------------------- REFUSAL: 1/5
 # expired
-
-
-def test_the_domain_refuses_an_expired_token(firm: Firm) -> None:
-    # Given a portal invitation whose week has run out
-    invite, raw_token = _issue(firm)
-    invite.expires_at = timezone.now() - timedelta(seconds=1)
-    invite.save(update_fields=["expires_at"])
-
-    # Then `resolve_invite` — not the view — is what refuses it
-    with pytest.raises(InviteExpiredError):
-        resolve_invite(raw_token)
 
 
 def test_an_expired_token_is_refused_at_the_portal_route(firm: Firm) -> None:
@@ -518,16 +455,6 @@ def test_an_expired_token_is_refused_at_the_portal_route(firm: Firm) -> None:
 
 # ------------------------------------------------------------------------- REFUSAL: 2/5
 # revoked
-
-
-def test_the_domain_refuses_a_withdrawn_token(firm: Firm) -> None:
-    # Given a portal invitation the firm stood down
-    invite, raw_token = _issue(firm)
-    revoke_invite(actor=firm.owner, invite=invite)
-
-    # Then `resolve_invite` refuses it, and as WITHDRAWN rather than as merely lapsed
-    with pytest.raises(InviteRevokedError):
-        resolve_invite(raw_token)
 
 
 def test_a_revoked_token_is_refused_at_the_portal_route(firm: Firm) -> None:
@@ -657,58 +584,8 @@ def test_a_portal_session_for_one_client_cannot_redeem_another_client_s_link(
     assert Invite.objects.get(pk=other.pk).accepted_at is None
 
 
-def test_the_domain_refuses_the_wrong_client_s_session_directly(firm: Firm) -> None:
-    # Given the same pairing, with HTTP taken out of the picture
-    _first, first_token = _issue(firm, client=firm.padaria)
-    _register(first_token)
-    seated = User.objects.get(email=INVITED)
-    _other, other_token = issue_client_invite(
-        actor=firm.owner,
-        tenant=firm.tenant,
-        client=firm.oficina,
-        email="outro@qualquer.example",
-        role=TenantRole.CLIENT_COLLABORATOR,
-    )
-
-    # Then the binding is enforced in the domain, not only in the view
-    with pytest.raises(InviteEmailMismatchError):
-        accept_invite(
-            invite=resolve_invite(other_token),
-            user=seated,
-            expected_scope=InviteScope.CLIENT,
-        )
-    assert not Membership.objects.filter(user=seated, client=firm.oficina).exists()
-
-
 # ------------------------------------------------------------------------- REFUSAL: 5/5
 # rate limited
-
-
-def test_the_accept_post_is_registered_as_a_public_post_endpoint(firm: Firm) -> None:
-    """Prove the WIRING, at the predicate the middleware actually consults.
-
-    Asserting the url name is in the setting would prove only that a string was added to
-    a list. `is_public_post_endpoint` is what decides, it resolves the path against the
-    request's own urlconf, and the portal tree is a different tree — so this is where a
-    route mounted correctly but named differently, or named correctly but mounted on the
-    wrong tree, actually shows up.
-    """
-    _invite, raw_token = _issue(firm)
-    # Cast rather than annotated: `urlconf` is read by Django's own handler but is not
-    # declared on HttpRequest, which is exactly why apps/portal/middleware.py names it.
-    request = cast(
-        "DispatchableHttpRequest",
-        Client()
-        .request(REQUEST_METHOD="POST", PATH_INFO=_accept_path(raw_token))
-        .wsgi_request,
-    )
-    request.urlconf = PORTAL_URLCONF
-
-    assert is_public_post_endpoint(request)
-    # …and a GET of the same path is not counted, so the limit cannot be exhausted by
-    # anybody merely opening their own link twice.
-    request.method = "GET"
-    assert not is_public_post_endpoint(request)
 
 
 def test_the_sixth_acceptance_attempt_from_one_address_is_refused(

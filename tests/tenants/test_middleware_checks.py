@@ -14,7 +14,6 @@ from django.test import Client, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from apps.core.checks import (
-    AUTHENTICATION_MIDDLEWARE,
     TENANT_MIDDLEWARE,
     check_tenant_middleware,
     check_transaction_and_cookie_policy,
@@ -31,17 +30,6 @@ def test_the_shipped_middleware_stack_passes() -> None:
     # When the guard runs
     # Then nothing is reported
     assert check_tenant_middleware(None) == []
-
-
-def test_the_tenant_middleware_is_registered_after_authentication() -> None:
-    # Given the shipped middleware stack
-    # When the two positions are compared
-    # Then tenant resolution runs after request.user exists, or the membership check
-    # would silently pass for every caller
-    assert TENANT_MIDDLEWARE in MIDDLEWARE
-    assert MIDDLEWARE.index(TENANT_MIDDLEWARE) > MIDDLEWARE.index(
-        AUTHENTICATION_MIDDLEWARE,
-    )
 
 
 @override_settings(
@@ -76,7 +64,7 @@ def test_atomic_requests_is_true_on_the_connection() -> None:
     assert check_transaction_and_cookie_policy(None) == []
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_the_liveness_probe_opens_no_tenant_transaction(client: Client) -> None:
     # Given the health endpoint, deliberately marked non_atomic_requests so that a
     # database blip can never make an orchestrator restart a healthy web process

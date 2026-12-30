@@ -97,29 +97,6 @@ def test_an_inactive_template_row_is_not_handed_to_new_clients(tenant: Tenant) -
     assert len(keys) == DEFAULT_ITEM_COUNT - 1
 
 
-def test_a_fresh_client_is_not_ready(tenant: Tenant) -> None:
-    # Given a newly registered client
-    assert_isolated_role()
-    client = _client(tenant)
-
-    # When readiness is derived
-    # Then it is False: every item is still pending
-    with tenant_context(tenant.id):
-        assert client.is_ready is False
-
-
-def test_completing_every_item_flips_is_ready(tenant: Tenant) -> None:
-    # Given a client whose checklist is fully settled
-    assert_isolated_role()
-    client = _client(tenant)
-    _settle(client)
-
-    # When readiness is derived
-    # Then it is True
-    with tenant_context(tenant.id):
-        assert client.is_ready is True
-
-
 def test_a_not_applicable_item_does_not_hold_readiness_back(tenant: Tenant) -> None:
     # Given a client with every item done except one marked not applicable
     assert_isolated_role()

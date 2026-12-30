@@ -22,7 +22,7 @@ from apps.fiscal.validators import validate_cnpj
 from apps.obligations.models import Document
 from apps.tenants.models import Tenant
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_production_database_is_refused_before_writes(

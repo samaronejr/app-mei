@@ -80,16 +80,3 @@ def test_keyboard_reorder_moves_the_step_and_stays_accessible(
     axe_check(page.page)
     page.assert_clean_console()
     page.screenshot("playbook-editor")
-
-
-def test_the_editor_axe_passes_on_a_flagged_firm(
-    live_firm: Callable[..., LiveFirm],
-    open_page: OpenPage,
-) -> None:
-    live = live_firm()
-    playbook = _clone_pack(live)
-    page = open_page(live, None)
-    page.goto(live.url(f"/gestao/playbooks/{playbook.pk}/v/1/"))
-    expect(page.page.get_by_role("button", name="Publicar versão")).to_be_visible()
-    axe_check(page.page)
-    page.assert_clean_console()

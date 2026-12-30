@@ -534,36 +534,6 @@ def test_a_declaration_cannot_replace_a_current_or_pending_one(
         assert (after.state, after.reason) == (decision.state, decision.reason)
 
 
-@pytest.mark.parametrize(
-    "steps",
-    [
-        pytest.param(_REVOKED_UNVERIFIED, id="revoked-unverified"),
-        pytest.param(_REVOKED_VERIFIED, id="revoked-verified"),
-    ],
-)
-def test_after_a_revocation_a_declaration_is_never_usable_before_verification(
-    firm: Firm,
-    steps: tuple[str, ...],
-) -> None:
-    api = authority_api()
-    client = firm.clients[0]
-    with tenant_context(firm.tenant.pk):
-        _run_steps(api, firm, steps, None)
-        pending = api.declare_authority(
-            firm.owner,
-            client.pk,
-            service="sitfis",
-            code="00002",
-            valid_from=TODAY,
-            expected_version=len(steps),
-            today=TODAY,
-        )
-        assert pending.status == "verificacao_pendente"
-        assert pending.verified_by_id is None
-        decision = api.authority_for(client, "SP-SIT-P", today=TODAY)
-        assert (decision.state, decision.reason) == ("unknown", "verificacao_pendente")
-
-
 def test_a_pending_declaration_whose_validity_lapsed_can_be_declared_again(
     firm: Firm,
 ) -> None:

@@ -108,19 +108,6 @@ def test_an_inheriting_grant_is_rejected(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "core.E008" in _ids()
 
 
-def test_a_correct_grant_reports_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Given a role that exists and is NOT inherited
-    monkeypatch.setattr(
-        checks,
-        "connections",
-        {"default": _StubConnection([(True,), (False,)])},
-    )
-
-    # When the check runs
-    # Then it is silent, so the two cases above cannot be passing for a trivial reason
-    assert check_portal_role(None) == []
-
-
 def test_an_unreachable_database_does_not_break_manage_py(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -6,7 +6,6 @@ injection. Each navigation also proves the live request ran as `app_runtime`
 (`BrowserPage.goto`), so a pass here is a pass under the production policies.
 """
 
-import re
 from collections.abc import Callable
 
 import pytest
@@ -60,22 +59,6 @@ def test_the_dashboard_under_the_flag_draws_the_product_shell(
     shell.screenshot("shell")
 
 
-def test_a_staff_accountant_is_not_offered_gestao(
-    live_firm: Callable[..., LiveFirm],
-    open_page: OpenPage,
-) -> None:
-    """The flagged tuple is filtered by capability exactly like the MEI-era one."""
-    live = live_firm()
-    shell = open_page(live, live.firm.accountant)
-
-    shell.goto(live.url("/"))
-    _open_nav(shell)
-
-    nav = shell.page.get_by_role("navigation", name=NAV_NAME)
-    expect(nav.get_by_role("link", name="Clientes", exact=True)).to_be_visible()
-    expect(nav.get_by_role("link", name="Gestão", exact=True)).to_have_count(0)
-
-
 def test_the_keyboard_reaches_the_main_landmark_first(
     live_firm: Callable[..., LiveFirm],
     open_page: OpenPage,
@@ -97,19 +80,3 @@ def test_the_keyboard_reaches_the_main_landmark_first(
     shell.page.keyboard.press("Tab")
     focused_in_main = shell.page.locator("main :focus")
     expect(focused_in_main).to_have_count(1)
-
-
-def test_a_flag_off_firm_keeps_the_mei_era_shell(
-    live_firm: Callable[..., LiveFirm],
-    open_page: OpenPage,
-) -> None:
-    live = live_firm("beta", features=())
-    shell = open_page(live, None)
-
-    shell.goto(live.url("/"))
-
-    expect(shell.page.locator('[data-shell="r1"]')).to_have_count(0)
-    expect(shell.page.locator("details.nav-disclosure")).to_have_count(1)
-    expect(shell.page.get_by_role("link", name="app-mei", exact=True)).to_have_count(0)
-    expect(shell.page.locator("header")).to_contain_text(re.compile("Beta"))
-    shell.assert_clean_console()

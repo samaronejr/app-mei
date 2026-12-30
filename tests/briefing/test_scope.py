@@ -11,7 +11,7 @@ from tests.briefing.fixtures import briefing_setup, due_obligation
 from tests.briefing.provider_fixtures import provider_graph, second_client
 from tests.isolation.rolecheck import assert_isolated_role
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 def test_unassigned_staff_sees_neither_items_nor_counts_with_vacuity_control() -> None:

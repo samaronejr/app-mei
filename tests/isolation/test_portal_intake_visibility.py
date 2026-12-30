@@ -17,7 +17,7 @@ from tests.isolation.test_portal_visibility_predicate import _document
 from tests.obligations.ingest_fixtures import PDF, ingest_setup, portal_cursor
 from tests.portal.request_fixtures import PortalSetup, upload
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture

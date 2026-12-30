@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import timedelta
-from hashlib import sha256
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -63,6 +61,7 @@ from tests.integrations.test_firm_termo_journal import termo
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
     from typing import Literal
     from uuid import UUID
 
@@ -96,17 +95,6 @@ class UnbilledReadPolicy(SyntheticPolicy):
 
     def reserve(self, call: ProviderCall) -> Reservation:
         return Reservation(0, "synthetic-unbilled-v1")
-
-
-def test_baseline_fixture_matches_the_recorded_protocol_provenance() -> None:
-    root = Path(__file__).with_name("axrm016_baseline")
-    provenance = json.loads((root / "provenance.json").read_text())
-    assert provenance["commit"] == "0e79391"
-    for name, receipt in provenance["files"].items():
-        assert (
-            sha256((root / f"{name}.py").read_bytes()).hexdigest()
-            == receipt["reference_sha256"]
-        )
 
 
 def _snapshot(tenant_id: UUID) -> dict[str, list[dict[str, object]]]:

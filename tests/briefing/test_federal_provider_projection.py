@@ -9,7 +9,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.briefing import providers
-from apps.briefing.rules import BRIEFING_RULES_V1, RULE_LABELS
+from apps.briefing.rules import RULE_LABELS
 from apps.briefing.source_rows import SourceContext, SourceRow
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
@@ -19,7 +19,7 @@ from apps.integrations.models import IntegrationIssue
 from tests.briefing.fixtures import NOW, briefing_setup
 from tests.cycles.cycle_fixtures import CycleSetup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 REASON = "autorizacao_ausente"
 
@@ -89,13 +89,6 @@ def test_an_owned_problem_projects_every_field_of_its_hoje_item() -> None:
         assert item.title != REASON
         assert item.factors == (("provider_check_attention", 25),)
         assert item.reasons == ((RULE_LABELS["provider_check_attention"], 25),)
-
-
-def test_the_attention_rule_has_its_weight_and_a_readable_label() -> None:
-    assert BRIEFING_RULES_V1["provider_check_attention"] == 25
-    label = RULE_LABELS["provider_check_attention"]
-    assert label
-    assert label != "provider_check_attention"
 
 
 def test_a_problem_with_an_unregistered_reason_gets_a_generic_title() -> None:

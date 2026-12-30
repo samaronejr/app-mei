@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from tests.delivery.conftest import DeliverySetup
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.mark.parametrize(

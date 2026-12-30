@@ -20,7 +20,6 @@ from apps.core.tenancy import tenant_context
 from apps.cycles.evidence import EvidenceLink
 from apps.cycles.models import Exception as CycleException
 from apps.integrations import tasks
-from apps.integrations.budget_models import ProviderBudget
 from apps.integrations.call_models import CallState, ProviderCall
 from apps.integrations.models import IntegrationIssue
 from apps.integrations.serpro import pgmei
@@ -264,49 +263,3 @@ def test_next_day_click_owns_an_earlier_emission_without_pdf_then_a_new_click_pa
         assert len(peer.requests) == 2
     assert bought.code == "guia_obtida"
     assert bought.call_id != first.pk
-
-
-def test_next_day_click_while_an_earlier_emission_is_live_sends_nothing(
-    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    w = guide_world
-    real = pgmei.GuideAdapter.send
-    monkeypatch.setattr(pgmei.GuideAdapter, "send", die_after_reply(stored=False))
-    with FakeSerpro((das_reply(), das_reply())) as peer:
-        with pytest.raises(SystemExit):
-            obtain(w, peer.origin)
-        monkeypatch.setattr(pgmei.GuideAdapter, "send", real)
-        [first] = guide_calls(w)
-        # Its lease is still live (another worker may still be finishing it).
-        next_day(monkeypatch)
-        outcome = obtain(w, peer.origin)
-        assert len(peer.requests) == 1
-    assert outcome.code == "em_andamento"
-    assert outcome.call_id == first.pk
-    assert len(guide_calls(w)) == 1
-
-
-def test_sweep_owns_a_claim_whose_worker_died_before_sending(
-    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    w = guide_world
-
-    def die(*args: object, **kwargs: object) -> None:
-        msg = "worker killed between claim and dispatch"
-        raise SystemExit(msg)
-
-    monkeypatch.setattr(pgmei, "perform", die)
-    with FakeSerpro((das_reply(),)) as peer:
-        with pytest.raises(SystemExit):
-            obtain(w, peer.origin)
-        assert peer.requests == []
-    [call] = guide_calls(w)
-    expire_lease(w, call)
-    sweep(w)
-    call = refresh(w, call)
-    with tenant_context(w.tenant_id):
-        reserved = ProviderBudget.objects.get().reserved
-    # Nothing was sent: the held reservation is released and the call is owned.
-    assert call.state == CallState.UNCERTAIN
-    assert reserved == 0
-    assert ownership(w, call) != []

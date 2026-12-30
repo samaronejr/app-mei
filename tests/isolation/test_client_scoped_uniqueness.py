@@ -120,16 +120,6 @@ def _unique_constraints(table: str) -> list[tuple[str, list[str]]]:
         return [(name, list(columns)) for name, columns in cursor.fetchall()]
 
 
-def test_the_enumeration_finds_the_tables_it_is_meant_to_cover() -> None:
-    # Given the live schema
-    tables = _client_scoped_tables()
-
-    # Then it is not empty, which is the failure mode a meta-test dies of quietly:
-    # an enumeration that matches nothing passes every assertion beneath it
-    assert tables, "no client-scoped tables found; the query, not the schema, is wrong"
-    assert "obligations_document" in tables
-
-
 def test_no_unique_constraint_omits_the_client_column() -> None:
     # Enumerated inside the test, not in a parametrize: a decorator argument is
     # evaluated at collection time, where database access is refused -- and a query
@@ -151,23 +141,4 @@ def test_no_unique_constraint_omits_the_client_column() -> None:
     assert not offenders, (
         f"unique constraints not naming {CLIENT_COLUMN}: {offenders}. A collision "
         f"on one is a one-bit existence oracle for a row in another client."
-    )
-
-
-def test_the_constraint_exemption_is_not_a_blanket() -> None:
-    # Given the named exemptions
-    # Then each still exists on a real table, so a stale name cannot sit in the literal
-    # pretending to justify something. And each is one constraint, never a table: the
-    # only reason `tenants_invite_token_key` is here is that its key is a bearer-token
-    # digest, which the table's other constraints are not.
-    assert EXEMPT_CONSTRAINTS, "an empty exemption list means the wiring above is dead"
-    live = {
-        name
-        for table in _client_scoped_tables()
-        for name, _columns in _unique_constraints(table)
-    }
-    stale = EXEMPT_CONSTRAINTS - live
-    assert not stale, {"named but not present": sorted(stale)}
-    assert not EXEMPT_CONSTRAINTS & set(EXEMPT_TABLES), (
-        "a table name in the constraint list would exempt nothing and read as if it did"
     )

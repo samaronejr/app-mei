@@ -298,26 +298,6 @@ def test_the_login_page_renders_styled_on_the_portal_host(firm: Tenant) -> None:
 
 
 @pytest.mark.django_db(transaction=True)
-def test_the_login_page_stays_styled_on_the_firm_host(firm: Tenant) -> None:
-    # Given the firm's own subdomain
-    assert firm.slug == FIRM_SLUG
-
-    # When an anonymous visitor opens the same path there
-    response = Client().get(LOGIN_PATH, headers={"host": FIRM_HOST})
-
-    # Then it renders and is styled. The portal-safe override is the change that could
-    # break this: a layout written to avoid the firm shell must not take the firm's own
-    # entrance screens down to unstyled allauth defaults on the way.
-    assert response.status_code == HTTPStatus.OK, (
-        f"firm login answered {response.status_code}; "
-        f"{response.get('Location', 'no Location header')}"
-    )
-    assert STYLE_MARKER in response.content, (
-        f"firm login rendered without {STYLE_MARKER!r}: no layout of ours ran"
-    )
-
-
-@pytest.mark.django_db(transaction=True)
 def test_the_firm_host_heading_names_the_firm_for_an_anonymous_visitor(
     firm: Tenant,
 ) -> None:

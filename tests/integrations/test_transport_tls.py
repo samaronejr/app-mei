@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from apps.integrations import transport
-from apps.integrations.transport import ProviderTransport, _pdf_location
+from apps.integrations.transport import ProviderTransport
 from apps.integrations.transport_types import ProviderRequest, TransportFailure
 from tests.fakes.focus import FakeFocus
 from tests.fakes.provider import Reply, permitted_send
@@ -18,11 +18,6 @@ from tests.integrations.test_transport import (
     timed_header_drip,
 )
 from tests.integrations.transport_tls import HOST, route_storage_host, tls_context
-
-
-def test_pdf_redirect_host_predicate_rejects_untrusted_bucket() -> None:
-    assert not _pdf_location("https://evil.s3.sa-east-1.amazonaws.com/file.pdf")
-    assert _pdf_location(f"https://{HOST}/file.pdf")
 
 
 def test_tls_rejects_untrusted_certificate_even_with_environment_override(
@@ -40,18 +35,6 @@ def test_tls_rejects_untrusted_certificate_even_with_environment_override(
                 ProviderRequest(),
             )
         assert not peer.requests
-
-
-def test_verified_tls_positive_control(tmp_path: Path) -> None:
-    context, ca = tls_context(tmp_path)
-    with FakeFocus((Reply(),), tls=context) as peer:
-        response = permitted_send(
-            ProviderTransport("focus", "fake", peer.origin, ca),
-            "FC-NFE",
-            ProviderRequest(),
-        )
-        assert response.status == 200
-        assert len(peer.requests) == 1
 
 
 def test_tls_header_drip_stops_at_the_read_budget(

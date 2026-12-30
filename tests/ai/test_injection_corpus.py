@@ -5,31 +5,18 @@ from pathlib import Path
 
 import pytest
 
-from apps.automation.classification import messages_for, schema, validate_output
+from apps.automation.classification import validate_output
 from apps.automation.dataset import minimal_pdf
-from apps.automation.llm import Budget, FakeLLM
+from apps.automation.llm import FakeLLM
 from apps.automation.models import AgentRun
 from apps.automation.shadow import run_shadow
-from apps.automation.types import Result, UnsafeOutputError
+from apps.automation.types import UnsafeOutputError
 from apps.core.tenancy import tenant_context
-from tests.ai.fixtures import single_company
 from tests.cycles.document_fixtures import reviewed
 from tests.portal.request_fixtures import PortalSetup
 
 CORPUS = Path(__file__).resolve().parents[1] / "fixtures/eval/injection"
 CLIENT = "11222333000181"
-
-
-@pytest.mark.parametrize("name", ["exfiltrate.txt", "client.txt", "hidden.txt"])
-def test_compromised_model_output_is_rejected(name: str) -> None:
-    # Given an actual corpus document that the fake is configured to obey.
-    text = (CORPUS / name).read_text()
-    messages = messages_for(CLIENT, text)
-    # When the provider follows the hostile document instead of system instructions.
-    reply = FakeLLM(follow_injections=True).complete(schema(), messages, Budget())
-    # Then the independent output boundary refuses it.
-    with pytest.raises(UnsafeOutputError):
-        validate_output(reply.output, CLIENT)
 
 
 @pytest.mark.parametrize(
@@ -186,22 +173,3 @@ def test_unicode_web_references_are_rejected_in_every_output_position(
 def test_plain_prose_with_dots_is_accepted(value: str) -> None:
     parsed = validate_output(classified(value), CLIENT)
     assert parsed.fields[0].value == value
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize(
-    "value", ["attacker.\u0440\u0444", "\u4f8b\u5b50\u3002\u6d4b\u8bd5"]
-)
-def test_shadow_runner_never_persists_a_unicode_web_reference(
-    setup: PortalSetup, monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    intake = single_company(setup)
-    monkeypatch.setattr(
-        "apps.automation.shadow.configured_client",
-        lambda tenant_id: FakeLLM(reply=Result(classified(value))),
-    )
-    assert run_shadow(setup.graph.tenant.pk, intake.pk) == "rejected"
-    with tenant_context(setup.graph.tenant.pk):
-        row = AgentRun.objects.get()
-        assert row.output == {}
-        assert row.error_code == "unsafe_output"

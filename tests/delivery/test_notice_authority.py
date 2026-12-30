@@ -15,7 +15,7 @@ from tests.cycles.cycle_fixtures import CycleSetup
 from tests.delivery import notice_fixtures
 from tests.delivery.test_portal_invite_outbox import _contact, _firm
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 graph = notice_fixtures.graph
 
 

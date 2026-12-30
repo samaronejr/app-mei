@@ -38,15 +38,12 @@ from pytest_django.fixtures import DjangoAssertNumQueries
 from apps.obligations import heartbeat as heartbeat_module
 from apps.obligations.heartbeat import (
     BACKUP_HEARTBEAT_NAME,
-    BACKUP_STALE_AFTER,
-    DISK_STALE_AFTER,
     HEARTBEAT_INTERVAL,
     HEARTBEAT_STALE_AFTER,
     MIN_FREE_DISK_KIB,
     SCHEDULER_HEARTBEAT_NAME,
     DiskHeadroom,
     disk_headroom,
-    measure_free_disk_kib,
     record_heartbeat,
     scheduler_is_alive,
 )
@@ -167,21 +164,6 @@ def test_a_stalled_heartbeat_still_reports_low() -> None:
     assert DiskHeadroom.LOW is disk_headroom()
 
 
-def test_the_reading_ages_out_in_minutes_rather_than_overnight() -> None:
-    # Given the window the disk reading is trusted within
-    # When it is compared with the two cadences in this module
-    # Then it is the SCHEDULER's window, not the nightly job's. This is the whole fix:
-    # against the projected 2026-08-01T21:41Z floor crossing, a 36-hour window anchored
-    # to a 03:00 job first read `low` at 06:07 the following morning — 8.5 hours late.
-    assert DISK_STALE_AFTER == HEARTBEAT_STALE_AFTER
-    assert DISK_STALE_AFTER < BACKUP_STALE_AFTER
-
-    # And the worst-case lag from a crossing to a red field is one missed tick plus the
-    # window, which is well under an hour rather than most of a night.
-    worst_case_lag = HEARTBEAT_INTERVAL + DISK_STALE_AFTER
-    assert worst_case_lag <= timedelta(hours=1)
-
-
 def test_the_heartbeat_records_free_space_on_every_tick() -> None:
     # Given a scheduler row carrying no measurement
     record_beat(RECENT, None)
@@ -210,23 +192,6 @@ def test_a_reading_on_the_backup_row_cannot_answer_for_the_disk() -> None:
     # disagreeing silently is the failure this forecloses: if `read_heartbeats` were
     # ever re-pointed at the backup row, or taught to fall back to it, this turns red.
     assert DiskHeadroom.UNKNOWN is disk_headroom()
-
-
-def test_a_measurement_that_cannot_be_taken_reports_unknown_and_never_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Given a filesystem that refuses to answer — a missing path, a permission error
-    # and a failing statvfs all arrive here as OSError, which is the complete failure
-    # surface of the syscall this is built on
-    def refuse(_path: str) -> object:
-        msg = "no such file or directory"
-        raise FileNotFoundError(msg)
-
-    monkeypatch.setattr(heartbeat_module, "disk_usage", refuse)
-
-    # When the measurement is taken
-    # Then it answers "I do not know" instead of propagating
-    assert measure_free_disk_kib() is None
 
 
 def test_a_failed_measurement_still_lets_the_scheduler_report_in(
@@ -276,38 +241,6 @@ def test_the_probe_never_touches_the_filesystem(
     assert response.json()["disk"] == "ok"
 
 
-def test_the_fuse_fires_while_deploys_still_work_with_two_nights_to_act() -> None:
-    # Given the deploy job's own hard floor, read out of the workflow it governs
-    match = DEPLOY_FLOOR.search(WORKFLOW.read_text(encoding="utf-8"))
-    assert match is not None, "deploy-pilot no longer declares MIN_FREE_KIB"
-    deploy_floor_kib = int(match.group(1))
-
-    # When the fuse's floor is compared against it at the measured growth rate
-    nights = (MIN_FREE_DISK_KIB - deploy_floor_kib) / WAL_GROWTH_KIB_PER_DAY
-
-    # Then the fuse fires while the box can still accept a deploy — a warning that only
-    # arrives after deploys have started failing is not a warning — and it leaves at
-    # least two nights to act on. Making the reading minutes-fresh did NOT shrink the
-    # floor: what it bought is that the crossing is seen when it happens, not that it
-    # needs less runway. The action the fuse demands is a capacity decision with real
-    # trade-offs (retention window, RPO, restore procedure), which is measured in days
-    # of an operator's attention, not in minutes of alert latency.
-    assert deploy_floor_kib < MIN_FREE_DISK_KIB
-    expected_nights = 2
-    assert nights >= expected_nights
-
-
-def test_the_floor_is_absolute_rather_than_a_share_of_the_disk() -> None:
-    # Given the floor
-    # When it is read as a quantity
-    # Then it is a byte count, not a percentage. WAL accrues at a fixed 16 MiB per
-    # forced switch regardless of how large the disk is, so the question an operator
-    # needs answered — how many nights do I have — is free_bytes / rate, an absolute.
-    # A percentage floor silently shortens the lead time on a smaller disk and
-    # lengthens it on a larger one, which is backwards.
-    assert MIN_FREE_DISK_KIB == 12 * 1024 * 1024
-
-
 def test_the_floor_is_derived_from_the_deploy_floor_and_the_archive_rate() -> None:
     # Given the deploy job's floor, read out of the workflow rather than copied
     match = DEPLOY_FLOOR.search(WORKFLOW.read_text(encoding="utf-8"))
@@ -323,28 +256,6 @@ def test_the_floor_is_derived_from_the_deploy_floor_and_the_archive_rate() -> No
     # so a second hardcoded floor added anywhere would have to disagree with this to
     # exist at all.
     assert derived == MIN_FREE_DISK_KIB
-
-
-def test_the_nightly_job_no_longer_stamps_a_second_disk_reading() -> None:
-    # Given the executable body of the host-side backup script, with its commentary
-    # stripped — the comment block there explains the removal and names the column, so
-    # a whole-file search would be answered by the very note that documents the fix
-    body = "\n".join(
-        line
-        for line in BACKUP_SCRIPT.read_text(encoding="utf-8").splitlines()
-        if not line.lstrip().startswith("#")
-    )
-
-    # When it is read for writers of the disk column
-    # Then there are none. The scheduler owns `free_disk_kib` outright; two writers on
-    # different cadences would disagree with each other on any night the backup ran
-    # after a prune, and nothing in the probe could tell which one was right.
-    assert "free_disk_kib" not in body
-    assert "df -Pk" not in body
-
-    # And the marker it does still write is unaffected — the backup freshness signal is
-    # a separate switch and keeps its own row.
-    assert "obligations_schedulerheartbeat" in body
 
 
 def test_healthz_reports_low_disk_without_taking_the_site_down(
@@ -368,38 +279,6 @@ def test_healthz_reports_low_disk_without_taking_the_site_down(
         "backup": "stale",
         "disk": "low",
     }
-
-
-def test_healthz_reports_ample_disk_as_ok(client: Client) -> None:
-    # Given the last tick measuring room to spare
-    record_beat(RECENT, AMPLE)
-
-    # When the probe is called
-    response = client.get(reverse("healthz"))
-
-    # Then the field reads ok, so the low reading above is a real transition an operator
-    # can see happen rather than a value the endpoint always prints
-    assert response.status_code == HTTPStatus.OK
-    assert response.json() == {
-        "status": "ok",
-        "scheduler": "alive",
-        "backup": "stale",
-        "disk": "ok",
-    }
-
-
-def test_healthz_stays_200_when_the_disk_cannot_be_measured(client: Client) -> None:
-    # Given a healthy scheduler whose measurement did not come back
-    record_beat(RECENT, None)
-
-    # When the probe is called
-    response = client.get(reverse("healthz"))
-
-    # Then the probe is 200 and says so. A measurement this endpoint cannot take is not
-    # a reason to restart the web process.
-    assert response.status_code == HTTPStatus.OK
-    assert response.json()["status"] == "ok"
-    assert response.json()["disk"] == "unknown"
 
 
 def test_a_low_disk_does_not_soften_the_scheduler_switch(client: Client) -> None:

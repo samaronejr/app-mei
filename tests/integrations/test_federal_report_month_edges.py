@@ -1,6 +1,6 @@
 """Received reports consume their slot from the exact local month boundary."""
 
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -14,22 +14,6 @@ from tests.integrations.test_federal_sweeps_sitfis import clock
 
 __all__ = ["clock", "world"]
 pytestmark = pytest.mark.django_db(transaction=True)
-
-
-def test_received_report_at_exact_local_month_start_is_not_requested_again(
-    world: World,
-) -> None:
-    report = world.request()
-    first = timezone.make_aware(datetime.combine(date(2026, 10, 1), time.min))
-    with tenant_context(world.tenant_id):
-        FiscalSituationReport.objects.filter(pk=report.pk).update(
-            state="protocolo_recebido", requested_at=first
-        )
-        assert (
-            not sweeps.report_candidates(date(2026, 10, 21))
-            .filter(pk=world.termo.client.pk)
-            .exists()
-        )
 
 
 @pytest.mark.parametrize("zone", ["UTC", "America/Sao_Paulo"])

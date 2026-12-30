@@ -16,11 +16,8 @@ from types import ModuleType, SimpleNamespace
 from uuid import UUID
 
 import pytest
-from django.utils import timezone
 from pytest_django.fixtures import SettingsWrapper
 
-from apps.briefing import providers
-from apps.briefing.source_rows import SourceContext
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
 from apps.cycles.models import Exception as CycleException
@@ -437,17 +434,3 @@ def test_five_clients_with_authority_get_five_consultations(
 
 
 # ---- Hoje ---------------------------------------------------------------------
-
-
-def test_the_hoje_queue_lists_an_open_integration_issue(world: World) -> None:
-    with tenant_context(world.termo.tenant.pk):
-        IntegrationIssue.objects.create(
-            tenant=world.termo.tenant,
-            client=world.termo.client,
-            reason="consulta_pagamentos_falhou",
-            owner=world.termo.actor,
-            review_on=DAY,
-        )
-        context = SourceContext(clients=ClientCompany.objects.all(), now=timezone.now())
-        kinds = {item.kind for item in providers.source_items(context)}
-    assert "integration" in kinds

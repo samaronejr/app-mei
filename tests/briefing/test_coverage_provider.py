@@ -10,7 +10,7 @@ from apps.obligations.observations import assert_fact
 from tests.briefing.fixtures import NOW, briefing_setup, due_obligation
 from tests.cycles.cycle_fixtures import PERIOD
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @pytest.mark.parametrize(

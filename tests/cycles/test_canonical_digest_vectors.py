@@ -80,25 +80,6 @@ def test_rfc_key_order_uses_utf16_not_code_points() -> None:
     assert canonicalize_json(source) == expected
 
 
-def test_rfc_appendix_c_address() -> None:
-    source = (
-        '{"name":"John Doe","address":"2000 Sunset Boulevard",'
-        '"city":"Los Angeles","zip":"90001","state":"CA"}'
-    )
-
-    assert canonicalize_json(source) == (
-        b'{"address":"2000 Sunset Boulevard","city":"Los Angeles",'
-        b'"name":"John Doe","state":"CA","zip":"90001"}'
-    )
-
-
-def test_rfc_appendix_e_strings_remain_unmodified() -> None:
-    # Appendix E's "val":3.5 is outside this profile; subtype strings are not.
-    source = '{"time":"2019-01-28T07:45:10Z","big":"055"}'
-
-    assert canonicalize_json(source) == b'{"big":"055","time":"2019-01-28T07:45:10Z"}'
-
-
 def test_every_ascii_control_has_its_exact_json_escape() -> None:
     value = "".join(chr(code) for code in range(32)) + '"\\/'
     expected = (

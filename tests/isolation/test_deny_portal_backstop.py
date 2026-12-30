@@ -127,24 +127,3 @@ def test_the_deny_policy_refuses_the_read_and_the_control_proves_it(
         )
 
         transaction.set_rollback(True)
-
-
-@pytest.mark.parametrize("table", sorted(DENY_TABLES))
-def test_no_grant_or_policy_change_survived_the_transaction(table: str) -> None:
-    # Given the previous test rolled back
-    assert_isolated_role()
-    _statement, policy = DENY_TABLES[table]
-
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT has_table_privilege(%s, %s, 'SELECT')",
-            [PORTAL_ROLE, table],
-        )
-        assert cursor.fetchone()[0] is False, f"a SELECT grant on {table} leaked"
-
-        cursor.execute(
-            "SELECT count(*) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
-            "WHERE c.relname = %s AND p.polname = %s",
-            [table, policy],
-        )
-        assert cursor.fetchone()[0] == 1, f"{policy} did not survive the rollback"

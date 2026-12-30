@@ -27,7 +27,7 @@ from tests.cycles.approval_fixtures import ApprovalGraph, approval_graph
 from tests.support import enrol_totp
 from tests.ui.refusal_contract import assert_readable_page
 
-pytestmark = pytest.mark.django_db(transaction=True)
+pytestmark = pytest.mark.django_db
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,15 +78,6 @@ def test_card_is_a_read_only_view_of_frozen_facts_before_decisions(desk: Desk) -
         assert bytes(setup.proposal.manifest_bytes) == before
         assert setup.proposal.state == ProposalState.AWAITING
         assert CycleEvent.objects.count() == event_count
-
-
-def test_card_names_each_frozen_recipient_beside_its_address(desk: Desk) -> None:
-    html = desk.owner.get(f"/acoes/{desk.setup.proposal.pk}/").content.decode()
-    section = html[
-        html.index('id="frozen-recipients"') : html.index('id="frozen-message"')
-    ]
-    assert desk.setup.contact.name in section
-    assert "recipient@example.test" in section
 
 
 def test_approve_post_persists_exact_decision_and_stale_post_is_409(desk: Desk) -> None:

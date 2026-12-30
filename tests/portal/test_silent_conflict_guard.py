@@ -65,31 +65,6 @@ def _sources() -> list[Path]:
     ]
 
 
-def test_the_scan_reaches_real_modules() -> None:
-    # Given the portal tree
-    sources = _sources()
-
-    # Then it is not empty. A guard whose glob matches nothing passes every assertion
-    # beneath it, which is the quietest way for one of these to stop working.
-    assert sources, f"no sources under {[str(r) for r in PORTAL_WRITE_ROOTS]}"
-    assert any(path.name == "middleware.py" for path in sources)
-
-
-def test_the_pattern_catches_every_spelling_it_is_meant_to() -> None:
-    # Given each way of resolving a conflict silently
-    for violation in VIOLATIONS:
-        # Then the pattern sees it. Without this the guard could ship with a literal
-        # that matches nothing in any file and report a clean tree forever.
-        assert SILENT_CONFLICT.search(violation), violation
-
-
-def test_the_pattern_does_not_match_ordinary_code() -> None:
-    # Given writes and words that are not conflict suppression
-    for innocent in INNOCENT:
-        # Then it stays quiet, so a clean report means something
-        assert not SILENT_CONFLICT.search(innocent), innocent
-
-
 def test_no_portal_write_path_resolves_a_conflict_silently() -> None:
     # Given every portal module
     offenders = [

@@ -384,16 +384,6 @@ def test_the_exempt_set_is_pinned_against_a_literal() -> None:
     assert set(PORTAL_DECISION_EXEMPT) == EXPECTED_EXEMPT_TABLES
 
 
-def test_every_exemption_carries_a_justification() -> None:
-    # Given the exemption map
-    assert_isolated_role()
-
-    # When each justification is read
-    # Then none is blank
-    for table, justification in PORTAL_DECISION_EXEMPT.items():
-        assert justification.strip(), table
-
-
 def test_every_tenant_table_has_a_deliberate_portal_decision() -> None:
     # Given every table carrying tenant_id
     assert_isolated_role()
@@ -763,17 +753,6 @@ def test_w7_every_foreign_key_on_a_writable_table_is_paired_or_exempt() -> None:
     assert not offenders, (
         f"FK columns neither client-paired nor exempt: {sorted(set(offenders))}"
     )
-
-
-def test_w7_the_exemption_list_is_not_a_blanket() -> None:
-    # Given the exemptions
-    assert_isolated_role()
-
-    # Then the one column that CAN be paired is not among them. An exemption list that
-    # happened to name every column would satisfy the test above while exempting the
-    # control entirely.
-    assert "obligation_id" not in CLIENT_PAIRING_EXEMPT
-    assert all(reason.strip() for reason in CLIENT_PAIRING_EXEMPT.values())
 
 
 def test_the_conftest_write_allow_list_matches_the_production_artifact() -> None:

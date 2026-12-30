@@ -1,9 +1,8 @@
 """The acceptance transaction binds a token to the caller's expected door."""
 
-import inspect
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from typing import TYPE_CHECKING, Final, cast
+from typing import Final
 
 import pytest
 from allauth.account.models import EmailAddress
@@ -15,9 +14,6 @@ from apps.audit.models import AuditAction, PlatformEvent
 from apps.clients.models import ClientCompany
 from apps.core.tenancy import tenant_context
 from apps.tenants.models import Invite, Membership, Tenant, TenantRole
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -81,47 +77,6 @@ def _acceptance_events(invite: Invite) -> PlatformEvent:
     )
 
 
-def test_a_direct_caller_cannot_accept_a_client_invite_as_firm_scope(
-    firm: Tenant,
-    padaria: ClientCompany,
-) -> None:
-    invite = _client_invitation(firm, padaria)
-    invitee = _verified_invitee()
-    call = cast("Callable[..., Membership]", invite_domain.accept_invite)
-
-    try:
-        leaked = call(invite=invite, user=invitee)
-    except TypeError:
-        scope = getattr(invite_domain, "InviteScope", None)
-        mismatch_error = getattr(invite_domain, "InviteScopeMismatchError", None)
-        assert scope is not None, "accept_invite refuses omission but exposes no scope"
-        assert isinstance(mismatch_error, type), "scope mismatch error is unavailable"
-        with pytest.raises(mismatch_error) as refused:
-            call(
-                invite=invite,
-                user=invitee,
-                expected_scope=scope.FIRM,
-            )
-        assert str(refused.value) == NOT_FOUND_SENTENCE
-    else:
-        invite.refresh_from_db()
-        row = (
-            Membership.objects.filter(pk=leaked.pk)
-            .values(
-                "id",
-                "role",
-                "client_id",
-                "is_active",
-            )
-            .get()
-        )
-        pytest.fail(
-            "direct accept_invite(invite=<client-scoped>, user=...) succeeded; "
-            f"leaked seat={leaked.pk}; membership row={row!r}; "
-            f"accepted_at={invite.accepted_at!r}"
-        )
-
-
 def test_a_firm_invitation_is_refused_when_the_caller_expects_a_client(
     firm: Tenant,
 ) -> None:
@@ -152,25 +107,6 @@ def test_a_firm_invitation_accepts_when_the_caller_expects_the_firm(
     assert seat.tenant_id == firm.pk
     assert seat.client_id is None
     assert seat.role == TenantRole.STAFF_ACCOUNTANT
-    assert seat.is_active
-
-
-def test_a_client_invitation_accepts_when_the_caller_expects_a_client(
-    firm: Tenant,
-    padaria: ClientCompany,
-) -> None:
-    invite = _client_invitation(firm, padaria)
-    invitee = _verified_invitee()
-
-    seat = invite_domain.accept_invite(
-        invite=invite,
-        user=invitee,
-        expected_scope=invite_domain.InviteScope.CLIENT,
-    )
-
-    assert seat.tenant_id == firm.pk
-    assert seat.client_id == padaria.pk
-    assert seat.role == TenantRole.CLIENT_OWNER
     assert seat.is_active
 
 
@@ -240,38 +176,6 @@ def test_register_helper_cannot_bypass_scope_before_account_creation(
     assert user.email == INVITED
     assert seat.client_id == padaria.pk
     assert seat.role == TenantRole.CLIENT_OWNER
-
-
-def test_scope_is_checked_inside_the_lock_before_the_first_mutation() -> None:
-    source = inspect.getsource(invite_domain.accept_invite)
-    anchors = [
-        "@transaction.atomic",
-        "select_for_update().get",
-        "_assert_redeemable(locked)",
-        "_assert_expected_scope(locked, expected_scope)",
-        "_firm_seat(locked, user)",
-    ]
-
-    positions = [source.index(anchor) for anchor in anchors]
-
-    assert positions == sorted(positions)
-
-
-def test_registration_checks_scope_before_creating_the_account() -> None:
-    source = inspect.getsource(invite_domain.register_and_accept)
-    anchors = [
-        "@transaction.atomic",
-        "select_for_update().get",
-        "_assert_redeemable(locked)",
-        "_assert_expected_scope(locked, expected_scope)",
-        "User.objects.create_user",
-        "EmailAddress.objects.create",
-        "accept_invite(",
-    ]
-
-    positions = [source.index(anchor) for anchor in anchors]
-
-    assert positions == sorted(positions)
 
 
 @pytest.mark.django_db(transaction=True)

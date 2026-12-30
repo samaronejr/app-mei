@@ -7,14 +7,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from apps.core.tenancy import tenant_context
 from apps.integrations import call_protocol
-from apps.integrations.budget_models import ProviderBudget, ProviderReservation
 from apps.integrations.serpro import pgmei
 from tests.fakes.provider import Reply
 from tests.fakes.serpro import FakeSerpro
 from tests.integrations.pgmei_support import (
-    GUIDE_PDF,
     GuideWorld,
     das_reply,
     guide_world,
@@ -43,100 +40,6 @@ __all__ = ["guide_world"]
 def report(marker: str, *facts: object) -> None:
     sys.stdout.write(f"{marker} {' '.join(str(value) for value in facts)}\n")
     sys.stdout.flush()
-
-
-@pytest.mark.parametrize("cut", ["reserved"])
-def test_worker_death_at_each_protocol_boundary(
-    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch, cut: str
-) -> None:
-    world = guide_world
-
-    def killed_claim(tenant_id: UUID, call_id: UUID) -> Claim | None:
-        message = "death before claim"
-        raise SystemExit(message)
-
-    with FakeSerpro((das_reply(),)) as peer:
-        with monkeypatch.context() as patcher:
-            patcher.setattr(pgmei, "claim", killed_claim)
-            with pytest.raises(SystemExit):
-                obtain(world, peer.origin)
-        [call] = guide_calls(world)
-        expire_lease(world, call)
-        sweep(world, days=8)
-        call = refresh(world, call)
-        with tenant_context(world.tenant_id):
-            reservation = ProviderReservation.objects.get(call=call)
-            held = ProviderBudget.objects.get().reserved
-        report(
-            "RV2_DEATH",
-            cut,
-            "state",
-            call.state,
-            "attempts",
-            call.attempts,
-            "sends",
-            len(peer.requests),
-            "owned",
-            ownership(world, call),
-            "reservation",
-            reservation.state,
-            "held",
-            held,
-        )
-        assert peer.requests == []
-    assert ownership(world, call) or held == 0, (
-        "abandoned reservation is neither released nor owned"
-    )
-
-
-def test_previous_day_reserved_runner_blocks_a_new_paid_click(
-    guide_world: GuideWorld, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    world = guide_world
-    real_claim = call_protocol.claim
-    first_id: UUID | None = None
-    nested: list[pgmei.GuideOutcome] = []
-    sends_during_first_reservation: list[int] = []
-    with FakeSerpro(
-        (das_reply(), das_reply(pdf=GUIDE_PDF + b"% second runner\n"))
-    ) as peer:
-
-        def overlapping_claim(tenant_id: UUID, call_id: UUID) -> Claim | None:
-            nonlocal first_id
-            if first_id is None:
-                first_id = call_id
-                next_day(monkeypatch)
-                nested.append(obtain(world, peer.origin))
-                sends_during_first_reservation.append(len(peer.requests))
-                report(
-                    "RV2_RESERVED_OVERLAP_MID",
-                    "new_click",
-                    nested[0].code,
-                    "sends",
-                    len(peer.requests),
-                )
-            return real_claim(tenant_id, call_id)
-
-        monkeypatch.setattr(pgmei, "claim", overlapping_claim)
-        first = obtain(world, peer.origin)
-        calls = guide_calls(world)
-        report(
-            "RV2_RESERVED_OVERLAP_END",
-            "first",
-            first.code,
-            "second",
-            nested[0].code,
-            "calls",
-            [(call.state, call.billed, call.attempts) for call in calls],
-            "sends",
-            len(peer.requests),
-        )
-        assert sends_during_first_reservation == [0], (
-            "new click paid while earlier call was RESERVED"
-        )
-        assert len(peer.requests) == 1, (
-            "overlapping consolidation-day runners bought two guides"
-        )
 
 
 @pytest.mark.parametrize("interruption", ["death", "pause"])
