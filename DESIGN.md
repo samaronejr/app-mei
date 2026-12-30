@@ -207,7 +207,6 @@ components:
     textColor: "{colors.surface}"
     typography: "{typography.control}"
     rounded: "{rounded.field}"
-    height: 2.25rem
   ui-btn-primary-hover:
     backgroundColor: "{colors.brand-800}"
     textColor: "{colors.surface}"
@@ -216,12 +215,10 @@ components:
     textColor: "{colors.ink-700}"
     typography: "{typography.control}"
     rounded: "{rounded.field}"
-    height: 2.25rem
   shell-link-current:
     backgroundColor: "{colors.brand-50}"
     textColor: "{colors.brand-700}"
     rounded: "{rounded.field}"
-    height: 2.5rem
   ui-panel:
     backgroundColor: "{colors.surface}"
     rounded: "{rounded.panel}"
@@ -229,7 +226,6 @@ components:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.ink-900}"
     rounded: "{rounded.field}"
-    height: 2.25rem
   ui-table-header:
     backgroundColor: "{colors.surface-sunken}"
     textColor: "{colors.ink-600}"
@@ -344,7 +340,7 @@ technical codes, such as the digest on the approval card.
 | Role | Class | Where |
 | --- | --- | --- |
 | `metric-value` | `.metric-value` | MEI-era dashboard figures |
-| `page-title` | `text-2xl` | The page's one `h1`, drawn by the layout |
+| `page-title` | `text-2xl` | The page's one `h1` in the firm app and the portal |
 | `section-title` | `text-xl` | Main headings inside a page |
 | `overlay-title` | `text-base` | Dialog and drawer titles |
 | `body`, `control` | `text-sm` | Text; buttons, links and labels |
@@ -355,21 +351,26 @@ technical codes, such as the digest on the approval card.
 The R1 scale is 12, 13, 14, 16, 20 and 24px. MEI-era screens also use 18px (`text-lg`)
 for section headings and 30px for metrics. Weights are 400, 500 and 600.
 
+The sign-in `h1` is smaller: `text-xl`, 20px.
+
 Money and dates use tabular numerals: automatic in `td` and `time`, `tabular-nums`
 elsewhere. Numeric columns in R1 tables align right with `.numeric`.
 
 ## Layout
 
-Everything sits on a 4px grid. The firm app is a centred column of `firm-max-width`, the
-portal of `portal-max-width`, and sign-in is one card of `entrance-max-width`.
+The spacing unit is 4px, and small gaps also use half steps, such as `gap-1.5` (6px). The
+firm app is a centred column of `firm-max-width`, the portal of `portal-max-width`, and
+sign-in is one card of `entrance-max-width`.
 
 - **Phone:** the menu becomes a native disclosure below `md`, and the portal's
   navigation is pinned to the bottom edge.
 - **Tables:** always inside `.table-wrap`, so the table scrolls and the page does not.
   R1 cells do not wrap. MEI-era tables may use `.row-stack`, which needs a `data-label`
   on every cell.
-- **Target size:** 44px for `.btn-lg` and portal navigation, 40px for R1 navigation,
-  36px for R1 buttons and fields, 32px for R1 icon buttons.
+- **Target size:** these are minimum heights, and content may grow past them: 44px for
+  `.btn-lg` and portal navigation, 40px for R1 navigation, 36px for R1 buttons and
+  fields. Only the R1 icon button is fixed, at 32px. The token block has no field for a
+  minimum height, so none is listed there.
 
 ## Elevation & Depth
 
@@ -416,7 +417,8 @@ borders, so they are here:
 - **Quiet buttons, cards and panels:** `ink-200`.
 - **Inputs:** `ink-300`, then `ink-400` on hover. Invalid is `late-line` (MEI-era) or
   `state-danger` (R1), always with a written error.
-- **Badges and notices:** the `-line` of their own ramp.
+- **Badges and notices:** the `-line` of their own ramp. `.badge-neutral` has no ramp and
+  uses `ink-200`.
 
 Use what exists before writing markup:
 
