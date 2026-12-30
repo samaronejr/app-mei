@@ -27,6 +27,8 @@
 @source "../../apps";
 /* The frozen R1 assertion fixture must not control production stylesheet output. */
 @source not "../../tests/fixtures/briefing/legacy-r1.html";
+/* The design guide names classes and tokens in prose; it must not emit rules either. */
+@source not "../../DESIGN.md";
 
 @theme {
   --font-sans:
